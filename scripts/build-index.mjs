@@ -198,12 +198,16 @@ for (const p of pages) {
 
 /* ---------- 3. Generated outputs ---------- */
 let stale = false;
+// .gitattributes keeps every working tree on CRLF, so write CRLF and compare on
+// CRLF too — otherwise each run would see every file as changed and rewrite it.
+const crlf = s => s.replace(/\r\n|\n/g, '\r\n');
 const write = (path, content) => {
+  const next = crlf(content);
   let old = '';
   try { old = readFileSync(path, 'utf8'); } catch {}
-  if (old === content) return;
+  if (old === next) return;
   stale = true;
-  if (check) console.error(`out of date: ${path}`); else writeFileSync(path, content);
+  if (check) console.error(`out of date: ${path}`); else writeFileSync(path, next);
 };
 
 // 3a. Related section + TOC link in each page
