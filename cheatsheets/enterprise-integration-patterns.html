@@ -1,0 +1,1098 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Enterprise Integration Patterns · Tech cheatsheets</title>
+<meta name="description" content="Enterprise Integration Patterns cheatsheet: channels, routers, translators and endpoints; splitter, aggregator, content enricher, claim check and canonical data model; dead letter and invalid message channels; competing consumers and idempotent receivers.">
+<meta name="aliases" content="Enterprise Integration Patterns, EIP, messaging patterns, message channel, content-based router, message translator, claim check, dead letter channel, invalid message channel, competing consumers, idempotent receiver, correlation identifier, canonical data model, scatter-gather, wire tap, pipes and filters">
+<meta name="related" content="kafka, outbox-pattern, saga-pattern, idempotency, anti-corruption-layer, backpressure">
+<meta name="keywords" content="messaging, integration, patterns, architecture, queues, events, middleware">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&family=Kalam:wght@400;700&family=Work+Sans:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="../assets/notebook.css?v=94ab1103">
+<script src="../assets/site.js?v=ebce4bd2" defer></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.js" defer></script>
+</head>
+<body data-root="..">
+<div class="layout">
+  <nav class="toc" aria-label="Sections">
+    <a href="#overview">Overview</a>
+    <a href="#architecture">Architecture</a>
+    <a href="#how-it-works">How it works</a>
+    <a href="#concepts">Key concepts</a>
+    <a href="#commands">Patterns</a>
+    <a href="#pros-cons">Pros &amp; cons</a>
+    <a href="#use-cases">Use cases</a>
+    <a href="#when">When to use</a>
+    <a href="#gotchas">Gotchas</a>
+    <a href="#alternatives">Alternatives</a>
+    <a href="#resources">Resources</a>
+    <a href="#related">Related</a>
+  </nav>
+
+  <main>
+    <header class="hero" id="overview">
+      <h1>Enterprise Integration Patterns</h1>
+      <p class="tagline">Sixty-five patterns from 2003 that quietly became the vocabulary of every message broker you have used since.</p>
+      <span class="meta">As of Dec 2026 · Hohpe &amp; Woolf (2003), still a first edition · the names live in Camel, Spring Integration, MassTransit, NServiceBus</span>
+      <p>In 2003 Gregor Hohpe and Bobby Woolf catalogued 65 patterns for integrating applications with messaging. The technology they were describing — MQSeries, MSMQ, JMS, BizTalk — is largely gone. The patterns are not: open the Apache Camel documentation, the MassTransit docs, the Spring Integration reference or the AWS EventBridge guide and you will find Splitter, Aggregator, Dead Letter Channel and Content-Based Router by name. There has never been a second edition, because the problems did not change when the transport did.</p>
+      <p>The book is organised as one message's journey, and that is the most useful way to hold it. A <b>channel</b> carries messages. A <b>router</b> decides where each one goes without changing it. A <b>translator</b> changes the shape without deciding where it goes. An <b>endpoint</b> is how application code attaches to the channel without being written in terms of messaging. Everything else is a specialisation: a Content-Based Router is a router that reads the body, a Splitter is a router that produces several messages, an Aggregator is the inverse of a Splitter and the only stateful one in the set.</p>
+      <p>What makes the catalogue worth learning rather than just reading is that it is a <b>vocabulary</b>. "We need a content enricher before the splitter, and the aggregator needs a completeness condition" is a sentence that takes thirty seconds and conveys a design precisely. Said without the names it takes five minutes and leaves ambiguity, and the ambiguity is where the two-in-the-morning failure lives.</p>
+      <p>It is also an honest catalogue, which is rarer than it sounds. The patterns come with their consequences attached: the Aggregator section tells you it is stateful and needs a completeness condition and a timeout; the Canonical Data Model section tells you it becomes a bottleneck and a political object. Four of the patterns — Dead Letter Channel, Invalid Message Channel, Guaranteed Delivery, Idempotent Receiver — are about things going wrong, and they are the ones every team rediscovers the expensive way.</p>
+      <p class="meta">Patterns are referenced here by their book names. Gregor Hohpe maintains the pattern catalogue online at enterpriseintegrationpatterns.com, including the icon notation most tools adopted.</p>
+    </header>
+
+    <section id="architecture">
+      <h2>Architecture / mental model</h2>
+      <div class="diagram">
+        <svg viewBox="0 0 800 392" role="img" aria-label="A message's journey from sender through channel adapter, channel, router, translator and endpoint, with the eight pattern categories of Enterprise Integration Patterns mapped onto it">
+          <defs>
+            <marker id="ep-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+          </defs>
+
+          <text x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">the book is organised as one message's journey &mdash; and so is every broker built since</text>
+
+          <rect x="16" y="46" width="96" height="60" rx="7" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="64" y="72" font-size="10" text-anchor="middle" fill="#23362e" font-weight="700">Sender</text>
+          <text x="64" y="88" font-size="8.5" text-anchor="middle" fill="#5f6f66">an application</text>
+          <line x1="114" y1="76" x2="124" y2="76" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#ep-arr)"/>
+
+          <rect x="128" y="46" width="96" height="60" rx="7" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="176" y="68" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Channel</text>
+          <text x="176" y="81" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Adapter</text>
+          <text x="176" y="96" font-size="8.5" text-anchor="middle" fill="#5f6f66">gets it onto the bus</text>
+          <line x1="226" y1="76" x2="236" y2="76" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#ep-arr)"/>
+
+          <rect x="240" y="46" width="96" height="60" rx="7" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+          <text x="288" y="68" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Message</text>
+          <text x="288" y="81" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Channel</text>
+          <text x="288" y="96" font-size="8.5" text-anchor="middle" fill="#5f6f66">a queue or a topic</text>
+          <line x1="338" y1="76" x2="348" y2="76" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#ep-arr)"/>
+
+          <rect x="352" y="46" width="96" height="60" rx="7" fill="#fbf3c4" stroke="#d9c25a" stroke-width="1.5"/>
+          <text x="400" y="68" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Message</text>
+          <text x="400" y="81" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Router</text>
+          <text x="400" y="96" font-size="8.5" text-anchor="middle" fill="#5f6f66">decides where next</text>
+          <line x1="450" y1="76" x2="460" y2="76" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#ep-arr)"/>
+
+          <rect x="464" y="46" width="96" height="60" rx="7" fill="#fbf3c4" stroke="#d9c25a" stroke-width="1.5"/>
+          <text x="512" y="68" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Message</text>
+          <text x="512" y="81" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Translator</text>
+          <text x="512" y="96" font-size="8.5" text-anchor="middle" fill="#5f6f66">reshapes it</text>
+          <line x1="562" y1="76" x2="572" y2="76" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#ep-arr)"/>
+
+          <rect x="576" y="46" width="96" height="60" rx="7" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+          <text x="624" y="68" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Message</text>
+          <text x="624" y="81" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Channel</text>
+          <text x="624" y="96" font-size="8.5" text-anchor="middle" fill="#5f6f66">one per datatype</text>
+          <line x1="674" y1="76" x2="684" y2="76" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#ep-arr)"/>
+
+          <rect x="688" y="46" width="96" height="60" rx="7" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="736" y="68" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Messaging</text>
+          <text x="736" y="81" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Endpoint</text>
+          <text x="736" y="96" font-size="8.5" text-anchor="middle" fill="#5f6f66">the receiver's door</text>
+
+          <text x="400" y="128" font-size="9.5" text-anchor="middle" fill="#5f6f66">Every box above is a pattern. Every pattern below is a variation on one of them.</text>
+
+          <rect x="16" y="140" width="186" height="76" rx="7" fill="#fbfcf8" stroke="#a9b5a6"/>
+          <text x="28" y="159" font-size="10" fill="#23362e" font-weight="700">Integration Styles</text>
+          <text x="28" y="175" font-size="8.5" fill="#5f6f66">file transfer &middot; shared database</text>
+          <text x="28" y="188" font-size="8.5" fill="#5f6f66">remote procedure invocation</text>
+          <text x="28" y="201" font-size="8.5" fill="#2f6b3f">messaging &mdash; the one the book is about</text>
+
+          <rect x="210" y="140" width="186" height="76" rx="7" fill="#fbfcf8" stroke="#a9b5a6"/>
+          <text x="222" y="159" font-size="10" fill="#23362e" font-weight="700">Messaging Channels</text>
+          <text x="222" y="175" font-size="8.5" fill="#5f6f66">point-to-point &middot; publish-subscribe</text>
+          <text x="222" y="188" font-size="8.5" fill="#5f6f66">dead letter &middot; invalid message</text>
+          <text x="222" y="201" font-size="8.5" fill="#5f6f66">guaranteed delivery &middot; message bus</text>
+
+          <rect x="404" y="140" width="186" height="76" rx="7" fill="#fbfcf8" stroke="#a9b5a6"/>
+          <text x="416" y="159" font-size="10" fill="#23362e" font-weight="700">Message Construction</text>
+          <text x="416" y="175" font-size="8.5" fill="#5f6f66">command &middot; document &middot; event</text>
+          <text x="416" y="188" font-size="8.5" fill="#5f6f66">request-reply &middot; return address</text>
+          <text x="416" y="201" font-size="8.5" fill="#5f6f66">correlation id &middot; expiration</text>
+
+          <rect x="598" y="140" width="186" height="76" rx="7" fill="#fbf3c4" stroke="#d9c25a"/>
+          <text x="610" y="159" font-size="10" fill="#23362e" font-weight="700">Message Routing</text>
+          <text x="610" y="175" font-size="8.5" fill="#5f6f66">content-based router &middot; filter</text>
+          <text x="610" y="188" font-size="8.5" fill="#5f6f66">splitter &middot; aggregator &middot; resequencer</text>
+          <text x="610" y="201" font-size="8.5" fill="#5f6f66">scatter-gather &middot; routing slip</text>
+
+          <rect x="16" y="224" width="186" height="76" rx="7" fill="#fbf3c4" stroke="#d9c25a"/>
+          <text x="28" y="243" font-size="10" fill="#23362e" font-weight="700">Message Transformation</text>
+          <text x="28" y="259" font-size="8.5" fill="#5f6f66">envelope wrapper &middot; normalizer</text>
+          <text x="28" y="272" font-size="8.5" fill="#5f6f66">content enricher &middot; content filter</text>
+          <text x="28" y="285" font-size="8.5" fill="#5f6f66">claim check &middot; canonical data model</text>
+
+          <rect x="210" y="224" width="186" height="76" rx="7" fill="#fbfcf8" stroke="#a9b5a6"/>
+          <text x="222" y="243" font-size="10" fill="#23362e" font-weight="700">Messaging Endpoints</text>
+          <text x="222" y="259" font-size="8.5" fill="#5f6f66">gateway &middot; competing consumers</text>
+          <text x="222" y="272" font-size="8.5" fill="#5f6f66">polling &middot; event-driven consumer</text>
+          <text x="222" y="285" font-size="8.5" fill="#5f6f66">idempotent receiver &middot; durable sub</text>
+
+          <rect x="404" y="224" width="186" height="76" rx="7" fill="#fbfcf8" stroke="#a9b5a6"/>
+          <text x="416" y="243" font-size="10" fill="#23362e" font-weight="700">Messaging Systems</text>
+          <text x="416" y="259" font-size="8.5" fill="#5f6f66">message &middot; message channel</text>
+          <text x="416" y="272" font-size="8.5" fill="#5f6f66">pipes and filters &middot; router</text>
+          <text x="416" y="285" font-size="8.5" fill="#5f6f66">translator &middot; endpoint</text>
+
+          <rect x="598" y="224" width="186" height="76" rx="7" fill="#f9e3df" stroke="#e6b3ad"/>
+          <text x="610" y="243" font-size="10" fill="#23362e" font-weight="700">System Management</text>
+          <text x="610" y="259" font-size="8.5" fill="#5f6f66">wire tap &middot; message history</text>
+          <text x="610" y="272" font-size="8.5" fill="#5f6f66">message store &middot; control bus</text>
+          <text x="610" y="285" font-size="8.5" fill="#5f6f66">detour &middot; test message &middot; smart proxy</text>
+
+          <text class="hand" x="16" y="332" font-size="16" fill="#c53b3b">the last box is the one everyone skips, and the one you want at 3am</text>
+          <text x="16" y="356" font-size="10" fill="#5f6f66">65 patterns, published 2003, still only a first edition &mdash; because the problems did not change when the transport did.</text>
+          <text x="16" y="376" font-size="10" fill="#5f6f66">Apache Camel, Spring Integration, MassTransit and NServiceBus all use these names directly. Learning them once is a portable skill.</text>
+        </svg>
+      </div>
+      <p class="caption">Channel, router, translator, endpoint. Sixty-one of the sixty-five patterns are a variation on one of those four.</p>
+    </section>
+
+    <section id="how-it-works">
+      <h2>How it works</h2>
+      <span class="note" style="margin:-6px 0 14px">A router changes where a message goes and not what it says. A translator changes what it says and not where it goes. Mixing the two in one component is how pipelines become untestable.</span>
+      <div class="anim" id="anim-pipeline">
+        <h3>One partner order, seven patterns</h3>
+        <div class="stage">
+          <svg viewBox="0 0 800 330" role="img" aria-label="Animated pipeline taking a partner order file through channel adapter, normalizer, content-based router, splitter, content enricher, aggregator and messaging gateway">
+            <text x="16" y="22" font-size="11.5" fill="#5f6f66">A partner drops an order file on an FTP server at 04:00</text>
+
+            <line x1="16" y1="104" x2="776" y2="104" stroke="#d5dccf" stroke-width="2"/>
+
+            <g id="ep-tok" class="hidden">
+              <rect x="20" y="76" width="92" height="26" rx="5" fill="#fbf3c4" stroke="#d9c25a" stroke-width="2"/>
+              <text id="ep-tok-t" x="66" y="93" font-size="9" text-anchor="middle" fill="#23362e" font-family="Fira Code, monospace">order.csv</text>
+            </g>
+
+            <rect id="ep-s1" x="16" y="116" width="100" height="78" rx="6" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="66" y="137" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">Channel</text>
+            <text x="66" y="149" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">Adapter</text>
+            <text x="66" y="168" font-size="8" text-anchor="middle" fill="#5f6f66">file &rarr; message</text>
+
+            <rect id="ep-s2" x="124" y="116" width="100" height="78" rx="6" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="174" y="143" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">Normalizer</text>
+            <text x="174" y="162" font-size="8" text-anchor="middle" fill="#5f6f66">4 formats in,</text>
+            <text x="174" y="173" font-size="8" text-anchor="middle" fill="#5f6f66">1 shape out</text>
+
+            <rect id="ep-s3" x="232" y="116" width="100" height="78" rx="6" fill="#fbf3c4" stroke="#d9c25a" stroke-width="1.5"/>
+            <text x="282" y="137" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">Content-Based</text>
+            <text x="282" y="149" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">Router</text>
+            <text x="282" y="168" font-size="8" text-anchor="middle" fill="#5f6f66">reads the body</text>
+
+            <rect id="ep-s4" x="340" y="116" width="100" height="78" rx="6" fill="#fbf3c4" stroke="#d9c25a" stroke-width="1.5"/>
+            <text x="390" y="143" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">Splitter</text>
+            <text x="390" y="162" font-size="8" text-anchor="middle" fill="#5f6f66">1 order &rarr;</text>
+            <text x="390" y="173" font-size="8" text-anchor="middle" fill="#5f6f66">3 line items</text>
+
+            <rect id="ep-s5" x="448" y="116" width="100" height="78" rx="6" fill="#fbf3c4" stroke="#d9c25a" stroke-width="1.5"/>
+            <text x="498" y="137" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">Content</text>
+            <text x="498" y="149" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">Enricher</text>
+            <text x="498" y="168" font-size="8" text-anchor="middle" fill="#5f6f66">adds warehouse</text>
+
+            <rect id="ep-s6" x="556" y="116" width="100" height="78" rx="6" fill="#f9e3df" stroke="#e6b3ad" stroke-width="1.5"/>
+            <text x="606" y="143" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">Aggregator</text>
+            <text x="606" y="162" font-size="8" text-anchor="middle" fill="#c53b3b">stateful &mdash;</text>
+            <text x="606" y="173" font-size="8" text-anchor="middle" fill="#c53b3b">the hard one</text>
+
+            <rect id="ep-s7" x="664" y="116" width="100" height="78" rx="6" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+            <text x="714" y="137" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">Messaging</text>
+            <text x="714" y="149" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">Gateway</text>
+            <text x="714" y="168" font-size="8" text-anchor="middle" fill="#5f6f66">looks like a call</text>
+
+            <rect x="16" y="212" width="768" height="62" rx="7" fill="#eef1e8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="30" y="231" font-size="9.5" fill="#5f6f66">in flight right now</text>
+            <text id="ep-m1" x="30" y="252" font-size="10" fill="#23362e" font-family="Fira Code, monospace">nothing yet &mdash; a file on a disk</text>
+            <text id="ep-count" x="770" y="231" font-size="10" text-anchor="end" fill="#2f6b3f" font-weight="700">0 messages</text>
+            <text id="ep-m2" x="30" y="268" font-size="9" fill="#5f6f66">A file is not an integration. It becomes one when something gives it a channel.</text>
+
+            <text class="hand" x="16" y="310" font-size="15" fill="#c53b3b">seven boxes, seven patterns, and six of them are stateless &mdash; guess which one fails</text>
+          </svg>
+        </div>
+        <div class="controls"></div>
+        <div class="narration"></div>
+      </div>
+      <h3 id="pattern-selection">Pick the right pattern for the shape of the problem</h3>
+      <p>Most integration designs reduce to a few recurring shapes, and the catalogue has a name for each. The value of knowing them is not cleverness — it is that each name carries its consequences with it, so choosing one is also choosing what you will have to handle.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>You need to…</th><th>Pattern</th><th>What it costs you</th></tr></thead>
+          <tbody>
+            <tr><td>Send one message to several interested parties</td><td>Publish-Subscribe Channel</td><td>You no longer know who is listening</td></tr>
+            <tr><td>Choose one destination based on the body</td><td>Content-Based Router</td><td>The router now knows the schema</td></tr>
+            <tr><td>Break one message into many</td><td>Splitter</td><td>Parts can fail independently</td></tr>
+            <tr class="self"><td><b>Combine many messages into one</b></td><td><b>Aggregator</b></td><td><b>State, a completeness condition and a timeout</b></td></tr>
+            <tr><td>Ask several services and combine the answers</td><td>Scatter-Gather</td><td>The slowest responder sets your latency</td></tr>
+            <tr><td>Add data the sender did not have</td><td>Content Enricher</td><td>A synchronous call inside an async pipeline</td></tr>
+            <tr><td>Move a large payload without clogging the broker</td><td>Claim Check</td><td>A second store, and its lifecycle</td></tr>
+            <tr><td>Run a sequence of steps with compensation</td><td>Process Manager</td><td>An explicit state machine to own and operate</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="anim" id="anim-failure">
+        <h3>Where a bad message goes, and why it matters which</h3>
+        <div class="stage">
+          <svg viewBox="0 0 800 352" role="img" aria-label="Animated view of three competing consumers draining a channel, with a failing message routed to an invalid message channel, a retry, or a dead letter channel depending on why it failed">
+            <defs>
+              <marker id="ef-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+            </defs>
+
+            <text x="16" y="22" font-size="11.5" fill="#5f6f66">Why it failed decides where it goes &mdash; and these are three different channels on purpose</text>
+
+            <rect x="16" y="86" width="90" height="50" rx="7" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="61" y="107" font-size="10" text-anchor="middle" fill="#23362e" font-weight="700">Producer</text>
+            <text x="61" y="122" font-size="8.5" text-anchor="middle" fill="#5f6f66">fire and forget</text>
+            <line x1="108" y1="110" x2="116" y2="110" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#ef-arr)"/>
+
+            <rect x="120" y="70" width="250" height="80" rx="7" fill="#eef1e8" stroke="#a9b5a6" stroke-width="2"/>
+            <text x="245" y="90" font-size="9.5" text-anchor="middle" fill="#5f6f66">Message Channel &middot; orders</text>
+            <g id="ef-msgs" class="hidden">
+              <rect x="132" y="100" width="54" height="30" rx="4" fill="#fbfcf8" stroke="#a9b5a6"/>
+              <text x="159" y="119" font-size="9" text-anchor="middle" fill="#23362e" font-family="Fira Code, monospace">#1</text>
+              <rect x="192" y="100" width="54" height="30" rx="4" fill="#fbfcf8" stroke="#a9b5a6"/>
+              <text x="219" y="119" font-size="9" text-anchor="middle" fill="#23362e" font-family="Fira Code, monospace">#2</text>
+              <rect id="ef-m3" x="252" y="100" width="54" height="30" rx="4" fill="#fbfcf8" stroke="#a9b5a6"/>
+              <text x="279" y="119" font-size="9" text-anchor="middle" fill="#23362e" font-family="Fira Code, monospace">#3</text>
+              <rect x="312" y="100" width="54" height="30" rx="4" fill="#fbfcf8" stroke="#a9b5a6"/>
+              <text x="339" y="119" font-size="9" text-anchor="middle" fill="#23362e" font-family="Fira Code, monospace">#4</text>
+            </g>
+
+            <g id="ef-cons" class="hidden">
+              <rect x="396" y="46" width="110" height="40" rx="6" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+              <text x="451" y="64" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Consumer A</text>
+              <text x="451" y="78" font-size="8" text-anchor="middle" fill="#5f6f66">took #1</text>
+              <rect id="ef-cb" x="396" y="92" width="110" height="40" rx="6" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+              <text x="451" y="110" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Consumer B</text>
+              <text id="ef-cb-t" x="451" y="124" font-size="8" text-anchor="middle" fill="#5f6f66">took #3</text>
+              <rect x="396" y="138" width="110" height="40" rx="6" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+              <text x="451" y="156" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">Consumer C</text>
+              <text x="451" y="170" font-size="8" text-anchor="middle" fill="#5f6f66">took #2</text>
+              <text x="451" y="194" font-size="8.5" text-anchor="middle" fill="#5f6f66">Competing Consumers</text>
+              <line x1="374" y1="110" x2="390" y2="110" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#ef-arr)"/>
+            </g>
+
+            <g id="ef-inv" class="hidden">
+              <line x1="510" y1="100" x2="524" y2="72" stroke="#c53b3b" stroke-width="1.5" marker-end="url(#ef-arr)"/>
+              <rect x="530" y="34" width="254" height="50" rx="6" fill="#f9e3df" stroke="#c53b3b" stroke-width="2"/>
+              <text x="542" y="52" font-size="9.5" fill="#23362e" font-weight="700">Invalid Message Channel</text>
+              <text x="542" y="67" font-size="8.5" fill="#5f6f66">malformed: a date where a number belongs.</text>
+              <text x="542" y="78" font-size="8.5" fill="#c53b3b">No retry will ever help. Do not retry it.</text>
+            </g>
+
+            <g id="ef-retry" class="hidden">
+              <line x1="510" y1="112" x2="524" y2="114" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#ef-arr)"/>
+              <rect x="530" y="96" width="254" height="50" rx="6" fill="#fbf3c4" stroke="#d9c25a" stroke-width="2"/>
+              <text x="542" y="114" font-size="9.5" fill="#23362e" font-weight="700">Retry with backoff</text>
+              <text x="542" y="129" font-size="8.5" fill="#5f6f66">downstream is down. The message is fine;</text>
+              <text x="542" y="140" font-size="8.5" fill="#5f6f66">the world is not. Try again, later, jittered.</text>
+            </g>
+
+            <g id="ef-dlq" class="hidden">
+              <line x1="510" y1="124" x2="524" y2="172" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#ef-arr)"/>
+              <rect x="530" y="158" width="254" height="50" rx="6" fill="#e8ece2" stroke="#a9b5a6" stroke-width="2"/>
+              <text x="542" y="176" font-size="9.5" fill="#23362e" font-weight="700">Dead Letter Channel</text>
+              <text x="542" y="191" font-size="8.5" fill="#5f6f66">the broker could not deliver at all:</text>
+              <text x="542" y="202" font-size="8.5" fill="#5f6f66">expired, no route, queue full. Its fallback.</text>
+            </g>
+
+            <g id="ef-notes" class="hidden">
+              <rect x="16" y="226" width="768" height="76" rx="7" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+              <text id="ef-n1" x="30" y="246" font-size="9.5" fill="#23362e"><tspan font-weight="700">Guaranteed Delivery</tspan> &mdash; written to disk before the producer was acked. Survives a broker restart; does not survive a bad schema.</text>
+              <text id="ef-n2" x="30" y="266" font-size="9.5" fill="#23362e"><tspan font-weight="700">Idempotent Receiver</tspan> &mdash; because retries exist, the handler must tolerate seeing the same message twice. Not optional.</text>
+              <text id="ef-n3" x="30" y="286" font-size="9.5" fill="#23362e"><tspan font-weight="700">Message Expiration</tspan> &mdash; a message nobody can process should not outlive its usefulness sitting in a queue.</text>
+            </g>
+
+            <text class="hand" x="16" y="338" font-size="15" fill="#c53b3b">one &ldquo;errors&rdquo; queue mixing all three is a queue nobody can ever safely drain</text>
+          </svg>
+        </div>
+        <div class="controls"></div>
+        <div class="narration"></div>
+      </div>
+    </section>
+
+    <section id="concepts">
+      <h2>Key concepts</h2>
+      <div class="terms">
+        <div class="term"><b>Integration styles</b><span>The four ways applications are connected: file transfer, shared database, remote procedure invocation, and messaging. The book argues for the fourth.</span><template class="term-detail" data-see="Message channel, Messaging endpoint, Message">
+        <p>The book opens by comparing the options rather than assuming messaging, which is more honest than most pattern catalogues and worth repeating because the first three are still everywhere.</p>
+        <table><tr><th>Style</th><th>Coupling</th><th>Timeliness</th><th>Where it still wins</th></tr>
+        <tr><td>File transfer</td><td>Low</td><td>Poor — batch</td><td>Bulk, partner exchange, nightly loads</td></tr>
+        <tr><td>Shared database</td><td>Very high</td><td>Immediate</td><td>One team owning both sides, consistency essential</td></tr>
+        <tr><td>Remote procedure invocation</td><td>High — both must be up</td><td>Immediate</td><td>Request/response where the caller needs the answer now</td></tr>
+        <tr><td>Messaging</td><td>Low</td><td>Near-immediate</td><td>Everything else, at a cost in complexity</td></tr></table>
+        <p>The honest reading is that messaging trades <em>simplicity</em> for <em>decoupling and resilience</em>. An RPC call that fails tells you immediately; a message that fails tells you eventually, somewhere else, in a queue you have to remember to look at. That trade is usually right at scale and frequently wrong for two services owned by one team.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The remaining 61 patterns elaborate the fourth style, starting from the Message channel.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Message channel</b><span>The pipe between sender and receiver. Choosing one channel per message type, rather than one channel for everything, is the first design decision.</span><template class="term-detail" data-see="Point-to-point channel, Publish-subscribe channel, Dead letter channel, Datatype channel">
+        <p>A channel is a logical address — a queue, a topic, a subject, a stream. The patterns deliberately avoid broker vocabulary so the designs survive a change of broker.</p>
+        <p>The core varieties:</p>
+        <table><tr><th>Pattern</th><th>Delivery</th><th>Use</th></tr>
+        <tr><td>Point-to-Point Channel</td><td>Exactly one consumer receives each message</td><td>Work to be done once</td></tr>
+        <tr><td>Publish-Subscribe Channel</td><td>Every subscriber receives a copy</td><td>Facts others may care about</td></tr>
+        <tr><td>Datatype Channel</td><td>One channel per message type</td><td>So consumers need no type dispatch</td></tr>
+        <tr><td>Invalid Message Channel</td><td>Messages that cannot be parsed</td><td>Permanent failures</td></tr>
+        <tr><td>Dead Letter Channel</td><td>Messages the broker could not deliver</td><td>Infrastructure failures</td></tr></table>
+        <p><b>Datatype Channel</b> is the quietly important one. Putting several message types on one channel forces every consumer to inspect and discard, which looks like a small cost and becomes the reason you cannot scale one message type independently of another.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Carries a Message to a Messaging endpoint; failures divert to the Dead letter channel or Invalid message channel.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Point-to-point channel</b><span>One message, one consumer — even with many consumers attached. The pattern behind work queues.</span><template class="term-detail" data-see="Publish-subscribe channel, Competing consumers, Message channel">
+        <p>The broker guarantees that exactly one of the attached consumers receives each message. Add consumers and you add throughput, not duplication.</p>
+        <p>This is what a classic queue gives you, and it is the right choice whenever the message represents <b>work to be done once</b>: process this payment, resize this image, send this email. Doing it twice is a bug.</p>
+        <p>The thing to internalise is that scaling out consumers gives up ordering. Three consumers taking messages 1, 2 and 3 concurrently will finish in an unpredictable order, so any ordering requirement must come from somewhere else — a partition key, a sequence number plus a Resequencer, or a single consumer and lower throughput.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Scaled with Competing consumers; the alternative is the Publish-subscribe channel.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Publish-subscribe channel</b><span>Every subscriber gets its own copy. The sender does not know, and must not care, who is listening.</span><template class="term-detail" data-see="Point-to-point channel, Message, Durable subscriber, Wire tap">
+        <p>A topic. The publisher emits once; the broker copies to each subscriber. New subscribers can be added without the publisher changing, which is the decoupling everyone is after.</p>
+        <p>The cost is the same property seen from the other side: <b>you no longer know who is listening</b>. A field you consider internal is being parsed by a team you have not met, and you will discover this when you remove it. This is why published events deserve explicit schemas and versioning discipline that commands do not.</p>
+        <p>The <b>Durable Subscriber</b> variant matters more than it looks. A non-durable subscriber misses everything sent while it is disconnected; a durable one has messages held for it. The default is usually non-durable, and the resulting data loss is silent and only visible later as a reconciliation gap.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Carries Event messages; Wire tap is a disciplined way of adding an observer to one.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Message</b><span>The unit of transfer, with a header the infrastructure reads and a body the application reads. Three kinds: command, document, event.</span><template class="term-detail" data-see="Command message, Document message, Event message, Correlation identifier">
+        <p>The header/body split is the structural idea and it is worth enforcing. Routing, correlation, expiry and tracing read <b>headers</b>; business logic reads the <b>body</b>. A router that parses the body to find a routing key has coupled your infrastructure to your domain schema, and a schema change now breaks the pipeline rather than one consumer.</p>
+        <p>The three kinds differ in intent, and the intent determines what you owe the recipient:</p>
+        <table><tr><th>Kind</th><th>Intent</th><th>Sender expects</th></tr>
+        <tr><td>Command Message</td><td>Do this</td><td>It to be done, once</td></tr>
+        <tr><td>Document Message</td><td>Here is data</td><td>Nothing in particular</td></tr>
+        <tr><td>Event Message</td><td>This happened</td><td>Nothing — it is a notification</td></tr></table>
+        <p>Confusing Event and Command is the most consequential mix-up in event-driven systems. <code>OrderPlaced</code> is a fact, and the publisher must not care what happens next; <code>ShipOrder</code> is an instruction with an expectation of fulfilment. Naming an instruction like a fact — <code>OrderShippingRequested</code> — gets you the coupling of a command with the delivery guarantees of an event.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Travels a Message channel; carries a Correlation identifier for the Aggregator.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Command message</b><span>An instruction to do something, sent to exactly one handler. Named with a verb, delivered point-to-point.</span><template class="term-detail" data-see="Message, Event message, Point-to-point channel, Idempotent receiver">
+        <p><code>ShipOrder</code>, <code>ChargeCard</code>, <code>SendInvoice</code>. The sender is asking for an action and has an expectation that it happens.</p>
+        <p>Conventions that save arguments later: name with an imperative verb, send to a point-to-point channel, and make the handler idempotent because the command <em>will</em> be delivered twice at some point.</p>
+        <pre class="language-csharp"><code class="language-csharp">public record ShipOrder(Guid OrderId, string Warehouse, Guid CommandId);</code></pre><p>That <code>CommandId</code> is doing real work — it is the idempotency key the handler dedupes on. A command without a stable identifier cannot be safely retried, and a command that cannot be safely retried cannot be sent over a messaging transport at all.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The counterpart to an Event message; demands an Idempotent receiver.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Event message</b><span>A notification that something happened. Published, not sent; the publisher does not know or care who reacts.</span><template class="term-detail" data-see="Message, Command message, Publish-subscribe channel">
+        <p><code>OrderPlaced</code>, <code>PaymentReceived</code>, <code>AddressChanged</code>. Past tense, always — the tense is the design. A past-tense name makes it structurally awkward to encode an expectation, which is exactly the discipline you want.</p>
+        <p>The hard design question is <b>how much to include</b>. A thin event carries only identifiers and forces every consumer to call back for detail, which recreates the coupling you were avoiding and puts load on the publisher. A fat event carries everything and becomes a published schema you can never change.</p>
+        <table><tr><th>Shape</th><th>Carries</th><th>Trade</th></tr>
+        <tr><td>Thin / notification</td><td><code>{ orderId }</code></td><td>Consumers must call back; publisher becomes a hot dependency</td></tr>
+        <tr><td>Fat / event-carried state</td><td>The whole order</td><td>Consumers are autonomous; the schema is now a public contract</td></tr>
+        <tr><td>Delta</td><td>What changed</td><td>Compact; consumers must hold prior state</td></tr></table>
+        <p>The usual good answer is a moderately fat event containing what consumers demonstrably need, with explicit versioning — and the willingness to add fields but never remove them.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Published to a Publish-subscribe channel; contrast with the Command message.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Pipes and filters</b><span>Decompose processing into independent steps connected by channels. Each step knows nothing of its neighbours, so steps can be reordered, reused or scaled individually.</span><template class="term-detail" data-see="Message channel, Message router, Message translator">
+        <p>The architectural pattern underneath the whole catalogue. Each filter does one thing, reads from a channel and writes to a channel, and has no knowledge of what is upstream or downstream.</p>
+        <p>Three properties follow, and they are why the style survives:</p>
+        <ul>
+        <li><b>Independently testable.</b> A filter takes a message and returns messages. No broker required to test it.</li>
+        <li><b>Independently scalable.</b> The enricher calling a slow service can have ten instances while the router has one.</li>
+        <li><b>Composable.</b> Insert a Wire tap, swap a translator, add a step — without touching the neighbours.</li>
+        </ul>
+        <p>The cost is latency per hop and the operational reality that a pipeline of eight components has eight places to look when something stops. This is the trade that makes <b>Message History</b> and <b>Wire tap</b> worth building early rather than after the first incident.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Message routers and Message translators are the two kinds of filter.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Message router</b><span>Consumes a message and republishes it to a different channel, unchanged. It decides where, never what.</span><template class="term-detail" data-see="Content-based router, Message filter, Recipient list, Routing slip">
+        <p>The discipline that a router must not modify the message is what makes a pipeline analysable. Once a component both routes and transforms, you can no longer reason about either independently, and the component becomes the one nobody wants to touch.</p>
+        <p>The family:</p>
+        <table><tr><th>Pattern</th><th>Decides by</th></tr>
+        <tr><td>Content-Based Router</td><td>Inspecting the message</td></tr>
+        <tr><td>Message Filter</td><td>Discarding what does not match</td></tr>
+        <tr><td>Dynamic Router</td><td>Rules that change at runtime</td></tr>
+        <tr><td>Recipient List</td><td>Computing a set of destinations</td></tr>
+        <tr><td>Splitter</td><td>Producing several messages</td></tr>
+        <tr><td>Aggregator</td><td>Combining several into one</td></tr>
+        <tr><td>Resequencer</td><td>Restoring order</td></tr>
+        <tr><td>Routing Slip</td><td>A route attached to the message itself</td></tr></table>
+        <p><b>Routing Slip</b> is the under-used one. Attaching the itinerary to the message means no central component holds the workflow, which suits processes that vary per message — a different approval chain per customer, say — without a rules engine in the middle.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>A kind of filter in Pipes and filters; distinct from the Message translator by design.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Content-based router</b><span>Routes by looking inside the message body. Powerful, and it couples the router to the payload schema.</span><template class="term-detail" data-see="Message router, Message filter, Datatype channel">
+        <pre class="language-csharp line-numbers"><code class="language-csharp">// Camel-style routing expressed in MassTransit terms
+var destination = order switch
+{
+    { Priority: "express" }        =&gt; expressChannel,
+    { Total: &gt; 10_000m }           =&gt; manualReviewChannel,
+    { Country: not "GB" }          =&gt; internationalChannel,
+    _                              =&gt; standardChannel,
+};</code></pre><p>The trade is explicit: the router now knows the order schema, so a schema change can break routing for messages that no consumer would otherwise have cared about.</p>
+        <p>Two mitigations are worth knowing. Promote the routing-relevant field into a <b>header</b>, so the router reads a small stable contract rather than the body. Or use a <b>Datatype Channel</b> — let the producer publish express orders to a different channel in the first place, and delete the router.</p>
+        <p>The second is usually better when the distinction is known at publish time. Routers earn their place when the decision depends on information the producer does not have.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>A Message router that reads the body; often replaceable by a Datatype channel.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Message filter</b><span>Discards messages that do not match a criterion. The consumer-side alternative is a Selective Consumer, and which you pick decides where the load lands.</span><template class="term-detail" data-see="Content-based router, Message channel, Publish-subscribe channel">
+        <p>A Message Filter is a filter component in the pipeline: messages arrive, non-matching ones are dropped, matching ones continue. A <b>Selective Consumer</b> instead expresses the criterion at subscription time, so the broker never delivers the rest.</p>
+        <table><tr><th></th><th>Message Filter</th><th>Selective Consumer</th></tr>
+        <tr><td>Where the work happens</td><td>Your pipeline</td><td>The broker</td></tr>
+        <tr><td>Network traffic</td><td>All messages delivered</td><td>Only matches delivered</td></tr>
+        <tr><td>Flexibility</td><td>Arbitrary logic</td><td>Whatever the broker's selector supports</td></tr>
+        <tr><td>Observability</td><td>You can count what was dropped</td><td>Drops are invisible to you</td></tr></table>
+        <p>Prefer the broker-side filter when it can express the criterion, for the obvious reason that not moving data is cheaper than moving and discarding it. Keep the pipeline-side filter when the logic is complex or when you need to count and alert on what is being dropped — a filter silently discarding 90% of traffic is indistinguishable from a broken upstream unless something counts.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>A degenerate Content-based router with one destination and a bin.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Splitter</b><span>Breaks one message into several, each processed independently. Trivial to write, and it changes the failure model completely.</span><template class="term-detail" data-see="Aggregator, Correlation identifier, Message router">
+        <p>One order with twelve line items becomes twelve messages. Each can be processed in parallel by different consumers, which is the attraction.</p>
+        <p>The consequence that catches teams is that <b>the parts can now fail independently</b>. Before the splitter there was one message that either succeeded or did not; after it there are twelve, and three can fail while nine succeed — leaving a partially-processed order that no single component is aware of.</p>
+        <p>Three things to decide before writing one:</p>
+        <ul>
+        <li><b>Correlation.</b> Every part must carry the parent's id, or nothing can be reassembled or reconciled.</li>
+        <li><b>Sequence.</b> Where order matters, number the parts — <code>3 of 12</code> — so a Resequencer or Aggregator can restore it.</li>
+        <li><b>Partial failure.</b> What is the state of the order when nine of twelve succeed? Someone must own that answer, and it is a business decision.</li>
+        </ul>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The inverse of the Aggregator; both depend on the Correlation identifier.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Aggregator</b><span>Combines related messages into one. The only stateful pattern in the core set, and the one that fails in production.</span><template class="term-detail" data-see="Splitter, Correlation identifier, Scatter-gather">
+        <p>An Aggregator holds messages until a <b>completeness condition</b> is met, then emits one combined message. Everything hard about messaging converges here.</p>
+        <p>Four questions must be answered, and all four are business decisions rather than technical ones:</p>
+        <table><tr><th>Question</th><th>Typical answers</th></tr>
+        <tr><td>Which messages belong together?</td><td>By correlation id</td></tr>
+        <tr><td>When is it complete?</td><td>All <em>n</em> parts, or a timeout, or first <em>n</em></td></tr>
+        <tr><td>What if one never arrives?</td><td>Emit partial and flag; or fail the whole; or escalate</td></tr>
+        <tr><td>Where does the state live?</td><td>In memory — which is wrong — or a durable store</td></tr></table>
+        <p>The last row is where real systems break. An in-memory aggregator loses everything it is holding when the process restarts, and it cannot be scaled out because two instances each hold half the parts and neither ever completes. Durable state, keyed by correlation id, is the only production-viable answer.</p>
+        <p>The timeout is not optional either. Without one, a missing part means the aggregate waits forever and the memory never releases.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The inverse of the Splitter; Scatter-gather is a Recipient List plus an Aggregator.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Scatter-gather</b><span>Send a request to several recipients and combine their replies. A Recipient List plus an Aggregator, with the latency of the slowest.</span><template class="term-detail" data-see="Aggregator, Recipient list, Correlation identifier">
+        <p>The classic case is asking three suppliers for a quote and taking the best. The pattern is a composition: a Recipient List fans the request out, an Aggregator collects the replies.</p>
+        <p>The property to design around is that <b>your latency is the slowest responder's</b> — unless you decide otherwise, which is exactly what the Aggregator's completeness condition is for.</p>
+        <table><tr><th>Completeness condition</th><th>Behaviour</th></tr>
+        <tr><td>All replies</td><td>Slowest responder sets latency; one timeout stalls everything</td></tr>
+        <tr><td>First <em>n</em> of <em>m</em></td><td>Bounded by the <em>n</em>-th fastest</td></tr>
+        <tr><td>Timeout, best effort</td><td>Bounded; may use fewer quotes</td></tr>
+        <tr><td>First acceptable</td><td>Fastest; may miss a better answer</td></tr></table>
+        <p>"Timeout, best effort" is usually right for quote-style problems, and the design question that follows is what the business wants when only one of three suppliers replies in time. Answer that before writing the code, because it will happen on day one.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Built from a Recipient list and an Aggregator, and inherits all the Aggregator's difficulties.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Recipient list</b><span>A router that computes a set of destinations and sends a copy to each. Publish-subscribe where the sender decides the audience.</span><template class="term-detail" data-see="Publish-subscribe channel, Scatter-gather, Message router">
+        <p>The distinction from a Publish-Subscribe Channel is about who controls the audience, and it matters more than it first appears.</p>
+        <table><tr><th></th><th>Publish-Subscribe</th><th>Recipient List</th></tr>
+        <tr><td>Who decides the audience</td><td>The subscribers</td><td>The sender</td></tr>
+        <tr><td>Sender knows recipients</td><td>No</td><td>Yes</td></tr>
+        <tr><td>Add a recipient</td><td>Subscribe</td><td>Change the sender's logic</td></tr>
+        <tr><td>Auditable</td><td>Hard — who was subscribed then?</td><td>Easy — the list was computed and can be logged</td></tr></table>
+        <p>Choose a Recipient List when the audience genuinely depends on message content — this quote goes to suppliers who stock this product — or when you must be able to prove afterwards who received what. Choose publish-subscribe when the audience is a matter of standing interest.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The fan-out half of Scatter-gather.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Message translator</b><span>Changes a message's format without changing its destination. The counterpart to the router, and the component that keeps systems independent.</span><template class="term-detail" data-see="Normalizer, Canonical data model, Content enricher, Content filter">
+        <p>Two systems that must talk and disagree about format: the translator is what keeps either from having to change. It is the integration-level expression of the same idea as an anti-corruption layer.</p>
+        <p>The family, by what they do to the content:</p>
+        <table><tr><th>Pattern</th><th>Effect</th></tr>
+        <tr><td>Envelope Wrapper</td><td>Wraps for transport, unwraps after</td></tr>
+        <tr><td>Content Enricher</td><td>Adds data the sender did not have</td></tr>
+        <tr><td>Content Filter</td><td>Removes data the receiver should not see</td></tr>
+        <tr><td>Claim Check</td><td>Replaces a payload with a reference</td></tr>
+        <tr><td>Normalizer</td><td>Many formats in, one out</td></tr>
+        <tr><td>Canonical Data Model</td><td>A shared intermediate format</td></tr></table>
+        <p>Keeping translation separate from routing is what makes a pipeline debuggable: when the output is wrong you look at translators, when it went to the wrong place you look at routers, and these are different investigations.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>A kind of filter in Pipes and filters; the Normalizer and Canonical data model are strategies for organising many of them.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Content enricher</b><span>Adds information the message did not carry, usually by calling out to another system. A synchronous dependency inside an asynchronous pipeline.</span><template class="term-detail" data-see="Message translator, Content filter, Claim check">
+        <p>The order arrives with a customer id; the fulfilment system needs the full address. An enricher looks it up and adds it.</p>
+        <p>The thing to be deliberate about is that an enricher typically makes a <b>synchronous call inside an asynchronous pipeline</b>, which quietly reintroduces the coupling messaging was adopted to remove. If the customer service is down, the pipeline stalls — and it stalls somewhere people are not looking, because the queue depth grows silently.</p>
+        <p>Mitigations, in order of preference:</p>
+        <ol>
+        <li><b>Have the producer include it.</b> The best enricher is the one you did not need.</li>
+        <li><b>Cache aggressively.</b> Addresses change rarely; a local cache with a long TTL removes most calls.</li>
+        <li><b>Circuit-break and divert.</b> On failure, route to a retry channel rather than blocking the pipeline.</li>
+        </ol>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The inverse of the Content filter; both are Message translators.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Content filter</b><span>Removes data from a message — because the receiver must not see it, or because it is noise. The inverse of the enricher.</span><template class="term-detail" data-see="Content enricher, Message translator, Claim check">
+        <p>Two distinct uses that are worth keeping separate in your head.</p>
+        <p><b>Simplification</b>: a 200-field record from a mainframe, of which the receiver needs six. Stripping the rest makes downstream code comprehensible and the messages smaller.</p>
+        <p><b>Minimisation</b>: removing data the receiver has no business seeing — payment details, personal data, anything with a regulatory consequence. This is a compliance control, and it is one of the strongest arguments for a translator at the boundary: the filtering happens in one place that can be audited, rather than relying on every consumer to ignore what it should not have.</p>
+        <p>For the second use, place the filter as close to the source as possible. Data removed at the boundary never enters the broker, never appears in a dead letter queue, and never ends up in a trace.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The inverse of the Content enricher; Claim check is a specialised form for large payloads.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Claim check</b><span>Store the payload elsewhere and put a reference in the message. For payloads too large, too sensitive, or too rarely needed to travel on the bus.</span><template class="term-detail" data-see="Content filter, Message translator, Message channel">
+        <p>The message carries a key; the data sits in object storage or a database. The receiver fetches it if and when it needs it.</p>
+        <pre class="language-csharp line-numbers"><code class="language-csharp">// Before: a 40 MB scan on every message
+public record DocumentReceived(Guid Id, byte[] Content);
+
+// After: the claim check
+public record DocumentReceived(Guid Id, Uri ContentRef, string Sha256, long Bytes);</code></pre><p>Three reasons to reach for it, and the third is the one people miss:</p>
+        <ul>
+        <li><b>Size.</b> Brokers degrade badly with large messages; most have hard limits (256 KB on SQS, a default 1 MB on Kafka).</li>
+        <li><b>Sensitivity.</b> Keeping the payload out of the broker keeps it out of dead letter queues, traces and backups.</li>
+        <li><b>Rarity.</b> If only one consumer in five needs the body, four fetches are avoided entirely.</li>
+        </ul>
+        <p>The cost is a second store with its own lifecycle. Decide up front who deletes the payload and when — a claim check whose data is garbage-collected before a retry is a message that can never be processed.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>A Message translator that replaces content with a reference.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Normalizer</b><span>Routes each incoming format to a translator that converts it to a common shape. One translator per source format, one shape downstream.</span><template class="term-detail" data-see="Canonical data model, Message translator, Content-based router">
+        <p>Four partners send four different order formats. A Normalizer detects the format, dispatches to the matching translator, and emits the canonical shape. Everything downstream is written once.</p>
+        <p>This is the pragmatic, incremental way to get most of a Canonical Data Model's benefit. The normalizer exists at the boundary where the variety actually is, rather than imposing a model on the whole organisation. Adding a fifth partner means writing one translator and touching nothing else — which is the test of whether your integration layer is doing its job.</p>
+        <p>It is also the honest place to put ugliness. The translator for the partner who sends dates as <code>DDMMYY</code> strings and encodes quantity in a comment field is going to be unpleasant, and the normalizer gives that unpleasantness a single well-named home.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The practical, bounded implementation of a Canonical data model.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Canonical data model</b><span>A shared format all systems translate to and from, so n systems need n translators instead of n squared. The most contested pattern in the book.</span><template class="term-detail" data-see="Normalizer, Message translator, Anti-corruption layer">
+        <p>With point-to-point translation, connecting <em>n</em> systems needs up to <em>n</em>(<em>n</em>−1) translators. With a canonical model it is 2<em>n</em>. At five systems that is 20 versus 10; at fifteen it is 210 versus 30, which is the argument.</p>
+        <p>The book is unusually candid about the costs, and they are real:</p>
+        <ul>
+        <li><b>It becomes a bottleneck.</b> Every new field needs agreement from parties who do not care, so changes take months.</li>
+        <li><b>It becomes political.</b> Whose definition of <em>customer</em> wins is not a technical question, and the answer is usually "whoever has the most organisational weight".</li>
+        <li><b>It drifts towards a superset.</b> Accommodating everyone, it ends up containing every field any system ever needed, serving none of them well.</li>
+        </ul>
+        <p>The workable middle ground is a canonical model <b>per bounded context or per integration domain</b> rather than per enterprise: one for order integration, one for customer, with explicit translation between them. Small enough to agree on, large enough to pay for itself.</p>
+        <p>Enterprise-wide canonical data model programmes have a poor record, and it is worth knowing that before starting one.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Normalizer is its bounded form; an Anti-Corruption Layer is the same instinct applied inside one system's boundary.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Correlation identifier</b><span>An identifier tying related messages together — a reply to its request, a split part to its parent. Without it, aggregation and tracing are impossible.</span><template class="term-detail" data-see="Aggregator, Splitter, Request-reply, Message history">
+        <p>A header, present on every message, that links it to whatever it belongs to. Deceptively simple, and the pattern whose absence causes the most unrecoverable situations.</p>
+        <pre class="language-csharp"><code class="language-csharp">public record OrderLine(Guid LineId, Guid CorrelationId, string Sku, int Qty);
+//                                   ^ the parent order, carried on every part</code></pre><p>Three uses, and the third is the one that saves you:</p>
+        <ul>
+        <li><b>Aggregation.</b> The Aggregator groups by it. Without it there is no grouping key and no recovery.</li>
+        <li><b>Request-reply.</b> The reply carries the request's id, so the sender can match it to a pending call.</li>
+        <li><b>Debugging.</b> With a correlation id on every message and in every log line, tracing one business transaction across eight services is a query. Without it, it is an afternoon.</li>
+        </ul>
+        <p>Modern distributed tracing is this pattern generalised — a trace id propagated through headers is a correlation identifier with tooling around it.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Required by the Aggregator and Request-reply; the foundation of Message history.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Request-reply</b><span>Two messages and two channels: a request carrying a Return Address, and a reply carrying the Correlation Identifier.</span><template class="term-detail" data-see="Correlation identifier, Return address, Message channel">
+        <p>Messaging is one-way, so a round trip is built from two one-way messages. Two supporting patterns make it work: the <b>Return Address</b> header tells the receiver where to reply, and the <b>Correlation Identifier</b> lets the sender match reply to request.</p>
+        <p>The Return Address is what keeps the receiver reusable. Hard-coding a reply channel means the component serves one caller; reading it from the header means any caller can use it.</p>
+        <p>The design question is whether to block. A <b>synchronous</b> request-reply blocks the caller's thread waiting — simple, and it reintroduces exactly the coupling and failure modes of RPC, including an unbounded wait if the reply never comes. An <b>asynchronous</b> one returns immediately and handles the reply as a separate message, which is more code and keeps the resilience.</p>
+        <p>If you find yourself building synchronous request-reply over a message broker for a user-facing call, consider whether gRPC or HTTP would serve better. Using a broker for RPC gets you RPC's coupling plus a broker's operational cost.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Uses a Return address and a Correlation identifier.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Return address</b><span>A header saying where the reply should go, so a receiver can serve many callers without knowing any of them.</span><template class="term-detail" data-see="Request-reply, Correlation identifier, Message channel">
+        <p>One header, and it is what makes a request-handling service reusable rather than bound to a single caller.</p>
+        <p>It is also a security consideration that is easy to miss. The return address is caller-supplied input, so a service that blindly replies to whatever channel is named can be induced to send data to a channel the caller should not have access to. Validate it against an allow-list on anything crossing a trust boundary, for the same reason you would validate a redirect URL.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The outbound half of Request-reply, paired with the Correlation identifier on the way back.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Dead letter channel</b><span>Where the broker puts messages it could not deliver. The broker's decision, not your handler's — which is why it is not the same as a failure queue.</span><template class="term-detail" data-see="Invalid message channel, Guaranteed delivery, Message expiration">
+        <p>Messages land here for infrastructure reasons: expiry, no route, queue full, delivery attempts exhausted. Every real broker implements it.</p>
+        <p>The distinction people blur, and the one worth holding:</p>
+        <table><tr><th></th><th>Dead Letter Channel</th><th>Invalid Message Channel</th></tr>
+        <tr><td>Decided by</td><td>The broker</td><td>Your consumer</td></tr>
+        <tr><td>Reason</td><td>Could not be delivered</td><td>Delivered but unusable</td></tr>
+        <tr><td>Example</td><td>TTL expired; queue full</td><td>Malformed JSON; failed validation</td></tr>
+        <tr><td>Usual fix</td><td>Infrastructure, then replay</td><td>Fix the producer; replay rarely helps</td></tr></table>
+        <p>Whatever you do with them, <b>monitor and alert on depth</b>. The characteristic failure is a dead letter queue nobody watches, discovered during an incident months later containing forty thousand messages — at which point nobody can tell which are safe to replay, so none are, and the data is written off.</p>
+        <p>Set a retention policy and a depth alarm on day one, not after.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Distinct from the Invalid message channel; closely tied to Message expiration.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Invalid message channel</b><span>Where a consumer puts messages it cannot process at all. Separate from the dead letter channel, because the cause and the response differ.</span><template class="term-detail" data-see="Dead letter channel, Idempotent receiver, Message translator">
+        <p>The message arrived intact and the consumer cannot make sense of it: schema violation, missing required field, a value no enum covers. Retrying will fail identically every time.</p>
+        <p>This is why the separation from retryable failures matters so much in practice. A poison message that is retried forever will, depending on the broker, block the channel behind it, consume a consumer indefinitely, or cycle endlessly through a retry queue generating load and alerts.</p>
+        <pre class="language-csharp line-numbers"><code class="language-csharp">try
+{
+    var order = Parse(message);                 // throws on malformed input
+    await handler.HandleAsync(order);
+}
+catch (ValidationException ex)                   // permanent: never retry
+{
+    await invalidChannel.SendAsync(message, reason: ex.Message);
+}
+catch (TransientException)                       // temporary: retry with backoff
+{
+    throw;
+}</code></pre><p>Catching the two separately is the whole pattern, and it is a handful of lines that prevents an entire class of outage.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Paired with the Dead letter channel as the two destinations for unprocessable messages.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Guaranteed delivery</b><span>The broker persists the message before acknowledging the sender, so it survives a crash. It guarantees durability, not correctness.</span><template class="term-detail" data-see="Dead letter channel, Idempotent receiver, Outbox pattern">
+        <p>The message is written to disk before the producer's <code>send</code> returns. Restart the broker and it is still there.</p>
+        <p>What it does <b>not</b> give you is the part teams assume:</p>
+        <ul>
+        <li>It does not guarantee the message is <em>valid</em>.</li>
+        <li>It does not guarantee the consumer can process it.</li>
+        <li>It does not guarantee <b>exactly once</b> — a delivery acknowledgement can be lost, producing a redelivery.</li>
+        <li>It does not cover the gap between your database transaction and the <code>send</code>. If the transaction commits and the process dies before the send, the message never existed. That gap is what the <b>outbox pattern</b> exists to close.</li>
+        </ul>
+        <p>The cost is latency and throughput: a disk write and usually a replication round trip on the send path. For high-volume, low-value messages — telemetry, cache invalidations — turning it off is a legitimate choice, and worth making explicitly rather than by default.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Makes retries likely, which makes the Idempotent receiver mandatory.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Competing consumers</b><span>Several consumers on one point-to-point channel, each taking different messages. The standard way to scale throughput — and the standard way to lose ordering.</span><template class="term-detail" data-see="Point-to-point channel, Idempotent receiver, Message channel">
+        <p>Attach <em>n</em> consumers to a queue and the broker gives each message to exactly one of them. Throughput scales roughly linearly, and a failed consumer's unacknowledged messages are redelivered to another.</p>
+        <p>Two consequences follow directly, and both bite.</p>
+        <p><b>Ordering is gone.</b> Messages 1, 2 and 3 go to three consumers and finish in whatever order they finish. If order matters, you need a partitioned channel with a key — which is what Kafka's partitions provide — and you accept that throughput for one key is capped at one consumer.</p>
+        <p><b>Duplicates become likely.</b> A consumer that processes a message and dies before acknowledging will have it redelivered. This is not an edge case; it is the normal consequence of at-least-once delivery under failure, and it is why idempotency is a hard requirement rather than a nicety.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Scales a Point-to-point channel; requires an Idempotent receiver.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Idempotent receiver</b><span>A handler that can process the same message twice with no additional effect. Not optional in any system that retries — which is all of them.</span><template class="term-detail" data-see="Competing consumers, Guaranteed delivery, Command message">
+        <p>At-least-once delivery is the realistic guarantee, so duplicates are certain over a long enough window. The receiver must absorb them.</p>
+        <p>Three strategies, in increasing order of cost:</p>
+        <p><b>Naturally idempotent operations.</b> <code>SET status = 'shipped'</code> is safe twice; <code>balance = balance + 50</code> is not. Designing operations to be naturally idempotent removes the problem rather than managing it, and is always worth trying first.</p>
+        <p><b>Deduplication store.</b> Record each processed message id and check before processing. Correct, and requires a store with a retention window longer than your maximum retry horizon.</p>
+        <pre class="language-csharp"><code class="language-csharp">if (!await dedupe.TryAddAsync(message.MessageId, ttl: TimeSpan.FromDays(7)))
+    return;                                  // already handled
+await handler.HandleAsync(message);</code></pre><p><b>Version checks.</b> Carry an expected version and apply conditionally, which rejects the duplicate as a stale write — the optimistic-locking approach.</p>
+        <p>The subtlety that catches people: the dedupe record and the effect must be written in the <b>same transaction</b>. Otherwise a crash between them leaves the effect applied and the dedupe record missing, and the retry duplicates it anyway.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Mandatory under Competing consumers and Guaranteed delivery; see <b>idempotency</b> for the full treatment.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Message expiration</b><span>A time-to-live after which a message is no longer useful. Without it, a queue nobody drains accumulates work that is actively harmful to process.</span><template class="term-detail" data-see="Dead letter channel, Message channel, Guaranteed delivery">
+        <p>Set a TTL on the message; the broker discards or dead-letters it when it passes.</p>
+        <p>The reason this matters more than it sounds is that stale messages are not merely useless — they can be <b>dangerous</b>. A consumer recovering after four hours down and processing four hours of queued "send password reset email" commands will send every one of them. The same is true of price updates, notifications, and anything whose meaning depends on when it arrives.</p>
+        <h4>Reasonable values</h4>
+        <table><tr><th>Message</th><th>Typical TTL</th></tr>
+        <tr><td>Cache invalidation</td><td>seconds to a minute</td></tr>
+        <tr><td>Real-time notification</td><td>a few minutes</td></tr>
+        <tr><td>Email or SMS send</td><td>1–4 hours</td></tr>
+        <tr><td>Order processing command</td><td>hours to a day</td></tr>
+        <tr><td>Financial transaction</td><td>no expiry — it must be processed or escalated</td></tr></table>
+        <p>The last row is the important exception. For anything where losing the message is worse than processing it late, do not set a TTL; route to a dead letter channel with an alert instead, so a human decides.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Expired messages usually land in the Dead letter channel.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Wire tap</b><span>Copy every message on a channel to a second channel for inspection, without disturbing the flow.</span><template class="term-detail" data-see="Message history, Message store, Publish-subscribe channel">
+        <p>A recipient list with two destinations: the real one, and an observer. The primary flow is untouched, which is what distinguishes it from logging inside a consumer.</p>
+        <p>It is the cheapest debugging tool in the catalogue and the one most often built during an incident rather than before. Uses:</p>
+        <ul>
+        <li><b>Debugging.</b> See exactly what is flowing without attaching to production consumers.</li>
+        <li><b>Audit.</b> A tamper-evident record of what was sent, separate from any consumer's logs.</li>
+        <li><b>Testing in production.</b> Tap live traffic into a shadow consumer to validate a new version against real messages without affecting anything.</li>
+        </ul>
+        <p>The caution is that a tap copies <b>everything</b>, including whatever personal or payment data is in those messages, into a second place with its own retention and access rules. Apply a Content Filter to the tapped copy, or accept that you have created a new compliance surface.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Feeds a Message store; the basis of Message history.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Message history</b><span>A list, carried in the message, of every component that has processed it. The answer to 'how did this get here?'</span><template class="term-detail" data-see="Correlation identifier, Wire tap, Pipes and filters">
+        <p>Each component appends its identity as the message passes through, so the message carries its own provenance.</p>
+        <pre class="language-json line-numbers"><code class="language-json">{
+  "correlationId": "8821",
+  "history": [
+    { "component": "ftp-adapter",   "at": "2026-11-30T04:00:12Z" },
+    { "component": "acme-normalizer","at": "2026-11-30T04:00:12Z" },
+    { "component": "order-router",   "at": "2026-11-30T04:00:13Z" }
+  ]
+}</code></pre><p>In a loosely coupled pipeline this is often the only way to answer why a message arrived somewhere unexpected — no single component knows the whole route, which is exactly the property you designed for.</p>
+        <p>Modern distributed tracing supersedes this for most purposes and does it better, with sampling and tooling. The pattern remains useful where tracing is unavailable, where the history must be durable alongside the message for audit, or where the route itself is the business record.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Generalised by distributed tracing; built from the Correlation identifier.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Message store</b><span>Persist a copy of every message for later analysis, replay or audit — without the channel itself having to retain them.</span><template class="term-detail" data-see="Wire tap, Message history, Dead letter channel">
+        <p>Usually fed by a wire tap. The channel keeps its normal retention; the store keeps what you need for longer.</p>
+        <p>The capability worth building it for is <b>replay</b>. A consumer with a bug that mangled three days of messages can be fixed and the messages replayed from the store — provided the consumers are idempotent, which is the precondition that makes replay safe rather than catastrophic.</p>
+        <p>This is also where event sourcing and EIP meet. An event store is a message store promoted to being the system of record, rather than a copy kept alongside one.</p>
+        <p>Decide retention and access deliberately: a message store is a complete record of everything that moved through the system, which is useful and is also the most sensitive single asset in the architecture.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Fed by a Wire tap; enables replay, which depends on the Idempotent receiver.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Messaging gateway</b><span>Wraps messaging so application code calls a method instead of constructing messages. Keeps the domain free of broker vocabulary.</span><template class="term-detail" data-see="Messaging endpoint, Message channel, Anti-corruption layer">
+        <p>Application code calls <code>orders.Ship(orderId, warehouse)</code>. The gateway turns that into a message, publishes it, and handles the reply if there is one.</p>
+        <pre class="language-csharp"><code class="language-csharp">public interface IOrderGateway
+{
+    Task ShipAsync(Guid orderId, string warehouse, CancellationToken ct = default);
+}</code></pre><p>Two things this buys, and the second is the one that pays off:</p>
+        <ul>
+        <li><b>Testability.</b> Domain logic depends on an interface, so tests need no broker.</li>
+        <li><b>Replaceability.</b> Swapping RabbitMQ for SQS, or messaging for HTTP, touches the gateway and nothing else.</li>
+        </ul>
+        <p>The failure mode is a leaky gateway — one whose method signatures contain <code>Message</code>, <code>IBasicProperties</code> or a routing key. If broker types appear in the interface, the abstraction has not been drawn and the coupling is still there, now with an extra layer.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>A Messaging endpoint for outbound traffic, doing for messaging what an Anti-Corruption Layer does for a foreign domain model.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Control bus</b><span>A separate channel carrying management traffic — configuration, health, instructions to components — kept apart from business messages.</span><template class="term-detail" data-see="Message channel, Wire tap, Message store">
+        <p>Pipelines need administration: enable a wire tap, change a log level, pause a consumer, report health. A Control Bus carries that traffic on its own channel.</p>
+        <p>Separation is the point. Management messages on the business channel are subject to business backpressure — exactly the wrong behaviour, since "pause consuming" is most urgently needed when the business channel is backed up. A separate channel keeps the control path available when the data path is in trouble.</p>
+        <p>Today this is often met by other means: a health endpoint, a config service, a service mesh. The pattern still earns its place in pipelines where components are long-lived and distributed, and where you want a uniform way to address all of them.</p>
+        <p>Secure it accordingly. A control bus that can pause consumers and alter routing is a high-value target, and it is routinely built with less authentication than the business channel it manages.</p>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Administers the components of a Pipes and filters pipeline.</li>
+        </ul>
+        </template></div>
+      </div>
+    </section>
+
+    <section id="commands">
+      <h2>Essential patterns in code</h2>
+      <p style="margin:0 0 16px"><span class="note">Camel appears below because its DSL is the patterns made executable — reading it is the fastest way to learn the catalogue.</span></p>
+      <div class="cmd-group">
+        <h3>Routing</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// Content-Based Router — MassTransit
+public class OrderRouter : IConsumer&lt;Order&gt;
+{
+    public Task Consume(ConsumeContext&lt;Order&gt; ctx) =&gt; ctx.Message switch
+    {
+        { Priority: "express" } o =&gt; ctx.Send(_express, o),
+        { Total: &gt; 10_000m } o    =&gt; ctx.Send(_manualReview, o),
+        var o                      =&gt; ctx.Send(_standard, o),
+    };
+}</code></pre><div class="what">Routes, and changes nothing. The moment it also transforms, you lose the ability to reason about either half.</div></div>
+        <div class="cmd"><pre class="language-java line-numbers"><code class="language-java">// The same patterns in Apache Camel, which names them directly
+from("ftp://partner@host/orders")          // Channel Adapter
+  .unmarshal().csv()
+  .to("bean:normalizer")                   // Normalizer
+  .choice()                                // Content-Based Router
+    .when(simple("${body.priority} == 'express'")).to("jms:express")
+    .otherwise().to("jms:standard")
+  .end()
+  .split(body().method("lines"))           // Splitter
+    .enrich("direct:warehouse", new WarehouseStrategy())   // Content Enricher
+  .end()
+  .aggregate(header("orderId"), new OrderStrategy())       // Aggregator
+    .completionSize(3).completionTimeout(30_000)
+  .to("jms:accepted");</code></pre><div class="what">Camel is here because the DSL <em>is</em> the pattern names. One route reads as the whole design.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python"># Content-Based Router — faststream
+@broker.subscriber("orders")
+async def route(order: Order, publisher: Publisher) -&gt; None:
+    topic = (
+        "orders.express" if order.priority == "express"
+        else "orders.review" if order.total &gt; 10_000
+        else "orders.standard"
+    )
+    await publisher.publish(order, topic=topic)</code></pre><div class="what">Same pattern, same discipline: decide the destination, touch nothing else.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Splitter and aggregator</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// Splitter — every part carries the parent's correlation id
+public async Task Consume(ConsumeContext&lt;Order&gt; ctx)
+{
+    var order = ctx.Message;
+    foreach (var (line, i) in order.Lines.Select((l, i) =&gt; (l, i)))
+        await ctx.Publish(new OrderLine(
+            LineId:        Guid.NewGuid(),
+            CorrelationId: order.Id,     // without this, nothing reassembles
+            Sequence:      i,
+            Total:         order.Lines.Count,
+            Sku:           line.Sku,
+            Qty:           line.Qty));
+}</code></pre><div class="what"><code>Sequence</code> and <code>Total</code> are what let the aggregator know when it is done — and know if it never will be.</div></div>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// Aggregator — durable state, a completeness condition, and a timeout.
+public class OrderAggregator : ISaga, InitiatedBy&lt;OrderLineProcessed&gt;
+{
+    public Guid CorrelationId { get; set; }
+    public int Expected { get; set; }
+    public List&lt;Guid&gt; Received { get; set; } = [];
+
+    public async Task Consume(ConsumeContext&lt;OrderLineProcessed&gt; ctx)
+    {
+        if (Received.Contains(ctx.Message.LineId)) return;   // idempotent
+        Received.Add(ctx.Message.LineId);
+        Expected = ctx.Message.Total;
+
+        if (Received.Count == Expected)                       // completeness
+            await ctx.Publish(new OrderAccepted(CorrelationId, Expected));
+    }
+    // plus a scheduled timeout that emits a partial result and flags it
+}</code></pre><div class="what">The only stateful pattern here. In-memory state cannot be scaled out and does not survive a restart.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python"># Aggregator state keyed by correlation id, in Redis rather than memory
+async def on_line_processed(msg: LineProcessed) -&gt; None:
+    key = f"agg:{msg.correlation_id}"
+    added = await redis.sadd(key, str(msg.line_id))     # idempotent by construction
+    if added:
+        await redis.expire(key, 3600)                   # the timeout is not optional
+    if await redis.scard(key) == msg.total:
+        await publish(OrderAccepted(msg.correlation_id, msg.total))</code></pre><div class="what">A set keyed by correlation id handles deduplication and counting at once.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Failure channels</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">try
+{
+    var order = Parse(message);
+    await handler.HandleAsync(order);
+}
+catch (ValidationException ex)      // permanent — retrying cannot help
+{
+    await invalidChannel.SendAsync(message, reason: ex.Message);
+}
+catch (TransientException)          // temporary — let the retry policy run
+{
+    throw;
+}</code></pre><div class="what">Separating permanent from transient failure is a handful of lines and prevents a whole class of outage.</div></div>
+        <div class="cmd"><pre class="language-yaml line-numbers"><code class="language-yaml"># One queue per failure mode, each with its own alarm
+queues:
+  orders:
+    max_receive_count: 5
+    dead_letter: orders-dlq           # broker could not deliver
+  orders-invalid:                     # consumer could not understand
+    retention: 14d
+    alarm_on_depth: 1                 # one is already a bug worth seeing
+  orders-dlq:
+    retention: 14d
+    alarm_on_depth: 10</code></pre><div class="what">An unmonitored dead letter queue is discovered during an incident, containing forty thousand messages nobody dares replay.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Endpoints</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// Messaging Gateway — no broker types in the signature
+public interface IOrderGateway
+{
+    Task ShipAsync(Guid orderId, string warehouse, CancellationToken ct = default);
+}</code></pre><div class="what">If <code>Message</code>, <code>IBasicProperties</code> or a routing key appears here, the abstraction has not been drawn.</div></div>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// Idempotent Receiver — dedupe record and effect in one transaction
+await using var tx = await db.BeginTransactionAsync(ct);
+
+if (!await dedupe.TryAddAsync(ctx.MessageId!.Value, ttl: TimeSpan.FromDays(7), ct))
+    return;                                    // already processed
+
+await orders.ApplyAsync(ctx.Message, ct);
+await tx.CommitAsync(ct);                      // both, or neither</code></pre><div class="what">Separate transactions leave a window where the effect lands and the dedupe record does not.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python"># Claim Check — the message carries a reference, not 40 MB
+@dataclass(frozen=True)
+class DocumentReceived:
+    id: str
+    content_ref: str      # s3://scans/2026/11/8821.pdf
+    sha256: str
+    bytes: int</code></pre><div class="what">Keeps the payload out of the broker, the dead letter queue, the traces and the backups.</div></div>
+      </div>
+    </section>
+
+    <section id="pros-cons">
+      <h2>Pros &amp; cons</h2>
+      <div class="cols">
+        <div class="col good"><h3>Pros</h3><ul>
+          <li>A shared vocabulary that makes designs communicable in a sentence rather than a diagram and a meeting.</li>
+          <li>Each pattern comes with its consequences stated, so choosing one is also choosing what you will have to handle.</li>
+          <li>Implementation-neutral, so the knowledge transfers across brokers, languages and two decades of technology churn.</li>
+          <li>Directly used by Camel, Spring Integration, MassTransit and NServiceBus — learning the names is learning the tools.</li>
+          <li>The failure patterns — dead letter, invalid message, idempotent receiver — are the ones teams otherwise rediscover expensively.</li>
+          <li>Honest about the hard ones: the Aggregator and Canonical Data Model sections lead with their costs.</li>
+        </ul></div>
+        <div class="col bad"><h3>Cons</h3><ul>
+          <li>A 2003 book: no coverage of Kafka-style logs, stream processing, exactly-once semantics or cloud-native eventing.</li>
+          <li>Written around enterprise service buses, so some patterns carry centralised assumptions that fit badly with microservices.</li>
+          <li>Easy to over-apply — a pipeline of eight named patterns where one consumer would have done.</li>
+          <li>Says little about schema evolution, which is where most long-lived integrations actually fail.</li>
+          <li>Nothing on operating the result: no guidance on observability, capacity or on-call for a pipeline.</li>
+          <li>The icon notation is widely used and widely drawn badly, producing diagrams that look rigorous and say little.</li>
+        </ul></div>
+      </div>
+    </section>
+
+    <section id="use-cases">
+      <h2>Concrete use cases</h2>
+      <div class="cards">
+        <div class="card"><h3>Onboarding partners who all send different formats</h3><p>Four partners, four file formats, one order-processing system. A Channel Adapter per transport and a Normalizer per format mean everything downstream sees one canonical shape, and adding a fifth partner is one translator rather than a change across the pipeline.</p></div>
+        <div class="card"><h3>Fanning out an order to several systems</h3><p>A placed order concerns fulfilment, billing, analytics and the customer's email. A Publish-Subscribe Channel carrying an Event Message lets each subscribe independently, so adding fraud screening later requires no change to the order service — which is the decoupling the whole book is arguing for.</p></div>
+        <div class="card"><h3>Processing a batch without losing the parts</h3><p>A 500-line order file needs parallel processing and one final confirmation. A Splitter fans it out with correlation ids, consumers work in parallel, and an Aggregator with a completeness condition and timeout reassembles — including deciding what to emit when line 384 never completes.</p></div>
+        <div class="card"><h3>Integrating a system you cannot change</h3><p>A mainframe emits 200-field fixed-width records. A Channel Adapter gets them onto the bus, a Content Filter strips the 194 fields nobody needs, and a Message Translator produces the modern shape — so one component absorbs the legacy format and nothing downstream knows it exists. The same instinct as an <b>anti-corruption layer</b>, applied at the integration layer.</p></div>
+        <div class="card"><h3>Moving large documents without clogging the broker</h3><p>Scanned documents arrive at 40 MB each. A Claim Check puts the bytes in object storage and the reference in the message, so the broker handles kilobytes, the payload never appears in a dead letter queue or a trace, and only the one consumer that needs the content fetches it.</p></div>
+      </div>
+    </section>
+
+    <section id="when">
+      <h2>When to use / when not to</h2>
+      <span class="note" style="margin:-6px 0 14px">Use the names even where you do not use a framework. The vocabulary is most of the value, and it costs nothing.</span>
+      <div class="cols">
+        <div class="col good"><h3>Use it when…</h3><ul>
+          <li>Several systems must exchange data and you want them independently deployable.</li>
+          <li>Formats differ across sources and you need one shape downstream.</li>
+          <li>Work must be fanned out for parallelism and reassembled afterwards.</li>
+          <li>A legacy system cannot change and something must absorb its format.</li>
+          <li>You are designing failure handling and want the distinctions between poison, transient and undeliverable messages.</li>
+          <li>A team needs shared vocabulary for integration design — this is worth it for the naming alone.</li>
+        </ul></div>
+        <div class="col bad"><h3>Avoid it when…</h3><ul>
+          <li>Two services are owned by one team and both are always up. A direct call via <b>gRPC</b> is simpler and the coupling is not hurting you.</li>
+          <li>The caller genuinely needs the answer now to continue. Synchronous request-reply over a broker gets you RPC's coupling plus a broker's cost.</li>
+          <li>The problem is stream processing — windowing, joins, continuous aggregation. Use <b>Kafka</b> Streams or Flink; these patterns predate that model.</li>
+          <li>It is a straightforward bulk data move. File transfer is an integration style too, and often the right one.</li>
+          <li>You would be building a pipeline of eight components for a transformation one consumer could do.</li>
+          <li>The real problem is schema evolution across versions, which the catalogue barely addresses.</li>
+        </ul></div>
+      </div>
+    </section>
+
+    <section id="gotchas">
+      <h2>Common mistakes &amp; gotchas</h2>
+      <span class="note" style="margin:-6px 0 14px">The patterns are honest about their costs. Most production failures come from adopting one and skipping the paragraph that said what it would cost.</span>
+      <div class="gotcha"><b>An in-memory aggregator</b><span>It works in development and in testing, because nothing restarts and there is one instance. In production the process restarts and loses every partial aggregate it was holding, and scaling to two instances means each holds half the parts and neither ever completes.</span><div class="fix">Fix: Keep aggregator state in a durable store keyed by correlation id, and give it a timeout that emits a partial result. Both are required; the timeout is what stops a missing part holding state forever.</div></div>
+      <div class="gotcha"><b>One queue for all failures</b><span>An <code>errors</code> queue receives malformed messages, transient downstream failures and broker dead letters together. Replaying it reprocesses poison messages that will fail again; not replaying it abandons recoverable work. So nobody drains it, and it becomes a landfill.</span><div class="fix">Fix: Separate channels by cause: invalid message for permanent failures, retry with backoff for transient ones, dead letter for broker-level undeliverables. Alarm on each independently.</div></div>
+      <div class="gotcha"><b>Assuming guaranteed delivery means exactly once</b><span>The name invites it. Guaranteed delivery persists the message before acknowledging the producer — it says nothing about duplicates, and a lost acknowledgement produces redelivery. Handlers written on this assumption double-charge cards.</span><div class="fix">Fix: Treat at-least-once as the guarantee and make every handler an idempotent receiver. Write the dedupe record in the same transaction as the effect.</div></div>
+      <div class="gotcha"><b>A router that also transforms</b><span>It starts as a small convenience — route by type and fix a date format on the way. The component now has two reasons to change, and when the output is wrong nobody can tell whether routing or transformation did it, so it becomes the part of the pipeline everyone avoids.</span><div class="fix">Fix: Keep routers and translators separate, even when it means one more hop. A translator takes a message and returns a message, which makes it the easiest thing in the pipeline to unit test.</div></div>
+      <div class="gotcha"><b>An enterprise-wide canonical data model</b><span>The <em>n</em>-squared argument is real and the programme is still usually a mistake. Every change needs agreement from teams who do not care, so changes take months; the definition of <code>customer</code> becomes political; and the model drifts towards a superset that serves nobody well.</span><div class="fix">Fix: Scope the canonical model per integration domain or bounded context, with explicit translation between them. Small enough to agree on, large enough to pay for itself.</div></div>
+      <div class="gotcha"><b>An unmonitored dead letter queue</b><span>It is configured correctly on day one and watched by nobody. Months later, during an incident, someone finds forty thousand messages in it spanning a year — and because nobody can say which are safe to replay, none are, and the data is written off.</span><div class="fix">Fix: Alarm on depth from the start, with a low threshold on the invalid-message channel in particular. One poison message is already a bug worth seeing.</div></div>
+      <div class="gotcha"><b>A content enricher calling a synchronous service</b><span>It reintroduces exactly the coupling messaging was adopted to remove, and it does so invisibly: when the lookup service is slow, the pipeline stalls and queue depth grows somewhere nobody is watching, rather than failing loudly at the caller.</span><div class="fix">Fix: Prefer having the producer include the data. Otherwise cache aggressively, and circuit-break to a retry channel rather than blocking the pipeline when the dependency is down.</div></div>
+      <div class="gotcha"><b>No correlation identifier</b><span>Messages are split, routed and transformed with no shared id. Aggregation then has no grouping key and cannot be retrofitted, and tracing one business transaction across the pipeline becomes an afternoon of reading timestamps and guessing.</span><div class="fix">Fix: Put a correlation id in the header of every message at the edge of the system, propagate it through every component, and log it on every line. See <b>distributed tracing</b> for the generalised version.</div></div>
+      <div class="gotcha"><b>Building a pipeline before you need one</b><span>The catalogue is seductive, and eight named components feel like architecture. For a transformation one consumer could perform, you have bought eight deployables, eight places to look during an incident, and seven extra hops of latency.</span><div class="fix">Fix: Start with the simplest thing that works and add patterns when a specific pressure demands one. The names are worth knowing long before the components are worth building.</div></div>
+    </section>
+
+    <section id="alternatives">
+      <h2>Alternatives</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Approach</th><th>Best for</th><th>Coupling</th><th>Cost / license</th><th>Key difference vs EIP</th></tr></thead>
+          <tbody>
+            <tr class="self"><td><b>Enterprise Integration Patterns</b></td><td>Message-based integration across systems</td><td>Low</td><td>Free (book is paid)</td><td>—</td></tr>
+            <tr><td><b>Event streaming</b> (Kafka, Flink)</td><td>High-volume streams, replay, stream processing</td><td>Low</td><td>Free / managed</td><td>A durable log rather than queues: consumers hold position, history is replayable</td></tr>
+            <tr><td><b>REST / gRPC</b></td><td>Request/response where the caller needs the answer</td><td>High — both must be up</td><td>Free</td><td>Synchronous and simpler; no broker to operate, no async failure modes</td></tr>
+            <tr><td><b>Workflow engines</b> (Temporal, Durable Functions)</td><td>Long-running processes with compensation</td><td>Medium</td><td>Free / managed</td><td>Orchestration with durable state built in, instead of a Process Manager you write</td></tr>
+            <tr><td><b>ETL / ELT</b> (Airflow, dbt)</td><td>Bulk data movement and transformation</td><td>Low</td><td>Free / managed</td><td>Batch over datasets rather than per-message; different problem shape</td></tr>
+            <tr><td><b>Service mesh</b></td><td>Service-to-service calls with traffic policy</td><td>Medium</td><td>Free</td><td>Operates on synchronous calls; retries and circuit breaking, not routing by content</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ul style="margin-top:12px">
+        <li><b>Pick event streaming</b> when you need replay, very high throughput or stream processing. The EIP vocabulary still applies — Kafka Streams is full of these patterns — but the log model changes consumer design.</li>
+        <li><b>Pick gRPC or REST</b> when the caller must have the answer to continue. Building synchronous request-reply over a broker buys RPC's coupling and a broker's operational cost.</li>
+        <li><b>Pick a workflow engine</b> over a hand-written Process Manager for long-running processes with compensation. Durable state and retries are the hard parts and they are solved there; see <b>saga pattern</b>.</li>
+        <li><b>Pick ETL</b> for bulk dataset movement. File Transfer is an integration style in the book too, and it is frequently the right one.</li>
+        <li><b>Use EIP alongside all of them</b>: the vocabulary describes designs in any of these technologies, which is precisely why it outlived the middleware it was written for.</li>
+      </ul>
+    </section>
+
+    <section id="resources">
+      <h2>Resources</h2>
+      <ul>
+        <li><a href="https://www.enterpriseintegrationpatterns.com/" target="_blank" rel="noopener">Enterprise Integration Patterns — the pattern catalogue</a>: Hohpe's site: every pattern summarised free, with the icon notation the tools adopted. The reference you will actually keep open.</li>
+        <li><a href="https://camel.apache.org/components/next/eips/enterprise-integration-patterns.html" target="_blank" rel="noopener">Apache Camel — EIP reference</a>: The patterns as executable DSL, each with runnable examples. The fastest way to see what a pattern means in practice.</li>
+        <li><a href="https://docs.spring.io/spring-integration/reference/overview.html" target="_blank" rel="noopener">Spring Integration — reference</a>: Another full implementation of the catalogue, with particularly good explanations of the stateful patterns.</li>
+        <li><a href="https://masstransit.io/documentation/patterns" target="_blank" rel="noopener">MassTransit — patterns</a>: The .NET view: sagas, courier, retry and the endpoint patterns as a working library rather than a description.</li>
+        <li><a href="https://martinfowler.com/books/eip.html" target="_blank" rel="noopener">Martin Fowler — Enterprise Integration Patterns</a>: The book's page in Fowler's signature series, with his framing of where it sits among the other pattern catalogues.</li>
+      </ul>
+    </section>
+    <!-- RELATED:START (generated by scripts/build-index.mjs, do not edit) -->
+    <section id="related">
+      <h2>Related pages</h2>
+      <div class="related-list">
+          <a class="related-card" href="idempotency.html">
+            <b>Idempotency &amp; deduplication</b>
+            <span>Exactly-once delivery does not exist. Exactly-once effect does, and this is how you build it.</span>
+            <small>Mentioned here in Key concepts, Essential patterns in code, Pros &amp; cons and Common mistakes &amp; gotchas · Shared tags: messaging</small>
+          </a>
+          <a class="related-card" href="kafka.html">
+            <b>Apache Kafka</b>
+            <span>A distributed, append-only log for events: write once, read by many, replay any time.</span>
+            <small>Mentioned here in Key concepts, When to use / when not to and Alternatives</small>
+          </a>
+          <a class="related-card" href="saga-pattern.html">
+            <b>Saga pattern</b>
+            <span>You cannot roll back a transaction that already committed in someone else's database. You can only do something that undoes it in business terms.</span>
+            <small>Mentioned here in Alternatives and Resources</small>
+          </a>
+          <a class="related-card" href="anti-corruption-layer.html">
+            <b>Anti-Corruption Layer</b>
+            <span>Their model stops at your door. One file knows both languages; nothing else does.</span>
+            <small>Mentioned here in Key concepts · Shared tags: architecture</small>
+          </a>
+          <a class="related-card" href="outbox-pattern.html">
+            <b>Outbox pattern</b>
+            <span>You cannot commit a database and a broker together. So write the message as a row, and let it ride along.</span>
+            <small>Mentioned here in Key concepts · Shared tags: messaging</small>
+          </a>
+          <a class="related-card" href="backpressure.html">
+            <b>Backpressure</b>
+            <span>When a fast producer meets a slow consumer, the queue between them is not a solution. It is where the outage is hiding.</span>
+            <small>Closely related topic</small>
+          </a>
+      </div>
+    </section>
+    <!-- RELATED:END -->
+  </main>
+</div>
+
+<script src="../assets/player.js?v=e9bf1ea3"></script>
+<script>
+createAnimation('anim-pipeline', [
+  { say: "04:00. A partner drops <code>order.csv</code> on an FTP server. Nothing about this is an integration yet — it is a file on a disk, and no amount of monitoring will tell you whether it was processed.", show: ["ep-tok"], hl: ["ep-s1"] },
+  { say: "A <b>Channel Adapter</b> turns it into a message on the bus. One per partner, and the entire rest of the system never learns that an FTP server was involved — which is the point of the pattern.", text: {"ep-tok-t":"OrderReceived","ep-m1":"OrderReceived { partner: ACME, raw: <csv> }","ep-count":"1 message","ep-m2":"The adapter is the only component that knows this partner uses FTP and CSV."} },
+  { say: "A <b>Normalizer</b> converts it to the canonical shape. Four partners send four formats; one translator per format, one shape downstream. Everything after this point is partner-agnostic.", hl: ["ep-s2"], unhl: ["ep-s1"], move: {"ep-tok":[108,0]}, text: {"ep-tok-t":"Order (canonical)","ep-m1":"Order { id: 8821, customer: 4417, lines: [3] }","ep-m2":"Four inbound formats collapse here. Add a fifth partner, add one normalizer."} },
+  { say: "A <b>Content-Based Router</b> looks <em>inside</em> the message and decides. Not a config table, not a header — the body. <code>express</code> orders take a different path from standard ones.", hl: ["ep-s3"], unhl: ["ep-s2"], move: {"ep-tok":[216,0]}, text: {"ep-m2":"Routing on content couples the router to the schema. That is the trade, and it is usually worth it."} },
+  { say: "A <b>Splitter</b>: one order with three line items becomes three messages. Each can now be processed independently, in parallel, by different consumers — and each can fail independently, which is the part people forget.", hl: ["ep-s4"], unhl: ["ep-s3"], move: {"ep-tok":[324,0]}, text: {"ep-tok-t":"OrderLine x3","ep-m1":"OrderLine { order: 8821, sku: ... } x 3","ep-count":"3 messages","ep-m2":"Three messages, all carrying the same correlation id. That id is what makes step 7 possible."} },
+  { say: "A <b>Content Enricher</b> adds the warehouse code, which the partner never sent. It calls out to a service and puts the answer in the message — so downstream stays stateless and needs no lookups of its own.", hl: ["ep-s5"], unhl: ["ep-s4"], move: {"ep-tok":[432,0]}, text: {"ep-m1":"OrderLine { order: 8821, sku: ..., warehouse: LEE-02 }"} },
+  { say: "An <b>Aggregator</b> collects the three back into one. This is the only stateful component in the chain, and every hard question lives here: how many do I expect, how long do I wait, what do I emit if one never arrives?", hl: ["ep-s6"], unhl: ["ep-s5"], move: {"ep-tok":[540,0]}, text: {"ep-tok-t":"OrderAccepted","ep-m1":"OrderAccepted { order: 8821, lines: 3, warehouse: LEE-02 }","ep-count":"1 message","ep-m2":"Completeness condition: all 3 lines, or 30 seconds — then emit a partial and flag it."} },
+  { say: "The <b>Correlation Identifier</b> is what makes that possible. Without an id tying the three lines back to order 8821, the aggregator is looking at three unrelated messages and no amount of cleverness recovers the relationship.", hl: ["ep-s4","ep-s6"] },
+  { say: "A <b>Messaging Gateway</b> delivers it. The receiving application calls a method and gets a result; it never references a queue, a broker or a message type — so it stays testable and the messaging stays replaceable.", hl: ["ep-s7"], unhl: ["ep-s4","ep-s6"], move: {"ep-tok":[648,0]}, text: {"ep-m2":"Seven boxes, seven named patterns, and the whole design fits in one sentence to a colleague."} },
+]);
+
+createAnimation('anim-failure', [
+  { say: "Four messages on the <code>orders</code> channel, waiting.", show: ["ef-msgs"] },
+  { say: "Three <b>Competing Consumers</b> take one each. This is how you get throughput from a point-to-point channel — and, incidentally, how you give up ordering, because nothing coordinates which consumer finishes first.", show: ["ef-cons"] },
+  { say: "Consumer B picks up <code>#3</code> and it fails. Now the only question that matters: <b>why</b>. Conflating the reasons is the single most common messaging mistake.", hl: ["ef-m3","ef-cb"], text: {"ef-cb-t":"#3 failed"} },
+  { say: "<b>Case one — the message is malformed.</b> A date where a number belongs. It will fail identically on every consumer, forever. It belongs in an <b>Invalid Message Channel</b>, and retrying it is pure waste.", show: ["ef-inv"], unhl: ["ef-m3"] },
+  { say: "<b>Case two — the downstream service is down.</b> The message is perfectly valid; the world is temporarily not. This one should be retried, with backoff and jitter, and will probably succeed in ninety seconds.", show: ["ef-retry"] },
+  { say: "<b>Case three — the broker could not deliver it at all.</b> Expired, no route, queue full. That is the broker's own fallback: the <b>Dead Letter Channel</b>. Note this is the broker's decision, not your handler's.", show: ["ef-dlq"] },
+  { say: "Three destinations, because they need three different human responses. One shared <code>errors</code> queue mixes permanently-poisoned messages with transient failures, and nobody can ever safely drain it — so nobody does.", hl: ["ef-inv","ef-dlq"], unhl: ["ef-cb"] },
+  { say: "Underneath it all: <b>Guaranteed Delivery</b> means the broker wrote the message to disk before acknowledging the producer. It survives a broker restart. It does nothing whatsoever about a bad schema.", show: ["ef-notes"], unhl: ["ef-inv","ef-dlq"] },
+  { say: "And because retries exist at all, the handler must be an <b>Idempotent Receiver</b>. At-least-once is a property of any system that retries, not a setting you can turn off — see <b>idempotency</b> for how to build the receiver.", hl: ["ef-notes"] },
+]);
+</script>
+</body>
+</html>
