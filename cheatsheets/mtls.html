@@ -1,0 +1,857 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>mTLS · Tech cheatsheets</title>
+<meta name="description" content="mTLS cheatsheet: the mutual handshake, client certificates and chains of trust, SPIFFE identities, short-lived certificate rotation, service mesh termination, authentication versus authorization, and the failure modes.">
+<meta name="aliases" content="mTLS, mutual TLS, mutual authentication, client certificate, certificate-based authentication, SPIFFE, SPIRE, SVID, workload identity, trust bundle, certificate rotation, service mesh mTLS">
+<meta name="related" content="zero-trust, token-propagation, sidecar-pattern, reverse-proxy, kubernetes">
+<meta name="keywords" content="mtls, tls, pki, workload identity, spiffe, service mesh, zero trust, certificates, security, microservices">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&family=Kalam:wght@400;700&family=Work+Sans:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="../assets/notebook.css?v=94ab1103">
+<script src="../assets/site.js?v=ebce4bd2" defer></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.js" defer></script>
+</head>
+<body data-root="..">
+<div class="layout">
+  <nav class="toc" aria-label="Sections">
+    <a href="#overview">Overview</a>
+    <a href="#architecture">Architecture</a>
+    <a href="#how-it-works">How it works</a>
+    <a href="#concepts">Key concepts</a>
+    <a href="#commands">Commands</a>
+    <a href="#pros-cons">Pros &amp; cons</a>
+    <a href="#use-cases">Use cases</a>
+    <a href="#when">When to use</a>
+    <a href="#gotchas">Gotchas</a>
+    <a href="#alternatives">Alternatives</a>
+    <a href="#resources">Resources</a>
+    <a href="#related">Related</a>
+  </nav>
+
+  <main>
+    <header class="hero" id="overview">
+      <h1>mTLS</h1>
+      <p class="tagline">Ordinary TLS asks whether the server is real. Mutual TLS also asks who is calling.</p>
+      <span class="meta">As of Dec 2026 · TLS 1.3 (RFC 8446) · SPIFFE / SPIRE · Istio, Linkerd and Envoy</span>
+      <p>In ordinary TLS only the server proves who it is. The client verifies a certificate chain, encrypts the connection, and remains anonymous — so the server has to learn who is calling from something carried <em>inside</em> the connection: a token, an API key, a header. All of those are bearer credentials, and a bearer credential works for whoever holds it.</p>
+      <p><b>Mutual TLS</b> makes the client present a certificate too, and prove possession of the matching private key. Identity becomes a property of the connection rather than a string in a header: there is nothing to replay, nothing to leak in a log, and nothing that works from somewhere else.</p>
+      <p>The handshake has been standard for decades; what changed is the operations. Certificates used to be issued by a human, valid for a year, and copied onto servers. Modern workload identity — SPIFFE and SPIRE, service meshes, cloud-native CAs — issues them automatically to attested workloads with an hour-long lifetime, which is why mTLS is now practical across thousands of services. A certificate that expires in an hour needs no revocation list.</p>
+      <p class="meta">mTLS answers "which workload is calling". It does not answer "on whose behalf" — a user's identity still travels as a token above the connection. The two are complementary: certificate-bound tokens (RFC 8705) tie one to the other so a leaked token is unusable from another workload.</p>
+    </header>
+
+    <section id="architecture">
+      <h2>Architecture / mental model</h2>
+      <div class="diagram">
+        <svg viewBox="0 0 800 376" role="img" aria-label="One-way TLS where only the server proves identity, compared with mutual TLS where both do, and the PKI that issues the workload certificates">
+          <defs>
+            <marker id="mt-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+          </defs>
+          <text x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">ordinary TLS answers &ldquo;am I talking to the right server?&rdquo; &mdash; mTLS also answers &ldquo;who is calling me?&rdquo;</text>
+
+          <rect x="20" y="36" width="372" height="150" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="206" y="58" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">TLS &mdash; one-way</text>
+          <rect x="40" y="70" width="110" height="46" rx="5" fill="#fbfcf8" stroke="#d5dccf"/>
+          <text x="95" y="90" font-size="9.5" text-anchor="middle" fill="#23362e">client</text>
+          <text x="95" y="106" font-size="8.5" text-anchor="middle" fill="#c53b3b">anonymous</text>
+          <rect x="262" y="70" width="110" height="46" rx="5" fill="#fbfcf8" stroke="#d5dccf"/>
+          <text x="317" y="90" font-size="9.5" text-anchor="middle" fill="#23362e">server</text>
+          <text x="317" y="106" font-size="8.5" text-anchor="middle" fill="#2f6b3f">presents a certificate</text>
+          <line x1="154" y1="86" x2="256" y2="86" stroke="#5f6f66" stroke-width="1.3" marker-end="url(#mt-arr)"/>
+          <line x1="256" y1="102" x2="154" y2="102" stroke="#2f6b3f" stroke-width="1.5" marker-end="url(#mt-arr)"/>
+          <text x="206" y="138" font-size="9.5" text-anchor="middle" fill="#5f6f66">encrypted, and the server is verified</text>
+          <text x="206" y="156" font-size="9" text-anchor="middle" fill="#c53b3b">the server knows nothing about the caller</text>
+          <text x="206" y="174" font-size="9" text-anchor="middle" fill="#c53b3b">so a token or an API key has to carry that &mdash; and can be stolen</text>
+
+          <rect x="408" y="36" width="372" height="150" rx="8" fill="#e3eedc" stroke="#2f6b3f" stroke-width="2"/>
+          <text x="594" y="58" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">mTLS &mdash; mutual</text>
+          <rect x="428" y="70" width="110" height="46" rx="5" fill="#fbfcf8" stroke="#d5dccf"/>
+          <text x="483" y="90" font-size="9.5" text-anchor="middle" fill="#23362e">client</text>
+          <text x="483" y="106" font-size="8.5" text-anchor="middle" fill="#2f6b3f">presents a certificate</text>
+          <rect x="650" y="70" width="110" height="46" rx="5" fill="#fbfcf8" stroke="#d5dccf"/>
+          <text x="705" y="90" font-size="9.5" text-anchor="middle" fill="#23362e">server</text>
+          <text x="705" y="106" font-size="8.5" text-anchor="middle" fill="#2f6b3f">presents a certificate</text>
+          <line x1="542" y1="86" x2="644" y2="86" stroke="#2f6b3f" stroke-width="1.5" marker-end="url(#mt-arr)"/>
+          <line x1="644" y1="102" x2="542" y2="102" stroke="#2f6b3f" stroke-width="1.5" marker-end="url(#mt-arr)"/>
+          <text x="594" y="138" font-size="9.5" text-anchor="middle" fill="#2f6b3f">both sides proved possession of a private key</text>
+          <text x="594" y="156" font-size="9" text-anchor="middle" fill="#5f6f66">the identity is bound to the connection, not carried in a header</text>
+          <text x="594" y="174" font-size="9" text-anchor="middle" fill="#5f6f66">nothing replayable &mdash; there is no bearer credential to steal</text>
+
+          <rect x="20" y="202" width="760" height="110" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="400" y="222" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">what makes it work at scale: short-lived certificates, issued automatically</text>
+
+          <rect x="44" y="236" width="128" height="56" rx="5" fill="#fbf3c4" stroke="#d9c25a"/>
+          <text x="108" y="256" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="600">root CA</text>
+          <text x="108" y="272" font-size="8.5" text-anchor="middle" fill="#5f6f66">offline, years</text>
+          <text x="108" y="286" font-size="8.5" text-anchor="middle" fill="#5f6f66">in the trust bundle</text>
+
+          <line x1="176" y1="264" x2="200" y2="264" stroke="#5f6f66" stroke-width="1.3" marker-end="url(#mt-arr)"/>
+
+          <rect x="204" y="236" width="128" height="56" rx="5" fill="#fbfcf8" stroke="#a9b5a6"/>
+          <text x="268" y="256" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="600">intermediate CA</text>
+          <text x="268" y="272" font-size="8.5" text-anchor="middle" fill="#5f6f66">online, months</text>
+          <text x="268" y="286" font-size="8.5" text-anchor="middle" fill="#5f6f66">signs workloads</text>
+
+          <line x1="336" y1="264" x2="360" y2="264" stroke="#5f6f66" stroke-width="1.3" marker-end="url(#mt-arr)"/>
+
+          <rect x="364" y="230" width="196" height="68" rx="5" fill="#e3eedc" stroke="#2f6b3f"/>
+          <text x="462" y="248" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="600">workload certificate</text>
+          <text x="462" y="264" font-size="8.5" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">SAN URI: spiffe://acme/ns/shop/sa/orders</text>
+          <text x="462" y="280" font-size="8.5" text-anchor="middle" fill="#2f6b3f">TTL ~1 hour, rotated automatically</text>
+          <text x="462" y="293" font-size="8" text-anchor="middle" fill="#5f6f66">the identity lives in the SAN, not the Common Name</text>
+
+          <line x1="564" y1="264" x2="588" y2="264" stroke="#5f6f66" stroke-width="1.3" marker-end="url(#mt-arr)"/>
+
+          <rect x="592" y="236" width="168" height="56" rx="5" fill="#fbfcf8" stroke="#a9b5a6"/>
+          <text x="676" y="256" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="600">policy</text>
+          <text x="676" y="272" font-size="8.5" text-anchor="middle" fill="#5f6f66">may orders call payments?</text>
+          <text x="676" y="286" font-size="8.5" text-anchor="middle" fill="#c53b3b">authN is not authZ</text>
+
+          <text class="hand" x="20" y="338" font-size="16" fill="#c53b3b">a one-hour certificate needs no revocation list &mdash; it revokes itself</text>
+          <text x="20" y="360" font-size="10.5" fill="#5f6f66">The hard part of mTLS was never the handshake. It is issuing, rotating and distributing certificates to thousands of workloads without anyone touching a file.</text>
+        </svg>
+      </div>
+      <p class="caption">The handshake is the easy half. Issuing and rotating the certificates is the part that decides whether this works.</p>
+    </section>
+
+    <section id="how-it-works">
+      <h2>How it works</h2>
+      <p>The first animation is the handshake itself, message by message, and what each side actually checks. The second is where the real work is — how a workload gets a certificate without anyone copying a file, and how it keeps one.</p>
+      <span class="note" style="margin:-6px 0 14px">an expired certificate is an outage. automate rotation before you enable enforcement.</span>
+      <div class="anim" id="anim-handshake">
+        <h3>1 · The mutual handshake, message by message</h3>
+        <div class="stage">
+          <svg viewBox="0 0 800 342" role="img" aria-label="A TLS 1.3 handshake in which the server requests a client certificate, both sides verify the chain and identity, and application data flows">
+            <defs>
+              <marker id="mh-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+            </defs>
+            <text id="mh-phase" x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">the orders service opens a connection to the payments service</text>
+
+            <rect id="mh-cli" x="20" y="44" width="200" height="86" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="120" y="66" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="700">orders (client)</text>
+            <text id="mh-clit" x="120" y="86" font-size="9" text-anchor="middle" fill="#5f6f66">holds a certificate + private key</text>
+            <text id="mh-clit2" x="120" y="104" font-size="8.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+            <text id="mh-clit3" x="120" y="120" font-size="8.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="mh-wire" x="248" y="44" width="304" height="86" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5" stroke-dasharray="5 3"/>
+            <text id="mh-wiren" x="400" y="64" font-size="10" text-anchor="middle" fill="#23362e" font-weight="600">on the wire</text>
+            <text id="mh-w1" x="400" y="84" font-size="9" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&#8212;</text>
+            <text id="mh-w2" x="400" y="102" font-size="9" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+            <text id="mh-w3" x="400" y="120" font-size="8.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="mh-srv" x="580" y="44" width="200" height="86" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="680" y="66" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="700">payments (server)</text>
+            <text id="mh-srvt" x="680" y="86" font-size="9" text-anchor="middle" fill="#5f6f66">holds a certificate + private key</text>
+            <text id="mh-srvt2" x="680" y="104" font-size="8.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+            <text id="mh-srvt3" x="680" y="120" font-size="8.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="mh-check" x="20" y="146" width="760" height="94" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="mh-checkn" x="400" y="164" font-size="10" text-anchor="middle" fill="#23362e" font-weight="600">what each side verifies</text>
+            <text id="mh-c1" x="44" y="184" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+            <text id="mh-c2" x="44" y="200" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+            <text id="mh-c3" x="44" y="216" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+            <text id="mh-c4" x="44" y="232" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+
+            <rect id="mh-res" x="20" y="252" width="760" height="42" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="mh-r1" x="400" y="270" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#8212;</text>
+            <text id="mh-r2" x="400" y="286" font-size="9" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="mh-verd" x="20" y="304" width="760" height="34" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="mh-v" x="400" y="326" font-size="12" text-anchor="middle" fill="#23362e" font-weight="700">nothing has been sent yet</text>
+          </svg>
+        </div>
+        <div class="controls"></div>
+        <div class="narration"></div>
+      </div>
+      <div class="anim" id="anim-rotation">
+        <h3>2 · Where the certificate comes from, and how it keeps coming</h3>
+        <div class="stage">
+          <svg viewBox="0 0 800 340" role="img" aria-label="A workload attested and issued a short-lived SVID, rotated automatically, and the trust bundle rotation that must overlap">
+            <defs>
+              <marker id="mr-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+            </defs>
+            <text id="mr-phase" x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">a new pod starts. Nobody will ever copy a certificate into it.</text>
+
+            <rect id="mr-wl" x="20" y="44" width="176" height="80" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="108" y="64" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="700">workload</text>
+            <text id="mr-wlt" x="108" y="84" font-size="9" text-anchor="middle" fill="#5f6f66">just started</text>
+            <text id="mr-wlt2" x="108" y="100" font-size="8.5" text-anchor="middle" fill="#5f6f66">no identity yet</text>
+            <text id="mr-wlt3" x="108" y="116" font-size="8.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="mr-agent" x="224" y="44" width="176" height="80" rx="8" fill="#fbf3c4" stroke="#d9c25a" stroke-width="1.5"/>
+            <text x="312" y="64" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="700">node agent</text>
+            <text id="mr-agentt" x="312" y="84" font-size="9" text-anchor="middle" fill="#5f6f66">idle</text>
+            <text id="mr-agentt2" x="312" y="100" font-size="8.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+            <text id="mr-agentt3" x="312" y="116" font-size="8.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="mr-ca" x="428" y="44" width="176" height="80" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="516" y="64" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="700">CA / server</text>
+            <text id="mr-cat" x="516" y="84" font-size="9" text-anchor="middle" fill="#5f6f66">idle</text>
+            <text id="mr-cat2" x="516" y="100" font-size="8.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+            <text id="mr-cat3" x="516" y="116" font-size="8.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="mr-peer" x="632" y="44" width="148" height="80" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="706" y="64" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="700">peer service</text>
+            <text id="mr-peert" x="706" y="84" font-size="9" text-anchor="middle" fill="#5f6f66">holds a trust bundle</text>
+            <text id="mr-peert2" x="706" y="100" font-size="8.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+            <text id="mr-peert3" x="706" y="116" font-size="8.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="mr-id" x="20" y="142" width="760" height="78" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="mr-idn" x="400" y="160" font-size="10" text-anchor="middle" fill="#23362e" font-weight="600">the identity document</text>
+            <text id="mr-i1" x="44" y="180" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+            <text id="mr-i2" x="44" y="196" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+            <text id="mr-i3" x="44" y="212" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+
+            <rect id="mr-note" x="20" y="232" width="760" height="56" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="mr-noten" x="400" y="250" font-size="10" text-anchor="middle" fill="#23362e" font-weight="600">&#160;</text>
+            <text id="mr-n1" x="400" y="268" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#8212;</text>
+            <text id="mr-n2" x="400" y="282" font-size="9" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="mr-verd" x="20" y="300" width="760" height="34" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="mr-v" x="400" y="322" font-size="12" text-anchor="middle" fill="#23362e" font-weight="700">the pod has no credential and no way to get one &#8212; yet</text>
+          </svg>
+        </div>
+        <div class="controls"></div>
+        <div class="narration"></div>
+      </div>
+    </section>
+
+    <section id="concepts">
+      <h2>Key concepts</h2>
+      <div class="terms">
+        <div class="term"><b>One-way TLS</b><span>Only the server presents a certificate, so the client is anonymous at the transport layer.</span><template class="term-detail" data-see="Mutual TLS, Client certificate, Bearer credential">
+        <p>What every HTTPS connection does. The client verifies the server's chain and hostname, the connection is encrypted, and the server learns nothing about who connected. Any caller identity must therefore travel inside the connection.</p>
+        <p>That is fine for the public web, where clients are browsers with no stable identity. It is weaker between services, because the credential inside the connection is a bearer credential — it works for whoever holds it, including whoever found it in a log.</p>
+        <h4>What each side knows</h4>
+        <table><tr><th></th><th>Server identity</th><th>Client identity</th></tr>
+        <tr><td>One-way TLS</td><td>proven</td><td>unknown</td></tr>
+        <tr><td>mTLS</td><td>proven</td><td>proven</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li><b>Mutual TLS</b> adds the missing half, and removes the need for a <b>bearer credential</b> to carry workload identity.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Mutual TLS</b><span>Both sides present certificates and prove possession of the matching private key.</span><template class="term-detail" data-see="One-way TLS, CertificateVerify, Workload identity">
+        <p>Mechanically it is one extra handshake message — the server's <code>CertificateRequest</code> — plus the client's <code>Certificate</code> and <code>CertificateVerify</code>. The result is that identity is a property of the connection rather than a value in a header.</p>
+        <p>That changes the security model more than it sounds. There is no credential to replay, nothing to accidentally log, and no way to use a captured identity from a different machine, because the private key never travels.</p>
+        <h4>What it gives and does not give</h4>
+        <table><tr><th>Property</th><th>mTLS</th></tr>
+        <tr><td>Caller authenticated</td><td>yes</td></tr>
+        <tr><td>Replayable credential</td><td>none</td></tr>
+        <tr><td>Caller authorised</td><td>no — policy's job</td></tr>
+        <tr><td>User identity</td><td>no — still a token</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It answers which workload; token propagation answers on whose behalf.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Client certificate</b><span>The certificate a client presents — public, copyable, and worthless without the private key.</span><template class="term-detail" data-see="CertificateVerify, Private key, SPIFFE ID">
+        <p>A common misconception is that holding the certificate is the credential. It is not: certificates are public, sent in the clear in TLS 1.2 and visible to anyone who connects. The credential is the private key, which is never transmitted.</p>
+        <p>In workload identity the certificate is short-lived and the key is generated in the workload, often held only in memory. Nothing is stored that an attacker with filesystem access could take and use elsewhere.</p>
+        <h4>What it contains</h4>
+        <table><tr><th>Field</th><th>Use</th></tr>
+        <tr><td>SAN URI</td><td>the identity — <code>spiffe://…</code></td></tr>
+        <tr><td>SAN DNS</td><td>hostname, for server certificates</td></tr>
+        <tr><td>Issuer, chain</td><td>links to the trusted root</td></tr>
+        <tr><td>NotBefore / NotAfter</td><td>the validity window</td></tr>
+        <tr><td>Common Name</td><td>deprecated for identity — ignore it</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li><b>CertificateVerify</b> is what proves the sender holds the matching <b>private key</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>CertificateVerify</b><span>A signature over the handshake transcript — the message that actually proves identity.</span><template class="term-detail" data-see="Client certificate, Private key, Mutual TLS">
+        <p>Because the transcript is unique to this handshake, the signature cannot be recorded and replayed into another connection. It proves two things at once: possession of the private key, and that the proof belongs to <em>this</em> session.</p>
+        <p>This is the structural reason mTLS resists theft in a way bearer tokens do not. A captured token is usable; a captured handshake is not.</p>
+        <h4>Why replay fails</h4>
+        <table><tr><th>Attack</th><th>Result</th></tr>
+        <tr><td>Copy the certificate</td><td>useless without the key</td></tr>
+        <tr><td>Replay a recorded handshake</td><td>transcript differs — signature invalid</td></tr>
+        <tr><td>Steal the key from memory</td><td>works, until the certificate expires</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the step that makes a <b>client certificate</b> a proof rather than an assertion.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Private key</b><span>The only real secret — generated locally, never transmitted, ideally never written to disk.</span><template class="term-detail" data-see="Client certificate, Certificate rotation, Workload attestation">
+        <p>Everything else in a certificate is public. The security of mTLS reduces to whether the private key can be extracted, which is why modern workload identity generates it inside the workload and keeps it in memory for the hour the certificate is valid.</p>
+        <p>Where stronger guarantees are needed, hardware — a TPM, an HSM, a cloud KMS — holds a non-exportable key and signs on request. That is the difference between "an attacker with read access gets the key" and "an attacker must stay on the machine to use it".</p>
+        <h4>Storage options</h4>
+        <table><tr><th>Storage</th><th>Exfiltration risk</th></tr>
+        <tr><td>In memory, 1 h lifetime</td><td>low, time-bounded</td></tr>
+        <tr><td>A file in the pod</td><td>readable by anything in the container</td></tr>
+        <tr><td>A Kubernetes Secret</td><td>readable by anything with RBAC on it</td></tr>
+        <tr><td>TPM / HSM / KMS</td><td>non-exportable</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Short <b>certificate rotation</b> bounds the damage when a key is taken.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Trust bundle</b><span>The set of CA certificates a workload trusts — the thing that decides which peers are acceptable.</span><template class="term-detail" data-see="Root CA, CA rotation, Trust domain">
+        <p>Peers are not trusted individually; a CA is trusted, and anything it signed is accepted. The bundle is that list of CA public keys, distributed to every workload and refreshed continuously.</p>
+        <p>Its correctness is binary and global. A bundle missing the current root rejects every peer; a bundle containing a root you did not intend accepts anything that root signed. Treat updating it with the same care as a database migration.</p>
+        <h4>Distribution</h4>
+        <table><tr><th>Mechanism</th><th>Note</th></tr>
+        <tr><td>Mesh control plane</td><td>pushed to sidecars continuously</td></tr>
+        <tr><td>Workload API (SPIFFE)</td><td>streamed, updates without restart</td></tr>
+        <tr><td>A mounted file</td><td>needs a reload on change</td></tr>
+        <tr><td>Baked into the image</td><td>do not — it cannot be rotated</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li><b>CA rotation</b> is the operation that makes the bundle dangerous, and it must propagate first.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Root CA</b><span>The anchor of the chain — kept offline, long-lived, and present in every trust bundle.</span><template class="term-detail" data-see="Trust bundle, Intermediate CA, CA rotation">
+        <p>The root signs intermediates, not workloads, and its key ideally never touches a networked machine. Compromise of a root means every certificate in the trust domain is suspect, which is why it is offline and why rotating it is a planned, staged operation.</p>
+        <p>Typical lifetimes are years for the root, months for intermediates and an hour for workload certificates — each layer shorter and more automated than the one above it.</p>
+        <h4>The hierarchy</h4>
+        <table><tr><th>Level</th><th>Lifetime</th><th>Where the key lives</th></tr>
+        <tr><td>Root</td><td>5–10 years</td><td>offline, HSM</td></tr>
+        <tr><td>Intermediate</td><td>3–12 months</td><td>online CA</td></tr>
+        <tr><td>Workload</td><td>1 hour</td><td>the workload's memory</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is what a <b>trust bundle</b> contains, and <b>intermediate CAs</b> are what actually sign workloads.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Intermediate CA</b><span>The online signer, so the root can stay offline and a compromise is recoverable.</span><template class="term-detail" data-see="Root CA, Trust bundle, CA rotation">
+        <p>Workload certificates are signed by an intermediate, which is itself signed by the root. If the intermediate is compromised you revoke and replace it without touching the root, so every workload's trust bundle stays valid.</p>
+        <p>Chains must be served complete. A server that sends only its leaf certificate works against clients that happen to have the intermediate cached and fails against the rest — an intermittent failure that is miserable to diagnose.</p>
+        <h4>Chain rules</h4>
+        <table><tr><th>Rule</th><th>Why</th></tr>
+        <tr><td>Send leaf + intermediates</td><td>the peer may not have them</td></tr>
+        <tr><td>Do not send the root</td><td>the peer must already trust it</td></tr>
+        <tr><td>Order matters</td><td>leaf first, then upwards</td></tr>
+        <tr><td>Verify with <code>openssl s_client</code></td><td>it shows the chain as received</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It keeps the <b>root CA</b> offline while still issuing certificates continuously.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>SPIFFE ID</b><span>A URI naming a workload — <code>spiffe://trust-domain/path</code> — carried in the certificate's SAN.</span><template class="term-detail" data-see="Workload identity, Trust domain, Authorization policy">
+        <p>A stable, platform-independent name for a workload, not a hostname or an IP. In Kubernetes it is usually derived from the namespace and service account, which means it survives pod rescheduling, scaling and IP changes.</p>
+        <p>It goes in the SAN URI field, which is why an X.509 SVID is just a normal certificate: any TLS library handles it, and only the policy layer needs to understand what the URI means.</p>
+        <h4>Examples</h4>
+        <table><tr><th>Identity</th><th>Meaning</th></tr>
+        <tr><td><code>spiffe://acme/ns/shop/sa/orders</code></td><td>the orders service account in <code>shop</code></td></tr>
+        <tr><td><code>spiffe://acme/ns/shop/sa/payments</code></td><td>a different workload</td></tr>
+        <tr><td><code>spiffe://partner.example/svc/api</code></td><td>another trust domain, federated</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the subject an <b>authorization policy</b> names, and it belongs to one <b>trust domain</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>SVID</b><span>A SPIFFE Verifiable Identity Document — an X.509 certificate, or a JWT where TLS is not possible.</span><template class="term-detail" data-see="SPIFFE ID, Workload attestation, Certificate rotation">
+        <p>The X.509 form is preferred, because identity is bound to the TLS connection and nothing replayable crosses the wire. The JWT form exists for paths where mTLS cannot be established end to end — through an L7 gateway that terminates TLS, for example — and it is a bearer credential with all that implies.</p>
+        <p>Prefer X.509 wherever the connection can be mutual, and keep JWT-SVID lifetimes very short where it cannot.</p>
+        <h4>Two forms</h4>
+        <table><tr><th>Form</th><th>Binding</th><th>Use</th></tr>
+        <tr><td>X.509-SVID</td><td>to the connection</td><td>the default</td></tr>
+        <tr><td>JWT-SVID</td><td>bearer</td><td>across a TLS-terminating hop</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is issued after <b>workload attestation</b> and replaced by <b>certificate rotation</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Workload attestation</b><span>Deriving a workload's identity from what the platform observes, solving the bootstrap problem.</span><template class="term-detail" data-see="SVID, SPIFFE ID, Private key">
+        <p>The question "how does a process prove who it is before it has a credential?" is answered by not asking the process. A node agent inspects the caller's PID, resolves it through cgroups to a pod, and asks the kubelet which service account that pod runs as — facts the workload cannot forge.</p>
+        <p>The agent itself was attested when the node joined, using a cloud instance identity document, a TPM or a join token. Identity therefore derives from platform facts all the way down, with no long-lived secret anywhere.</p>
+        <h4>Selectors</h4>
+        <table><tr><th>Platform</th><th>Evidence</th></tr>
+        <tr><td>Kubernetes</td><td>namespace, service account, pod labels</td></tr>
+        <tr><td>AWS</td><td>instance identity document, IAM role</td></tr>
+        <tr><td>Linux</td><td>UID, GID, binary path and hash</td></tr>
+        <tr><td>Bare metal</td><td>TPM attestation, join token</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is what makes automatic issuance safe, and therefore what makes short <b>certificate rotation</b> possible.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Certificate rotation</b><span>Replacing certificates automatically, long before expiry, without dropping connections.</span><template class="term-detail" data-see="Certificate lifetime, Trust bundle, Clock skew">
+        <p>Renew at around half the lifetime, not at the last moment. The gap between renewal and expiry is the budget for retries when the CA is briefly unavailable; renewing at 95% means one failed attempt becomes an outage.</p>
+        <p>Hot-swapping matters too: new connections should pick up the new certificate while existing ones continue, which Envoy-based meshes do through SDS. Applications that read a file at startup need a reload hook, or they keep using the old certificate until restarted.</p>
+        <h4>Schedule</h4>
+        <table><tr><th>Lifetime</th><th>Renew at</th><th>Budget for retries</th></tr>
+        <tr><td>1 h</td><td>30 min</td><td>30 min</td></tr>
+        <tr><td>24 h</td><td>12 h</td><td>12 h</td></tr>
+        <tr><td>90 days (public TLS)</td><td>30 days left</td><td>weeks</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is what makes a one-hour <b>certificate lifetime</b> operable rather than terrifying.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Certificate lifetime</b><span>Short lifetimes replace revocation — the certificate stops working on its own.</span><template class="term-detail" data-see="Revocation, Certificate rotation, Private key">
+        <p>Revocation at scale has never worked well: CRLs grow, OCSP adds a network dependency to every handshake, and clients routinely fail open when the check cannot be completed. An hour-long certificate sidesteps all of it.</p>
+        <p>The trade is operational. Everything now depends on rotation working continuously, so the failure mode moves from "a compromised certificate stays valid" to "if issuance breaks, everything stops within the hour".</p>
+        <h4>Typical lifetimes</h4>
+        <table><tr><th>Context</th><th>Lifetime</th></tr>
+        <tr><td>SPIRE default X.509 SVID</td><td>1 h</td></tr>
+        <tr><td>Istio workload certificate</td><td>24 h</td></tr>
+        <tr><td>Public web TLS</td><td>~90 days and shrinking</td></tr>
+        <tr><td>A hand-managed internal CA</td><td>1 year — and the outage is annual</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the direct alternative to <b>revocation</b>, and it depends entirely on <b>certificate rotation</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Revocation</b><span>CRLs and OCSP — the traditional answer to a compromised certificate, and why short lifetimes beat it.</span><template class="term-detail" data-see="Certificate lifetime, Trust bundle, CA rotation">
+        <p>A CRL is a list every verifier must fetch and keep current; OCSP is a per-certificate query that puts the responder on the critical path of the handshake. Both have well-known failure modes, and the common client behaviour of failing open means a revoked certificate is often still accepted.</p>
+        <p>In a workload mesh, revocation is usually not implemented at all. If a key is compromised you rotate the signing CA, or you let the hour elapse.</p>
+        <h4>Options compared</h4>
+        <table><tr><th>Mechanism</th><th>Problem</th></tr>
+        <tr><td>CRL</td><td>large, stale, often unfetched</td></tr>
+        <tr><td>OCSP</td><td>network dependency per handshake</td></tr>
+        <tr><td>OCSP stapling</td><td>better, needs server support</td></tr>
+        <tr><td>Short lifetime</td><td>no check needed at all</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Short <b>certificate lifetime</b> is the design that makes this question mostly go away.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Trust domain</b><span>The boundary within which one CA's certificates are accepted — and the unit of federation.</span><template class="term-detail" data-see="SPIFFE ID, Trust bundle, Federation">
+        <p>A trust domain is everything that trusts one root: typically one organisation, or one environment within it. Production and staging should be separate domains, so a compromised staging workload cannot authenticate to production.</p>
+        <p>The domain name appears in every SPIFFE ID, which means a certificate carries the boundary it belongs to and a policy can be explicit about which domain a peer must come from.</p>
+        <h4>Where to draw it</h4>
+        <table><tr><th>Boundary</th><th>Separate domain?</th></tr>
+        <tr><td>Production vs staging</td><td>yes, always</td></tr>
+        <tr><td>Two regions, one environment</td><td>usually one domain</td></tr>
+        <tr><td>Two business units</td><td>depends on autonomy</td></tr>
+        <tr><td>A partner organisation</td><td>yes, federated</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Crossing one requires <b>federation</b>, which exchanges trust bundles rather than extending the CA.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Federation</b><span>Two trust domains accepting each other's identities by exchanging trust bundles.</span><template class="term-detail" data-see="Trust domain, Trust bundle, Authorization policy">
+        <p>Rather than sharing a CA — which would merge the domains and their blast radii — each side publishes its bundle and the other side adds it as an additional trusted anchor, scoped to that domain's identities.</p>
+        <p>Policy then has to be explicit about which domain a peer comes from, because <code>spiffe://partner.example/svc/api</code> is now a valid, authenticated identity that should be allowed to do very little.</p>
+        <h4>Mechanics</h4>
+        <table><tr><th>Step</th><th>What</th></tr>
+        <tr><td>Exchange bundles</td><td>over an authenticated channel</td></tr>
+        <tr><td>Refresh continuously</td><td>the other side rotates too</td></tr>
+        <tr><td>Scope policy by domain</td><td>never treat foreign IDs as local</td></tr>
+        <tr><td>Audit separately</td><td>a foreign identity is not a peer</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It extends who is authenticated without extending what a <b>trust bundle</b> implicitly authorises.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Authorization policy</b><span>The rule deciding which identities may do what — the half mTLS does not provide.</span><template class="term-detail" data-see="SPIFFE ID, Mutual TLS, Trust domain">
+        <p>Turning on mesh mTLS without policy means every workload can call every other workload, authenticated. That is better than before, because you now know who did it, and it is not least privilege.</p>
+        <p>Write policies against SPIFFE IDs, default-deny, and keep them next to the service they protect. In a mesh they are <code>AuthorizationPolicy</code> resources; without one, read the peer identity from the TLS connection and check it in middleware.</p>
+        <pre class="language-yaml line-numbers"><code class="language-yaml"># Istio: only orders may POST /charges
+spec:
+  action: ALLOW
+  rules:
+    - from: [ { source: { principals: ["cluster.local/ns/shop/sa/orders"] } } ]
+      to:   [ { operation: { methods: ["POST"], paths: ["/charges"] } } ]</code></pre><h4>How it relates</h4>
+        <ul>
+        <li>It is what turns a proven <b>SPIFFE ID</b> into an access decision.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Mesh termination</b><span>Where TLS is terminated — a sidecar, an ambient node proxy, or the application itself.</span><template class="term-detail" data-see="Mutual TLS, Authorization policy, Debugging mTLS">
+        <p>A sidecar proxy gives every workload mTLS with no code change, which is why meshes became the common delivery mechanism. Ambient modes move it to a per-node proxy, removing the per-pod sidecar cost at the price of coarser isolation.</p>
+        <p>Terminating in the application is more work but keeps the identity where business logic can see it. Whichever you choose, be clear about the hop between the proxy and the application — on loopback inside a pod it is usually acceptable; across a node it is not.</p>
+        <h4>Options</h4>
+        <table><tr><th>Where</th><th>Code change</th><th>Isolation</th></tr>
+        <tr><td>Sidecar per pod</td><td>none</td><td>strong, per pod</td></tr>
+        <tr><td>Ambient node proxy</td><td>none</td><td>per node</td></tr>
+        <tr><td>In the application</td><td>yes</td><td>strongest, most work</td></tr>
+        <tr><td>Edge only</td><td>none</td><td>nothing internal is protected</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The terminating component is also where <b>authorization policy</b> is usually enforced.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Certificate-bound tokens</b><span>Binding an access token to the client certificate, so a stolen token is unusable elsewhere.</span><template class="term-detail" data-see="Mutual TLS, Bearer credential, Authorization policy">
+        <p>RFC 8705 ties the two layers together: the authorisation server records a thumbprint of the client certificate in the token's <code>cnf</code> claim, and the resource server checks that the token arrived over a connection using that certificate.</p>
+        <p>Where you already run mTLS this is nearly free and removes the last replayable credential. A token lifted from a log or a trace cannot be used from anywhere else.</p>
+        <h4>Claim</h4>
+        <pre class="language-json"><code class="language-json">{ "sub": "ada@acme.com",
+  "cnf": { "x5t#S256": "bwcK0esc3ACC3DB2Y5_lESsXE8o9ltc05O89jdN-dg2" } }</code></pre><h4>How it relates</h4>
+        <ul>
+        <li>It makes token propagation's bearer tokens sender-constrained using the certificate you already have.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Clock skew</b><span>Drifting clocks make valid certificates look not-yet-valid, and the error says nothing useful.</span><template class="term-detail" data-see="Certificate rotation, Certificate lifetime, Debugging mTLS">
+        <p>With hour-long certificates, a node a few minutes ahead or behind can reject every peer. The symptom is "certificate is not yet valid" or sudden total failure on one node while everything else is fine.</p>
+        <p>Run NTP everywhere and alert on offset. Issuers usually backdate <code>NotBefore</code> by a few minutes to absorb small skew, but that is a cushion, not a fix.</p>
+        <h4>Symptoms</h4>
+        <table><tr><th>Error</th><th>Likely cause</th></tr>
+        <tr><td>"not yet valid"</td><td>the verifier's clock is behind</td></tr>
+        <tr><td>"expired" immediately after issuance</td><td>the verifier's clock is ahead</td></tr>
+        <tr><td>One node failing, others fine</td><td>that node's clock</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Short <b>certificate lifetimes</b> make skew matter far more than it did with yearly certificates.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Debugging mTLS</b><span>The commands and the five failures that cover almost every incident.</span><template class="term-detail" data-see="Trust bundle, Clock skew, Mesh termination">
+        <p>Failures are opaque by design — a handshake failure rarely says why in a way the other side can read. Most incidents are one of five things, and <code>openssl s_client</code> identifies nearly all of them in one command.</p>
+        <p>Check from the client's perspective, with the client's trust bundle, against the real endpoint. Testing with <code>curl -k</code> proves only that something is listening.</p>
+        <h4>The five</h4>
+        <table><tr><th>Symptom</th><th>Cause</th></tr>
+        <tr><td><code>unknown ca</code></td><td>the trust bundle lacks the issuer</td></tr>
+        <tr><td><code>certificate required</code></td><td>the client sent none</td></tr>
+        <tr><td><code>not yet valid</code> / <code>expired</code></td><td>clock skew, or rotation failed</td></tr>
+        <tr><td>Works sometimes</td><td>an incomplete chain</td></tr>
+        <tr><td>Authenticated then 403</td><td>policy, not TLS</td></tr></table>
+        <pre class="language-bash"><code class="language-bash">openssl s_client -connect payments:8443 -cert c.pem -key k.pem -CAfile bundle.pem</code></pre><h4>How it relates</h4>
+        <ul>
+        <li>The last row is the one people misdiagnose: it is <b>authorization policy</b>, not the handshake.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Performance cost</b><span>A handshake per connection and a little CPU — small, and dominated by connection reuse.</span><template class="term-detail" data-see="Mutual TLS, Mesh termination, Certificate rotation">
+        <p>TLS 1.3 is a single round trip, and modern CPUs do AES in hardware, so steady-state overhead on a reused connection is small — a few percent of CPU. The cost that matters is handshakes, so connection pooling and HTTP/2 multiplexing are what keep it negligible.</p>
+        <p>In a mesh, the proxy hop adds more latency than the cryptography does: typically a fraction of a millisecond per hop, plus memory per sidecar. Measure before assuming either is your problem.</p>
+        <h4>Rough figures</h4>
+        <table><tr><th>Cost</th><th>Magnitude</th></tr>
+        <tr><td>TLS 1.3 handshake</td><td>1 RTT, ~1 ms in-datacentre</td></tr>
+        <tr><td>Steady-state CPU</td><td>low single-digit %</td></tr>
+        <tr><td>Sidecar proxy hop</td><td>~0.2–1 ms per hop</td></tr>
+        <tr><td>Sidecar memory</td><td>tens of MB per pod</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Reusing connections removes most of it; <b>mesh termination</b> decides what else you pay.</li>
+        </ul>
+        </template></div>
+      </div>
+    </section>
+
+    <section id="commands">
+      <h2>Essential commands &amp; configuration</h2>
+      <p style="margin:0 0 16px"><span class="note">test with openssl s_client before blaming the application — it shows you the chain as received</span></p>
+      <div class="cmd-group">
+        <h3>Inspecting what you have</h3>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none"># the whole handshake, from the client's point of view
+openssl s_client -connect payments.internal:8443 \
+    -cert client.pem -key client-key.pem -CAfile bundle.pem
+
+# the identity is in the SAN URI, not the Common Name
+openssl x509 -in client.pem -noout -text | grep -A1 "Subject Alternative Name"
+#   URI:spiffe://acme/ns/shop/sa/orders
+
+openssl x509 -in client.pem -noout -dates     # the rotation question
+openssl verify -CAfile bundle.pem client.pem  # does the chain actually verify?</code></pre><div class="what"><code>s_client</code> prints the chain as the server actually sent it, which is how you spot a missing intermediate in seconds.</div></div>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none"># "works for some clients, fails for others" is almost always an incomplete chain
+openssl s_client -connect payments.internal:8443 -showcerts | grep "^ *[0-9] s:"
+#  0 s:CN=payments        ← leaf
+#  1 s:CN=intermediate    ← must be present
+#  (root must NOT be sent; the peer has to already trust it)</code></pre><div class="what">Clients with the intermediate cached succeed, others fail. It presents as a flaky network problem and is not one.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Enabling it in a mesh</h3>
+        <div class="cmd"><pre class="language-yaml line-numbers"><code class="language-yaml"># Istio: PERMISSIVE first, so plaintext clients keep working during migration
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata: { name: default, namespace: shop }
+spec:
+  mtls: { mode: PERMISSIVE }      # accept both; measure; then switch
+
+---
+# only once the metrics show 100% mTLS
+spec:
+  mtls: { mode: STRICT }</code></pre><div class="what">Going straight to STRICT breaks every client you did not know about. PERMISSIVE plus a dashboard is the migration.</div></div>
+        <div class="cmd"><pre class="language-yaml line-numbers"><code class="language-yaml"># authentication is not authorization: without this, everyone can call everyone
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: { name: payments-callers, namespace: shop }
+spec:
+  selector: { matchLabels: { app: payments } }
+  action: ALLOW
+  rules:
+    - from: [ { source: { principals: ["cluster.local/ns/shop/sa/orders"] } } ]
+      to:   [ { operation: { methods: ["POST"], paths: ["/charges"] } } ]
+
+---
+# and a default-deny, or ALLOW rules protect nothing
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: { name: deny-all, namespace: shop }
+spec: { action: ALLOW, rules: [] }     # empty rules = allow nothing</code></pre><div class="what">The second resource is the one people omit. Without a default-deny, an allow-list is a suggestion.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Terminating it yourself</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">builder.WebHost.ConfigureKestrel(k =&gt;
+    k.ConfigureHttpsDefaults(h =&gt;
+    {
+        h.ClientCertificateMode = ClientCertificateMode.RequireCertificate;
+        h.ClientCertificateValidation = (cert, chain, errors) =&gt;
+        {
+            // chain is validated against the OS/explicit trust store first;
+            // then check the identity, which is the part nobody remembers
+            var san = cert.Extensions
+                .OfType&lt;X509SubjectAlternativeNameExtension&gt;()
+                .SelectMany(e =&gt; e.EnumerateUris())
+                .FirstOrDefault();
+            return san?.ToString().StartsWith("spiffe://acme/ns/shop/") == true;
+        };
+    }));</code></pre><div class="what"><code>RequireCertificate</code> alone authenticates anything your CA signed. The SAN check is what makes it an identity decision.</div></div>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// authorise on the identity: a valid certificate is not permission
+app.Use(async (ctx, next) =&gt;
+{
+    var cert = await ctx.Connection.GetClientCertificateAsync();
+    var id   = cert?.Extensions.OfType&lt;X509SubjectAlternativeNameExtension&gt;()
+                   .SelectMany(e =&gt; e.EnumerateUris()).FirstOrDefault()?.ToString();
+
+    if (id is null || !_allowed.Contains((id, ctx.Request.Path)))
+    {
+        ctx.Response.StatusCode = 403;     // authenticated, not authorised
+        return;
+    }
+    await next();
+});</code></pre><div class="what">The 403 here is the common confusion in incidents: TLS succeeded, the policy said no, and the error looks like a certificate problem.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python">ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile="bundle.pem")
+ctx.load_cert_chain("server.pem", "server-key.pem")
+ctx.verify_mode = ssl.CERT_REQUIRED        # demand a client certificate
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+
+# and read the identity from the SAN, never the CN
+san = dict(conn.getpeercert()["subjectAltName"])
+if not san.get("URI", "").startswith("spiffe://acme/ns/shop/"):
+    raise PermissionError("unexpected peer identity")</code></pre><div class="what"><code>CERT_REQUIRED</code> proves the chain. Reading the SAN is what tells you which workload it is.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Calling with a certificate</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// reload from the handler, so rotation does not need a restart
+services.AddHttpClient("payments")
+    .ConfigurePrimaryHttpMessageHandler(() =&gt;
+    {
+        var h = new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),   // picks up new certs
+        };
+        h.SslOptions.ClientCertificates = [_certProvider.Current];  // re-read, not captured
+        h.SslOptions.RemoteCertificateValidationCallback = ValidatePeerIdentity;
+        return h;
+    });</code></pre><div class="what"><code>PooledConnectionLifetime</code> is what makes rotation take effect. A pooled connection with the old certificate otherwise lives until it is closed.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python">ctx = ssl.create_default_context(cafile="bundle.pem")
+ctx.load_cert_chain("client.pem", "client-key.pem")
+
+async with httpx.AsyncClient(verify=ctx) as client:
+    r = await client.post("https://payments.internal/charges", json=body)
+
+# reload the context when the file changes; a long-lived client built once
+# will keep presenting an expired certificate until the process restarts</code></pre><div class="what">The comment is the bug. Long-lived clients built at startup are the most common cause of "it worked for an hour".</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Workload identity with SPIRE</h3>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none"># register a workload: the selectors ARE the identity
+spire-server entry create \
+  -spiffeID  spiffe://acme/ns/shop/sa/orders \
+  -parentID  spiffe://acme/spire/agent/k8s_psat/cluster/node-7 \
+  -selector  k8s:ns:shop \
+  -selector  k8s:sa:orders \
+  -ttl 3600
+
+# what the workload actually receives
+spire-agent api fetch x509 -socketPath /run/spire/sockets/agent.sock</code></pre><div class="what">Selectors are facts the kubelet reports, not claims the workload makes. That is what makes attestation trustworthy.</div></div>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// the Workload API streams updates, so rotation needs no restart and no file watch
+await foreach (var update in workloadApi.WatchX509ContextAsync(ct))
+{
+    _certProvider.Update(update.DefaultSvid);   // new cert, ~every 30 min
+    _trustStore.Update(update.TrustBundle);     // and the bundle, continuously
+}</code></pre><div class="what">Streaming both the certificate and the bundle is what makes a CA rotation survivable without a fleet restart.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Monitoring and rotation</h3>
+        <div class="cmd"><pre class="language-promql line-numbers"><code class="language-promql"># the alert that prevents the outage: time left, fleet-wide
+min by (service) (cert_not_after_seconds - time()) &lt; 900
+
+# renewal failing is the earlier signal
+sum(rate(cert_renewal_failures_total[10m])) by (service) &gt; 0
+
+# clock skew: one node rejecting everything while looking healthy
+max by (node) (abs(node_timex_offset_seconds)) &gt; 0.5
+
+# and during a migration, the number that decides when to go STRICT
+sum(rate(istio_requests_total{connection_security_policy="mutual_tls"}[5m]))
+  / sum(rate(istio_requests_total[5m]))</code></pre><div class="what">Alert on time-to-expiry across the fleet, not per service. Expiry is simultaneous, so it is a total outage, not a degradation.</div></div>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none"># CA rotation, in the only safe order
+# 1. add the NEW root to every trust bundle
+# 2. verify propagation everywhere  (do not skip; this is the whole trick)
+# 3. only then start signing with the new intermediate
+# 4. wait for all old certificates to expire
+# 5. remove the old root from the bundles
+
+# doing 3 before 2 takes down every service in the trust domain at once.</code></pre><div class="what">Every mTLS estate eventually rotates its CA. The order is the difference between a non-event and a total outage.</div></div>
+      </div>
+    </section>
+
+    <section id="pros-cons">
+      <h2>Pros &amp; cons</h2>
+      <div class="cols">
+        <div class="col good"><h3>Pros</h3><ul>
+          <li>Caller identity is proven cryptographically, with nothing replayable on the wire.</li>
+          <li>No bearer credential to leak in a log, a trace or an error message.</li>
+          <li>Identity is stable across rescheduling and IP changes, unlike network location.</li>
+          <li>Short-lived certificates make revocation largely unnecessary.</li>
+          <li>A service mesh delivers it with no application code change.</li>
+          <li>It gives authorization policy a trustworthy subject to reason about.</li>
+        </ul></div>
+        <div class="col bad"><h3>Cons</h3><ul>
+          <li>Certificate lifecycle is now a production dependency — if issuance breaks, everything stops.</li>
+          <li>Expiry is simultaneous across a fleet, so the failure is total rather than gradual.</li>
+          <li>Failures are opaque, and a handshake error rarely says why.</li>
+          <li>It authenticates workloads only; user identity still needs a token.</li>
+          <li>Enabling it without policy means every workload can call every other workload.</li>
+          <li>Clock skew becomes a real operational concern at hour-long lifetimes.</li>
+        </ul></div>
+      </div>
+    </section>
+
+    <section id="use-cases">
+      <h2>Concrete use cases</h2>
+      <div class="cards">
+        <div class="card"><h3>Service-to-service calls in a cluster</h3><p>Every pod gets an identity from the mesh and presents it on every call. Network position stops being an authentication signal, so a compromised pod cannot reach services its identity is not permitted to call.</p></div>
+        <div class="card"><h3>Replacing shared API keys internally</h3><p>A static key in a config map is readable by anything with RBAC and never rotates. Certificates issued per workload and rotated hourly remove the secret entirely, and the identity is per service rather than per key.</p></div>
+        <div class="card"><h3>A partner integration</h3><p>A B2B API where the client is another organisation's system. Client certificates pinned to a federated trust domain give strong authentication without issuing and rotating shared secrets, and the identity is auditable per partner.</p></div>
+        <div class="card"><h3>Admin and operator interfaces</h3><p>Internal tooling that should never be reachable with a password alone. Requiring a client certificate from a device-issued identity means a stolen password is insufficient, and access is tied to an enrolled machine.</p></div>
+        <div class="card"><h3>Sender-constraining access tokens</h3><p>Where mTLS already exists, binding tokens to the client certificate means a token captured from a log cannot be used from another workload — the last replayable credential in the path is removed.</p></div>
+      </div>
+    </section>
+
+    <section id="when">
+      <h2>When to use / when not to</h2>
+      <span class="note" style="margin:-6px 0 14px">turn on issuance and rotation first, PERMISSIVE second, STRICT last — in that order</span>
+      <div class="cols">
+        <div class="col good"><h3>Use it when…</h3><ul>
+          <li>Services call each other and you want identity that is not network position.</li>
+          <li>You are replacing shared secrets or API keys between internal systems.</li>
+          <li>A zero-trust posture requires every connection to be authenticated.</li>
+          <li>A service mesh is already in place, making the cost close to zero.</li>
+          <li>Compliance requires encryption and authentication in transit internally.</li>
+        </ul></div>
+        <div class="col bad"><h3>Avoid or defer it when…</h3><ul>
+          <li>Clients are browsers or consumer mobile apps. Use <b>OAuth 2.0 and OIDC</b>.</li>
+          <li>You cannot automate issuance and rotation yet. Use <b>tokens</b> until you can.</li>
+          <li>Only user identity matters, not workload identity. Use <b>token propagation</b>.</li>
+          <li>It is one service and one database. Use <b>TLS and a strong credential</b>.</li>
+          <li>The team cannot operate a CA and nothing provides one. Use <b>a managed mesh or cloud CA</b>, or wait.</li>
+        </ul></div>
+      </div>
+    </section>
+
+    <section id="gotchas">
+      <h2>Common mistakes &amp; gotchas</h2>
+      <div class="gotcha"><b>Enabling mTLS without authorization policy</b><span>Every workload in the trust domain can now call every other workload, authenticated. It is an improvement in attribution and no improvement at all in least privilege.</span><div class="fix">Fix: add a default-deny and explicit allow rules on SPIFFE IDs alongside enabling mTLS. The certificate gives you a trustworthy subject; the policy is what uses it.</div></div>
+      <div class="gotcha"><b>Manual certificate rotation</b><span>Expiry is simultaneous across everything signed at the same time, so the failure is total, sudden and usually at an inconvenient hour. Calendar reminders are not a control.</span><div class="fix">Fix: automate issuance and rotation before enabling enforcement anywhere, renew at half the lifetime, and alert on minimum time-to-expiry across the fleet.</div></div>
+      <div class="gotcha"><b>Signing with a new CA before the bundle has propagated</b><span>Peers reject certificates from a root they do not yet trust, so the moment you switch signing, every connection in the trust domain fails at once.</span><div class="fix">Fix: publish the new root to every trust bundle, verify propagation everywhere, and only then begin signing. Remove the old root after all its certificates have expired.</div></div>
+      <div class="gotcha"><b>Using the Common Name as the identity</b><span>CN has been deprecated for identity for years, is ignored by modern verifiers, and has no structure. Code that parses it breaks when the issuer changes format.</span><div class="fix">Fix: read the SAN URI. In SPIFFE that is the SPIFFE ID, and it is the only field intended to carry the identity.</div></div>
+      <div class="gotcha"><b>Serving an incomplete chain</b><span>Clients that happen to have the intermediate cached succeed and others fail, so it looks like an intermittent network problem rather than a configuration error.</span><div class="fix">Fix: serve the leaf plus all intermediates, never the root. Verify with <code>openssl s_client -showcerts</code> from a machine with a clean trust store.</div></div>
+      <div class="gotcha"><b>A long-lived HTTP client built once at startup</b><span>It captures the certificate at construction and keeps presenting it after rotation, so calls start failing about an hour in with no deployment and no code change.</span><div class="fix">Fix: read the certificate from a provider on each handler build and set a pooled connection lifetime, or subscribe to the Workload API stream and swap it in.</div></div>
+      <div class="gotcha"><b>Ignoring clock skew</b><span>With hour-long certificates, a node a few minutes out rejects every peer with "not yet valid" — and the node looks healthy by every other measure.</span><div class="fix">Fix: run NTP everywhere and alert on offset. Rely on the issuer's backdating as a cushion, not as a solution.</div></div>
+      <div class="gotcha"><b>Assuming mTLS covers user identity</b><span>The certificate proves which workload is calling and says nothing about which user the request is for. Treating the service identity as the user's is how one tenant's data reaches another.</span><div class="fix">Fix: keep propagating user identity as a token above the connection, and consider binding that token to the certificate so it cannot be replayed elsewhere.</div></div>
+    </section>
+
+    <section id="alternatives">
+      <h2>Alternatives</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Approach</th><th>Proves</th><th>Complexity</th><th>Cost</th><th>Key difference vs mTLS</th></tr></thead>
+          <tbody>
+            <tr class="self"><td><b>mTLS</b></td><td>which workload is calling</td><td>Medium to high</td><td>a CA and rotation</td><td>—</td></tr>
+            <tr><td><b>TLS + bearer token</b></td><td>which workload holds a token</td><td>Low</td><td>a token service</td><td>Replayable: whoever holds it can use it, from anywhere</td></tr>
+            <tr><td><b>TLS + API key</b></td><td>which key was used</td><td>Very low</td><td>rotation pain</td><td>Static, shared, rarely rotated, usually in a config file</td></tr>
+            <tr><td><b>Service mesh mTLS</b></td><td>which workload is calling</td><td>Medium</td><td>a mesh to operate</td><td>The same thing, delivered without code changes</td></tr>
+            <tr><td><b>SPIFFE / SPIRE</b></td><td>which workload, platform-independently</td><td>Medium to high</td><td>SPIRE to run</td><td>Issuance and attestation for mTLS, across clusters and clouds</td></tr>
+            <tr><td><b>Cloud IAM (IRSA, managed identity)</b></td><td>which workload, to cloud services</td><td>Low</td><td>cloud-specific</td><td>Excellent inside one cloud, absent between your own services</td></tr>
+            <tr><td><b>Network policy / firewalls</b></td><td>where the packet came from</td><td>Low</td><td>per environment</td><td>Location is not identity, and it moves — complementary, not a substitute</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ul style="margin-top:12px">
+        <li><b>Pick mesh mTLS</b> if you already run a mesh; it is the cheapest path to workload identity.</li>
+        <li><b>Pick SPIFFE/SPIRE</b> when workloads span clusters, clouds or VMs and need one identity model.</li>
+        <li><b>Pick cloud IAM</b> for calls to managed cloud services, and mTLS for calls between your own.</li>
+        <li><b>Pick certificate-bound tokens</b> once mTLS is in place — it removes the last replayable credential.</li>
+        <li><b>Keep network policy</b> as defence in depth; it bounds reachability, which identity alone does not.</li>
+      </ul>
+    </section>
+
+    <section id="resources">
+      <h2>Resources</h2>
+      <ul>
+        <li><a href="https://datatracker.ietf.org/doc/html/rfc8446" target="_blank" rel="noopener">RFC 8446 — TLS 1.3</a>: the handshake itself, including <code>CertificateRequest</code> and <code>CertificateVerify</code>.</li>
+        <li><a href="https://spiffe.io/docs/latest/spiffe-about/overview/" target="_blank" rel="noopener">SPIFFE — overview</a>: the identity model, SPIFFE IDs and SVIDs, explained without reference to any one platform.</li>
+        <li><a href="https://spiffe.io/docs/latest/spire-about/spire-concepts/" target="_blank" rel="noopener">SPIRE — concepts</a>: attestation, registration entries and rotation — how a workload gets an identity with no secret.</li>
+        <li><a href="https://istio.io/latest/docs/concepts/security/" target="_blank" rel="noopener">Istio — security concepts</a>: how a mesh delivers mTLS and authorization policy, and what PERMISSIVE versus STRICT actually mean.</li>
+        <li><a href="https://datatracker.ietf.org/doc/html/rfc8705" target="_blank" rel="noopener">RFC 8705 — mTLS client authentication and certificate-bound tokens</a>: how to bind an OAuth token to the certificate so it stops being a bearer credential.</li>
+        <li><a href="https://smallstep.com/blog/everything-pki/" target="_blank" rel="noopener">smallstep — Everything you should know about certificates and PKI</a>: the best single explanation of chains, SANs and why short lifetimes beat revocation.</li>
+      </ul>
+    </section>
+    <!-- RELATED:START (generated by scripts/build-index.mjs, do not edit) -->
+    <section id="related">
+      <h2>Related pages</h2>
+      <div class="related-list">
+          <a class="related-card" href="sidecar-pattern.html">
+            <b>Sidecar pattern</b>
+            <span>Put the cross-cutting concern in a container next door, not in every application's dependency list.</span>
+            <small>Mentioned here in Key concepts, Pros &amp; cons and When to use / when not to · Sidecar pattern mentions mTLS in Overview, Key concepts, Pros &amp; cons, Concrete use cases, When to use / when not to and Alternatives · Shared tags: mtls, service mesh</small>
+          </a>
+          <a class="related-card" href="oauth2.html">
+            <b>OAuth 2.0</b>
+            <span>A way to let an app act on your behalf without ever showing it your password.</span>
+            <small>Mentioned here in Key concepts, When to use / when not to and Resources · OAuth 2.0 mentions mTLS in Key concepts, Essential requests &amp; code, Concrete use cases, When to use / when not to and Alternatives · Shared tags: security</small>
+          </a>
+          <a class="related-card" href="zero-trust.html">
+            <b>Zero Trust</b>
+            <span>Not a product you buy. The removal of “it came from inside” as a reason to say yes.</span>
+            <small>Zero Trust mentions mTLS in Key concepts, Concrete use cases, Common mistakes &amp; gotchas and Alternatives · Shared tags: mtls, zero trust</small>
+          </a>
+          <a class="related-card" href="token-propagation.html">
+            <b>Token propagation &amp; delegation</b>
+            <span>A token is addressed to one audience. Forwarding it to a second one is not propagation — it is sharing a key.</span>
+            <small>Token propagation &amp; delegation mentions mTLS in Key concepts, Common mistakes &amp; gotchas, Alternatives and Resources · Shared tags: zero trust</small>
+          </a>
+          <a class="related-card" href="jwt.html">
+            <b>JWT &amp; token handling</b>
+            <span>Signed, not secret. Verifiable, not revocable. Everything else follows from those two facts.</span>
+            <small>Mentioned here in Key concepts, Essential commands &amp; configuration and Alternatives · JWT &amp; token handling mentions mTLS in Key concepts and Alternatives · Shared tags: security</small>
+          </a>
+          <a class="related-card" href="reverse-proxy.html">
+            <b>Reverse proxy</b>
+            <span>One public door in front of many private rooms — and the only place where &quot;every request&quot; is a thing you can say.</span>
+            <small>Reverse proxy mentions mTLS in Key concepts and Alternatives</small>
+          </a>
+      </div>
+    </section>
+    <!-- RELATED:END -->
+  </main>
+</div>
+
+<script src="../assets/player.js?v=e9bf1ea3"></script>
+<script>
+createAnimation('anim-handshake', [
+  { say: "The orders service opens a TLS connection. Its <code>ClientHello</code> offers versions, cipher suites and a key share, exactly as in ordinary TLS.", hl: ["mh-cli"], text: {"mh-w1":"ClientHello: TLS 1.3, key_share, ALPN h2","mh-w3":"no identity has been asserted by anyone yet"} },
+  { say: "The server replies with its own key share and, encrypted under the new handshake keys, its certificate — which in TLS 1.3 is no longer sent in the clear.", hl: ["mh-srv"], unhl: ["mh-cli"], text: {"mh-w1":"ServerHello + key_share","mh-w2":"{EncryptedExtensions, Certificate, CertificateVerify, Finished}","mh-srvt2":"sends its certificate chain","mh-w3":"from here on the handshake itself is encrypted"} },
+  { say: "Here is the one difference that makes it mutual: the server also sends a <code>CertificateRequest</code>, telling the client it must authenticate and which CAs it will accept.", text: {"mh-w2":"{CertificateRequest: acceptable CAs, signature algorithms}","mh-srvt3":"asks the client to authenticate","mh-v":"this single message is what turns TLS into mTLS"}, fill: {"mh-srvt3":"#2f6b3f","mh-v":"#2f6b3f","mh-verd":"#e3eedc"} },
+  { say: "The client checks the server first — chain to a trusted root, validity dates, and that the identity in the certificate is the one it meant to reach.", hl: ["mh-cli"], unhl: ["mh-srv"], text: {"mh-c1":"client checks: chain → trusted root ✓   not expired ✓","mh-c2":"client checks: SAN == the identity it intended to call ✓","mh-clit2":"server verified"}, fill: {"mh-c1":"#2f6b3f","mh-c2":"#2f6b3f"} },
+  { say: "Then it sends its own certificate, and a <code>CertificateVerify</code> — a signature over the handshake transcript with its private key. That signature is the proof; the certificate alone proves nothing.", text: {"mh-w1":"{Certificate: spiffe://acme/ns/shop/sa/orders}","mh-w2":"{CertificateVerify: signature over the transcript}","mh-clit2":"proves possession of the private key","mh-w3":"a certificate is public — anyone can copy it. The signature is what cannot be copied."}, fill: {"mh-clit2":"#2f6b3f"} },
+  { say: "The server validates the chain, the dates, and reads the identity out of the SAN URI — not the Common Name, which is deprecated for this purpose.", hl: ["mh-srv"], unhl: ["mh-cli"], text: {"mh-c3":"server checks: chain ✓  dates ✓  signature over transcript ✓","mh-c4":"server reads identity: SAN URI = spiffe://acme/ns/shop/sa/orders","mh-srvt2":"caller authenticated"}, fill: {"mh-c3":"#2f6b3f","mh-c4":"#2f6b3f"} },
+  { say: "Both sides send <code>Finished</code>, and application data flows. One round trip, and the connection now carries two proven identities.", unhl: ["mh-srv"], text: {"mh-w1":"{Finished} both ways → application data","mh-w2":"1-RTT handshake, then ordinary HTTP/2","mh-r1":"the connection itself now carries both identities — nothing is in a header","mh-v":"mutual authentication, bound to this connection and no other"}, fill: {"mh-r1":"#2f6b3f"} },
+  { say: "Which is the property that matters. A stolen token works from anywhere; a stolen certificate is useless without the private key, which never left the workload.", text: {"mh-checkn":"why this is stronger than a shared secret","mh-c1":"nothing replayable: no bearer credential crosses the wire","mh-c2":"nothing to leak in a log, a trace, or an error message","mh-c3":"the private key stays in the workload — often in memory only","mh-c4":" "}, fill: {"mh-c1":"#2f6b3f","mh-c2":"#2f6b3f","mh-c3":"#2f6b3f"} },
+  { say: "Now the part that is routinely forgotten. The server knows <em>who</em> called. It has not yet decided whether that caller is <em>allowed</em> to.", hl: ["mh-srv"], text: {"mh-checkn":"authentication is not authorization","mh-c1":"proved: the caller is spiffe://acme/ns/shop/sa/orders","mh-c2":"not decided: may orders call POST /charges?","mh-c3":"an mTLS connection from any workload in the trust domain is still just a connection","mh-r1":"without a policy, enabling mTLS means every workload can call every other workload — authenticated","mh-v":"mTLS answers WHO. Policy answers WHETHER."}, fill: {"mh-c2":"#c53b3b","mh-r1":"#c53b3b","mh-v":"#c53b3b","mh-verd":"#f9e3df"} },
+  { say: "So the identity feeds an authorization rule. Mesh policy, or your own check on the SAN — but somewhere a rule has to name which identities may do what.", unhl: ["mh-srv"], text: {"mh-checkn":"the missing half","mh-c1":"allow spiffe://acme/ns/shop/sa/orders → POST /charges","mh-c2":"deny everything else, by default","mh-c3":" ","mh-r1":"mTLS gives you a trustworthy subject for that rule — which header-based identity never did","mh-v":"authenticate with the certificate, authorise with a policy on its identity"}, fill: {"mh-c1":"#2f6b3f","mh-c2":"#2f6b3f","mh-r1":"#5f6f66","mh-v":"#2f6b3f","mh-verd":"#e3eedc"} },
+]);
+
+createAnimation('anim-rotation', [
+  { say: "A pod starts with no credential. Baking one into the image would mean a secret in a registry, and mounting one means a secret to rotate by hand.", hl: ["mr-wl"], text: {"mr-wlt":"no certificate, no key","mr-wlt2":"and nothing to authenticate with to GET one","mr-n1":"the bootstrap problem: how do you prove identity before you have an identity?"} },
+  { say: "It asks the node agent over a local socket. The socket has no credentials — the agent identifies the caller from the connection itself.", hl: ["mr-agent"], unhl: ["mr-wl"], text: {"mr-wlt":"connects to /run/spire/sockets/agent.sock","mr-agentt":"reads the caller's PID from the socket","mr-n1":"no token is presented, because none exists yet"} },
+  { say: "Attestation is the answer to the bootstrap problem. The agent inspects what the kernel and the platform say about that process — and the workload cannot forge any of it.", text: {"mr-agentt":"attesting the caller","mr-agentt2":"PID → cgroup → pod → service account","mr-agentt3":"facts from the kernel and the kubelet, not from the workload","mr-n1":"identity is derived from what the platform observes, not from what the process claims"}, fill: {"mr-agentt3":"#2f6b3f"} },
+  { say: "The agent asks the CA for a certificate for that identity. The CA trusts the agent because the agent itself was attested when the node joined.", hl: ["mr-ca"], unhl: ["mr-agent"], text: {"mr-cat":"issuing","mr-cat2":"subject: spiffe://acme/ns/shop/sa/orders","mr-cat3":"TTL 1 hour","mr-noten":"the chain of trust, bottom to top","mr-n1":"workload ← attested by agent ← attested at node join ← signed by the CA","mr-n2":"every link is a fact about the platform, and none of them is a stored secret"} },
+  { say: "Out comes an ordinary X.509 certificate — ordinary enough that any TLS library uses it unchanged. The identity lives in the SAN URI.", hl: ["mr-id"], unhl: ["mr-ca"], text: {"mr-idn":"the SVID","mr-i1":"SAN URI : spiffe://acme/ns/shop/sa/orders","mr-i2":"NotAfter: +1 hour          key: in memory, never written to disk","mr-i3":"a standard X.509 certificate — no special library needed to use it","mr-wlt":"has an identity","mr-wlt2":"valid for one hour","mr-v":"issued in milliseconds, to a process nobody configured"}, fill: {"mr-i1":"#2f6b3f","mr-wlt":"#2f6b3f","mr-v":"#2f6b3f","mr-verd":"#e3eedc"} },
+  { say: "The short lifetime is the design, not a limitation. At one hour there is no revocation list to publish, distribute and check — a compromised key stops working on its own.", unhl: ["mr-id"], text: {"mr-noten":"why one hour","mr-n1":"no CRL, no OCSP, no stapling, no revocation distribution problem","mr-n2":"the blast radius of a stolen key is bounded by the clock","mr-v":"short-lived certificates replace revocation with expiry"} },
+  { say: "Rotation happens well before expiry — typically at half the lifetime — and the new certificate is swapped in without dropping connections.", hl: ["mr-wl"], text: {"mr-wlt2":"rotated at t+30 min","mr-wlt3":"new cert hot-swapped; existing connections keep running","mr-i2":"NotAfter: +1 hour (renewed)   old cert still valid for 30 min","mr-noten":"rotation, not replacement","mr-n1":"overlap is mandatory: renew at ~50% of TTL so a failed renewal has time to retry","mr-n2":"renewing at 95% means one failed attempt is an outage"}, fill: {"mr-n2":"#c53b3b"} },
+  { say: "The peer accepts it because it trusts the CA, not the certificate. That trust lives in a bundle every workload holds — and the bundle is the thing that must never be wrong.", hl: ["mr-peer"], unhl: ["mr-wl"], text: {"mr-peert":"holds the trust bundle","mr-peert2":"validates: chain → bundle ✓","mr-peert3":"then applies policy on the SPIFFE ID","mr-noten":"the trust bundle","mr-n1":"a list of CA public keys — distributed to every workload, refreshed continuously","mr-n2":" "}, fill: {"mr-peert2":"#2f6b3f"} },
+  { say: "Rotating the CA is the dangerous operation. The new root has to be in every bundle <em>before</em> anything is signed by it, or every connection fails at once.", unhl: ["mr-peer"], text: {"mr-noten":"rotating the CA — the one that causes outages","mr-n1":"1. publish the new root into every bundle   2. wait for full propagation   3. only then sign with it   4. retire the old root later","mr-n2":"signing before the bundle has propagated takes down every service in the trust domain simultaneously","mr-v":"trust bundle first, signing second — the reverse is a total outage"}, fill: {"mr-n2":"#c53b3b","mr-v":"#c53b3b","mr-verd":"#f9e3df"} },
+  { say: "And one failure that looks like nothing else. Clock skew makes a valid certificate look not-yet-valid, so a node with a drifting clock rejects every peer while appearing healthy.", text: {"mr-noten":"the failure modes worth recognising on sight","mr-n1":"clock skew → 'certificate not yet valid' · expired → everything fails at once, by the clock · wrong SAN → authenticated, then denied by policy","mr-n2":"alert on time-to-expiry across the fleet, and on renewal failures — long before the certificate runs out","mr-v":"automate issuance and rotation first; enable enforcement second"}, fill: {"mr-v":"#2f6b3f","mr-verd":"#e3eedc"} },
+]);
+</script>
+</body>
+</html>

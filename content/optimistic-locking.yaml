@@ -1,0 +1,1220 @@
+title: "Optimistic locking"
+slug: "optimistic-locking"
+tagline: "Don't hold a lock. State what you assumed, and let the write fail if it stopped being true."
+asof: "Dec 2026 · EF Core 10 (.NET 10), SQLAlchemy 2.0, RFC 9110 `If-Match`"
+description: "Optimistic locking cheatsheet: the lost update problem, version tokens and conditional writes, zero-rows-changed as the conflict signal, ETag and If-Match over HTTP, conflict resolution and retry, and the contention limits where it stops being the right tool."
+aliases:
+  - Optimistic locking
+  - optimistic locking
+  - optimistic concurrency
+  - optimistic concurrency control
+  - OCC
+  - concurrency token
+  - version column
+  - rowversion
+  - conditional write
+  - compare-and-set
+  - If-Match
+  - lost update
+keywords:
+  - concurrency
+  - databases
+  - transactions
+  - versioning
+  - retry
+  - consistency
+  - http
+  - data integrity
+related:
+  - idempotency
+  - database-performance
+  - event-store
+  - saga-pattern
+  - retry-backoff-jitter
+  - hot-partitions
+
+overview:
+  - "Two people open the same order. One applies a discount, the other adds a line item. Both click save. With a plain `UPDATE … SET total = …`, the second write silently overwrites the first: no error, no log line, just a number that is quietly wrong. This is the **lost update** problem, and it is the single most common data-integrity bug in applications that look correct in testing, because testing rarely runs two saves in the same second."
+  - "The obvious fix is to lock the row from the moment it is read until the moment it is written. That is **pessimistic locking**, and it works, but it holds a database lock across user think-time, network latency and whatever else sits between the read and the write. The optimistic answer is to take no lock at all and instead make the write **state its own assumption**: carry the version you read into the `WHERE` clause. `UPDATE orders SET total = 17.10, version = 8 WHERE id = 42 AND version = 7`. If somebody else got there first, the row no longer matches, zero rows change, and the database has just told you about the conflict — for free, with no lock held and no extra round trip."
+  - "The pattern repeats at every layer under a different name. Relational stores call it a concurrency token (`rowversion` on SQL Server, `xmin` on PostgreSQL). Document stores give each document an `_etag` or a version attribute and take it back on a conditional write. HTTP calls it `ETag` and `If-Match`, and answers a stale write with `412 Precondition Failed`. Event stores call it the expected stream version. Redis calls it `WATCH`. CPUs call it compare-and-swap. It is one idea, and once you see the shape you can apply it in any of them."
+  - "The trade is simple and worth stating plainly: optimistic locking is cheap when conflicts are rare and expensive when they are common. It converts a waiting problem into a retrying problem. If two writers hit the same row a hundred times a second, every retry is wasted work and the pattern collapses — which is a signal that the row, not the locking strategy, is the thing to change."
+
+architecture:
+  svg: "optimistic-locking/architecture.svg"
+  alt: "Two services read the same row at version 7; both write conditionally on that version, one update matches a row and wins, the other matches nothing and must re-read and retry"
+  caption: "No lock spans the read and the write — the write carries the version it read, and the database decides whether that assumption still holds."
+
+howItWorks:
+  - note: "The conflict signal is not an exception the database raises. It is a number it returns: rows affected = 0. Everything else is your code reacting to that number."
+
+  - anim:
+      id: anim-row
+      title: "The lost update, and the one clause that prevents it"
+      svg: "optimistic-locking/anim-row.svg"
+      alt: "Animated walk-through of two users editing the same order row, one conditional update winning and the other detecting the conflict and retrying"
+      steps:
+        - say: "Alice opens order 42. The read takes no lock — the row stays free for anyone else, which is the entire point."
+          show: [ r-acopy ]
+          hl: [ r-a ]
+        - say: "Bob opens the same order a second later. Both now hold `version 7` in memory, and neither has any idea the other exists."
+          show: [ r-bcopy ]
+          hl: [ r-b ]
+          unhl: [ r-a ]
+        - say: "Alice applies a 10% discount in her copy. Nothing has reached the database yet — this is think-time, and a pessimistic lock would be held across all of it."
+          text: { r-acopy-t: "total 17.10" }
+          unhl: [ r-b ]
+        - say: "Bob adds a line item in his copy. Two different futures for one row, each one perfectly reasonable on its own."
+          text: { r-bcopy-t: "total 24.00" }
+        - say: "Alice saves. The version she read is copied into the `WHERE` clause, so the statement now says out loud what it is assuming: that nothing has changed since."
+          show: [ r-amsg ]
+          hl: [ r-amsg-box ]
+        - say: "One row still matches `version = 7`, so it is updated and the version moves to 8 in the same statement. Alice's change is committed."
+          move: { r-amsg: [ 84, 45 ] }
+          text: { r-total: "total   = 17.10", r-ver: "version = 8" }
+          fill: { r-card: "#e3eedc" }
+          show: [ r-ok ]
+        - say: "Bob saves a moment later. His `WHERE` clause still says `version = 7`, because that is genuinely the value he read."
+          hide: [ r-amsg ]
+          unhl: [ r-amsg-box ]
+          show: [ r-bmsg ]
+          hl: [ r-bmsg-box ]
+        - say: "No row matches any more. **Zero rows changed is the conflict** — EF Core turns it into `DbUpdateConcurrencyException`, SQLAlchemy into `StaleDataError`. Crucially, Alice's discount survived."
+          move: { r-bmsg: [ 84, -31 ] }
+          fill: { r-card: "#fbfcf8" }
+          show: [ r-fail ]
+        - say: "Bob re-reads at version 8, reapplies his line item **on top of the discount**, and writes again. The answer is 21.10 — neither 17.10 nor the 24.00 he first computed."
+          hide: [ r-bmsg, r-fail ]
+          unhl: [ r-bmsg-box ]
+          text:
+            r-bcopy-t: "total 21.10"
+            r-bcopy-v: "version 8"
+            r-total: "total   = 21.10"
+            r-ver: "version = 9"
+          fill: { r-card: "#e3eedc" }
+
+  - heading: "Where the check lives"
+    id: where-the-check-lives
+
+  - md: |
+      The version check can sit at three different depths, and they are not alternatives so much as layers. A check in the database protects every writer, including the ones you forgot about — a batch job, a support script, another service sharing the schema. A check in the API protects clients you do not control. A check in the UI only tells the user something sooner; it protects nothing, because the user's browser is not where the race happens.
+
+      Put the authoritative check as close to the data as you can, and mirror it outward for better errors.
+
+  - table:
+      columns: [ "Where", "Mechanism", "Protects against", "Conflict looks like" ]
+      rows:
+        - self: true
+          cells: [ "Database row", "`WHERE version = ?`, `rowversion`, `xmin`", "Every writer, including ones you do not know about", "0 rows affected" ]
+        - cells: [ "Document / item", "`_etag`, `ConditionExpression`, `IfMatchEtag`", "Every writer against that store", "`412`, `ConditionalCheckFailedException`" ]
+        - cells: [ "HTTP resource", "`ETag` + `If-Match`", "Clients you do not control, including mobile apps on stale data", "`412 Precondition Failed`" ]
+        - cells: [ "Event stream", "expected stream version on append", "Two commands deciding on the same history", "`WrongExpectedVersion`" ]
+        - cells: [ "In-process cache", "compare-and-swap on a reference", "Threads in one process", "CAS returns false" ]
+
+  - anim:
+      id: anim-http
+      title: "The same check over HTTP: `ETag`, `If-Match` and `412`"
+      svg: "optimistic-locking/anim-http.svg"
+      alt: "Animated HTTP sequence showing two editors using ETag and If-Match, with the second write rejected by 412 Precondition Failed and retried against the new ETag"
+      steps:
+        - say: "Editor A fetches the article. A plain `GET` — nothing is reserved and nothing is held open."
+          show: [ h-1 ]
+        - say: "The response carries an `ETag`. It is an opaque token identifying **this version of this representation**; the client must not parse it, only hand it back."
+          show: [ h-2 ]
+        - say: "Editor B fetches the same article independently. This is the collaborative-editing case: two tabs, two phones, one resource."
+          show: [ h-3 ]
+        - say: "B gets the same `ETag: \"v7\"`, because nothing has changed in between."
+          show: [ h-4 ]
+        - say: "A saves, echoing the token back in `If-Match`. Without that header the `PUT` is a blind overwrite — the HTTP spec calls this the **mid-air collision** problem."
+          show: [ h-5 ]
+        - say: "The token matches, so the write is applied and the server mints a new `ETag`. A's client stores `\"v8\"` for its next save."
+          show: [ h-6 ]
+          text: { h-state: "/articles/7 → \"v8\"" }
+        - say: "B saves with the token it holds, `\"v7\"` — which was correct when B fetched it, and is now stale."
+          show: [ h-7 ]
+        - say: "`412 Precondition Failed`. Not `409`, not `400`: the precondition in the request header is the thing that failed, and the status says exactly that. Nothing was written."
+          show: [ h-8 ]
+        - say: "B re-fetches at `\"v8\"`, reapplies its edit — or shows the user a diff — and saves again. One extra round trip, and no silent data loss."
+          text:
+            h-7-t: "PUT /articles/7 · If-Match: \"v8\""
+            h-8-t: "200 OK · ETag: \"v9\""
+            h-state: "/articles/7 → \"v9\""
+          fill: { h-8-t: "#2f6b3f" }
+
+concepts:
+  - term: Lost update
+    short: "Two writers read the same value, each computes a new one from it, and the second write silently erases the first. No error is raised anywhere."
+    see: [ Optimistic concurrency control, Read-modify-write, Pessimistic locking ]
+    detail: |
+      The canonical anomaly optimistic locking exists to prevent. Both transactions read `balance = 100`. One adds 50, one adds 30. Both write their own computed total. The balance ends at 130 or 150 — never the correct 180 — and nothing in any log says a thing went wrong.
+
+      What makes it nasty is that it is invisible by construction. A deadlock throws. A constraint violation throws. A lost update produces a plausible number, so it is usually discovered weeks later during a reconciliation, with no way to tell which writes were eaten.
+
+      It needs a **read-modify-write** cycle to happen. `UPDATE accounts SET balance = balance + 50` does the arithmetic inside the database and cannot lose an update, which is why counters and stock levels should be written that way whenever the new value is a pure function of the old one.
+
+      #### Where it hides
+      | Shape | Lost update possible? |
+      | --- | --- |
+      | `UPDATE t SET n = n + 1 WHERE id = ?` | No — the database reads and writes atomically |
+      | Read into the app, compute, `UPDATE t SET n = ?` | Yes |
+      | ORM load, mutate the entity, `SaveChanges()` | Yes — this is the common case |
+      | Read, `PUT` the whole object from a client | Yes, and across minutes of think-time |
+
+      #### How it relates
+      - Optimistic concurrency control detects it after the fact; Pessimistic locking prevents it from arising.
+      - Read Committed isolation does **not** protect you. Only `REPEATABLE READ` / `SERIALIZABLE` or an explicit check does.
+
+  - term: Read-modify-write
+    short: "The cycle of loading a value, computing a new one from it in application memory, and writing it back. Every concurrency hazard on this page lives inside that gap."
+    see: [ Lost update, Think time, Optimistic concurrency control ]
+    detail: |
+      Three steps with a gap between each one. The size of the gap decides your exposure: microseconds inside a tight loop, milliseconds across a service call, minutes when a human sits in the middle with a form open.
+
+      The useful instinct is to ask whether the modify step genuinely needs the old value in application memory. Often it does not, and the whole problem evaporates:
+
+      ```sql
+      -- needs no concurrency control at all
+      UPDATE inventory SET on_hand = on_hand - 1
+      WHERE sku = 'ABC' AND on_hand >= 1;
+      ```
+
+      That statement is both the check and the write, so only one of two concurrent callers can see a row affected. When the new value is genuinely not derivable in SQL — a reprice driven by business rules, a merged document, a state machine transition — the read-modify-write is unavoidable and needs a version check.
+
+      #### How it relates
+      - Lost update is what happens when two of these cycles overlap.
+      - Think time is the longest and most dangerous form of the gap.
+
+  - term: Optimistic concurrency control
+    short: "Take no lock. Record which version you read, write conditionally on it, and treat 'nothing matched' as a conflict to resolve."
+    see: [ Version token, Conditional update, Affected-row count, Pessimistic locking ]
+    detail: |
+      Named for its assumption: conflicts are rare, so paying nothing in the common case and something in the rare case beats paying a little every time. The term comes from Kung and Robinson's 1981 paper, which split a transaction into a read phase, a validation phase and a write phase — modern implementations collapse validation and write into one conditional statement.
+
+      Three properties follow from holding no lock, and they are the reason the pattern is everywhere:
+
+      - **It survives across process boundaries.** A version token can travel through an HTTP response, a message, a form field or a mobile app's local store. A database lock cannot leave the connection that took it.
+      - **A crashed client costs nothing.** There is no lock to leak and no lease to expire.
+      - **Readers never block.** Reads are plain reads, so reporting and dashboards do not queue behind writers.
+
+      The cost is that work can be thrown away. A transaction may do everything right and still be told, at the very end, to do it again.
+
+      #### How it relates
+      - Version token is what it compares; Conditional update is how it compares it; Affected-row count is how it finds out.
+      - Pessimistic locking is the mirror image: pay a small cost always, never redo work.
+
+  - term: Pessimistic locking
+    short: "Take a lock on the row at read time and hold it until commit, so no second writer can even start. Correct, but it holds a resource across whatever sits in between."
+    see: [ Optimistic concurrency control, Think time, Deadlock, Serializable isolation ]
+    detail: |
+      `SELECT … FOR UPDATE` in PostgreSQL and MySQL, `WITH (UPDLOCK, ROWLOCK)` in SQL Server. The lock is held for the rest of the transaction, so other writers of the same row wait.
+
+      It is the right tool more often than optimistic purists admit. When contention is high, waiting a few milliseconds is strictly cheaper than retrying a transaction three times, and the wait is fair rather than a lottery. Queue-like tables, ticket allocation and balance transfers are usually better served pessimistically.
+
+      It becomes wrong the moment the lock has to span something you do not control: a user staring at a form, an HTTP round trip to a payment provider, a message waiting in a queue. Locks held across those turn into connection-pool exhaustion under load.
+
+      #### Common values
+      | Setting | Typical | Note |
+      | --- | --- | --- |
+      | `lock_timeout` (PostgreSQL) | 1–5 s | Never leave it at `0` (wait forever) on a web path |
+      | `innodb_lock_wait_timeout` | 50 s default | Far too long for an API; set 2–5 s |
+      | `SELECT … FOR UPDATE NOWAIT` | — | Fail instantly rather than queue |
+      | `SELECT … FOR UPDATE SKIP LOCKED` | — | The queue-worker idiom |
+
+      #### How it relates
+      - Deadlock is its characteristic failure; optimistic locking cannot deadlock because it holds nothing.
+      - Think time is the deciding question between the two.
+
+  - term: Think time
+    short: "The interval between reading data and writing it back — a user filling in a form, a service awaiting a downstream call. It is the variable that decides optimistic versus pessimistic."
+    see: [ Pessimistic locking, Optimistic offline lock, Read-modify-write ]
+    detail: |
+      Order the options by how long the gap is, and the choice usually makes itself.
+
+      #### Common values
+      | Gap between read and write | Typical duration | Reasonable choice |
+      | --- | --- | --- |
+      | Inside one SQL statement | microseconds | Nothing needed |
+      | Inside one short transaction | 1–20 ms | Pessimistic lock is cheap and fair |
+      | Across a service call | 20–500 ms | Optimistic — do not hold a lock across the network |
+      | A user editing a form | 10 s – 10 min | Optimistic, always |
+      | A draft left open overnight | hours | Optimistic plus an explicit merge UI |
+
+      A lock held for 10 ms on a row written 50 times a second is fine. The same lock held for 90 seconds means at most one save per 90 seconds for that row, and a pile of connections waiting their turn.
+
+      #### How it relates
+      - Long think time is exactly what Optimistic offline lock is named for.
+      - Short think time plus high contention is where Pessimistic locking wins outright.
+
+  - term: Version token
+    short: "The value that identifies which revision of a record you read. An integer, a timestamp, a hash or an opaque database-generated token — anything that reliably changes on every write."
+    see: [ Row version, ETag, Conditional update, Optimistic concurrency control ]
+    detail: |
+      The only hard requirement is that it changes on **every** write and that you can compare it exactly. Beyond that the choice is about who maintains it.
+
+      #### Common values
+      | Token | Maintained by | Notes |
+      | --- | --- | --- |
+      | `int` / `bigint` version | Your ORM or your SQL | Portable, readable in logs, easy to assert in tests |
+      | SQL Server `rowversion` | The database | 8 bytes, database-wide monotonic, never use it as a date |
+      | PostgreSQL `xmin` | The database | Free, no schema change, but wraps around and is lost on a `VACUUM FULL` rewrite |
+      | `uuid` regenerated per write | Your code | Fine; no ordering information |
+      | Content hash | Your code | Doubles as change detection — an identical rewrite is a no-op |
+      | `updated_at` timestamp | Your code | **Avoid.** Clock resolution ties mean two writes in the same millisecond compare equal |
+
+      An `int` version column is the right default for a relational store. It is portable across engines, trivially assertable in a test, and when you see `version = 4812` on a row that should change twice a day, you have found a bug without instrumenting anything.
+
+      #### How it relates
+      - Row version is the database-maintained form; ETag is the same idea exposed over HTTP.
+
+  - term: Row version
+    short: "A database-maintained concurrency token the engine bumps on every update, so the application cannot forget to increment it."
+    see: [ Version token, Concurrency token mapping, Conditional update ]
+    detail: |
+      SQL Server's `rowversion` (formerly `timestamp`, a famously misleading name — it contains no time) is an 8-byte value drawn from a database-wide counter and updated automatically on every modification of the row. PostgreSQL has no equivalent column type, but every row carries a hidden `xmin` system column holding the transaction id that last wrote it, which serves the same purpose.
+
+      ```sql
+      -- SQL Server: the engine maintains it
+      ALTER TABLE orders ADD row_version rowversion;
+
+      -- PostgreSQL: already there, hidden
+      SELECT id, total, xmin FROM orders WHERE id = 42;
+      ```
+
+      The advantage over an application-maintained integer is that nothing can bypass it. A support script, a bulk import or a stored procedure all bump the token, so your concurrency check still holds against writers that never go through your ORM.
+
+      The `xmin` caveats are worth knowing: it changes on any write, including ones you consider irrelevant, it is a 32-bit value that wraps, and a `VACUUM FULL` or logical-replication rebuild rewrites rows and changes it. For most applications none of these bite; for one that caches tokens for days, they can.
+
+      #### How it relates
+      - Mapping it is Concurrency token mapping; using it is Conditional update.
+
+  - term: Concurrency token mapping
+    short: "Telling the ORM which property is the version, so it adds the column to every `WHERE` clause and raises on a mismatch instead of you writing the SQL by hand."
+    see: [ Row version, DbUpdateConcurrencyException, Version token ]
+    detail: |
+      Every mature data mapper has this. You declare the property once and the framework rewrites every `UPDATE` and `DELETE` for that entity.
+
+      ```csharp
+      // EF Core — database-maintained
+      modelBuilder.Entity<Order>().Property(o => o.RowVersion).IsRowVersion();
+
+      // EF Core — PostgreSQL xmin, no schema change needed
+      modelBuilder.Entity<Order>().UseXminAsConcurrencyToken();
+
+      // EF Core — any property can be the token
+      modelBuilder.Entity<Order>().Property(o => o.Status).IsConcurrencyToken();
+      ```
+
+      ```python
+      # SQLAlchemy 2.0 — framework-maintained integer
+      class Order(Base):
+          __tablename__ = "orders"
+          id: Mapped[int] = mapped_column(primary_key=True)
+          version_id: Mapped[int] = mapped_column(nullable=False)
+          __mapper_args__ = {"version_id_col": version_id}
+      ```
+
+      Marking a *business* property as a token, rather than a dedicated version column, is a sharp and underused tool: `IsConcurrencyToken()` on `Status` means two users may edit the description concurrently without conflict, but two attempts to transition the status will collide. You get to choose which changes count as conflicting.
+
+      #### How it relates
+      - When the check fails, EF Core raises DbUpdateConcurrencyException.
+
+  - term: Conditional update
+    short: "A write whose `WHERE` clause includes the version you read, so it only applies if the record has not changed. Also called compare-and-set."
+    see: [ Affected-row count, Version token, Conditional write, Optimistic concurrency control ]
+    detail: |
+      The mechanism in one statement. Note that the read and the write are two separate statements with an arbitrary gap between them, and no transaction spans them:
+
+      ```sql
+      -- gap of unknown length here: a form, a network hop, a queue
+      UPDATE orders
+         SET total = 17.10, version = version + 1
+       WHERE id = 42 AND version = 7;
+      ```
+
+      Three things are true of that statement and all three matter. It is **atomic** — the engine takes a row lock for the duration of the statement itself, so two concurrent copies cannot both match. It is **idempotent under its own version**: running it twice, the second run matches nothing. And it needs **no transaction**, because it is a single statement; autocommit is enough when one row is involved.
+
+      For a multi-row aggregate you do need a transaction, so that the version bump on the root and the writes to the children commit together.
+
+      #### How it relates
+      - Affected-row count is how the result is read; Conditional write is the same idea in non-relational stores.
+
+  - term: Affected-row count
+    short: "The number of rows a statement changed. One means you won; zero means somebody else did. This is the whole conflict-detection protocol."
+    see: [ Conditional update, DbUpdateConcurrencyException, Soft delete ]
+    detail: |
+      No exception is raised by the database. `ExecuteNonQuery` returns `0`, and if your code ignores that return value the conflict passes silently — which is strictly worse than having no version column, because now you believe you are protected.
+
+      ```csharp
+      var rows = await connection.ExecuteAsync(
+          "UPDATE orders SET total = @total, version = version + 1 WHERE id = @id AND version = @version",
+          new { total, id, version });
+
+      if (rows == 0) throw new ConcurrencyConflictException(id, version);
+      ```
+
+      Zero rows is genuinely ambiguous: the row changed, or the row was deleted, or the id never existed. If the difference matters to the caller — and for a 404-versus-409 decision in an API it does — do one extra read to distinguish them, but only on the conflict path, where it costs nothing in the common case.
+
+      #### Common values
+      | Rows affected | Meaning | Usual response |
+      | --- | --- | --- |
+      | 1 | Won | Commit, return the new version |
+      | 0 | Lost, deleted, or never existed | Re-read, then `409` or `404` |
+      | > 1 | Your `WHERE` is missing a key | A bug — fail loudly |
+
+      #### How it relates
+      - ORMs wrap this count into DbUpdateConcurrencyException.
+      - Soft delete is why zero rows can mean "deleted" more often than people expect.
+
+  - term: DbUpdateConcurrencyException
+    short: "What EF Core throws when a conditional update affects fewer rows than it expected. SQLAlchemy's equivalent is `StaleDataError`."
+    see: [ Affected-row count, Conflict resolution, Retry loop ]
+    detail: |
+      EF Core counts the rows each `UPDATE` or `DELETE` in a `SaveChanges` batch reported, and throws if any of them changed zero. The exception's `Entries` collection names exactly which entities lost, which is what makes an automatic merge possible.
+
+      ```csharp
+      try
+      {
+          await db.SaveChangesAsync();
+      }
+      catch (DbUpdateConcurrencyException ex)
+      {
+          foreach (var entry in ex.Entries)
+          {
+              var current  = entry.CurrentValues;                      // what we wanted to write
+              var database = await entry.GetDatabaseValuesAsync();     // what is actually there now
+              if (database is null) { /* the row was deleted */ }
+              else { /* merge, then entry.OriginalValues.SetValues(database); */ }
+          }
+      }
+      ```
+
+      The critical and easily missed line is `entry.OriginalValues.SetValues(database)`. Without it, the retry sends the *same* stale version again and fails forever. Setting the original values is what tells EF Core "this is the version I am now assuming", so the next `WHERE` clause carries the fresh token.
+
+      #### How it relates
+      - It is Affected-row count in exception form; what you do inside the `catch` is Conflict resolution.
+
+  - term: Conflict resolution
+    short: "What happens after detection: keep the caller's values, keep the stored ones, merge field by field, or stop and ask a human."
+    see: [ DbUpdateConcurrencyException, Merge, Retry loop ]
+    detail: |
+      Detection is mechanical; resolution is a product decision, and it belongs to whoever owns the feature rather than to the data-access layer.
+
+      #### Common values
+      | Strategy | What it does | Right for |
+      | --- | --- | --- |
+      | Client wins | Overwrite with the caller's values at the new version | A single authoritative editor; an admin override |
+      | Store wins | Discard the caller's change, return the current state | Idempotent refreshes, caches |
+      | Field-level merge | Reapply only the fields this caller actually changed | Forms with disjoint sections — the usual best answer |
+      | Recompute | Re-run the operation against fresh state | Deltas: `+1 item`, `-50 units` |
+      | Ask the user | Show both versions side by side | Documents, long-form content, anything a person authored |
+
+      "Client wins" is tempting because it is one line, but it is a lost update wearing a seatbelt: you detected the conflict and then chose to cause the exact harm the check exists to prevent. Choose it deliberately, and never as the default in a shared data-access helper.
+
+      #### How it relates
+      - Merge and Retry loop are the two mechanical strategies; the rest end the request.
+
+  - term: Merge
+    short: "Reapplying your intended change on top of the current stored state rather than resubmitting the value you computed from a stale read."
+    see: [ Conflict resolution, Retry loop, Read-modify-write ]
+    detail: |
+      The distinction decides whether a retry is correct or merely quiet. Stale total 19.00, you computed 24.00 by adding a 5.00 item. Meanwhile a discount moved the row to 17.10.
+
+      - **Resubmit:** write 24.00. The discount is gone. You have performed a lost update, just slower.
+      - **Merge:** re-read 17.10, reapply "+5.00", write 22.10. Both changes survive.
+
+      This is why you should keep hold of the **operation**, not just the resulting value. Code that stores `order.Total = 24.00` cannot merge; code that stores `AddItem(sku, 5.00)` replays trivially.
+
+      Field-level merges are straightforward when the edits are disjoint — one user changed the shipping address, the other the notes — and the hard case is a genuine overlap on the same field, which is the point at which a human should be asked.
+
+      #### How it relates
+      - This is the hard half of Conflict resolution; Retry loop is the machinery that runs it.
+
+  - term: Retry loop
+    short: "Re-read, reapply, rewrite — a bounded number of times. Unbounded retries on a contended row are an outage waiting for traffic."
+    see: [ Contention, Merge, Conflict resolution ]
+    detail: |
+      Four rules, each of which exists because somebody skipped it in production.
+
+      **Bound the attempts.** Three is the usual number. If three fresh reads in a row lose, the row is contended and retrying harder will not fix it; fail with `409` and let the caller decide.
+
+      **Jitter the delay.** Without jitter, the losers all re-read and re-write at the same instant again, which is the same collision with extra steps. A few milliseconds of randomised backoff is enough.
+
+      **Re-read inside the loop.** A retry that reuses the entity loaded before the loop is an infinite loop with a counter on it.
+
+      **Never retry around side effects.** If the transaction charged a card or sent a message, retrying the whole block does it twice. Separate the side effect from the write, or make it idempotent with a key.
+
+      ```csharp
+      for (var attempt = 0; attempt < 3; attempt++)
+      {
+          var order = await db.Orders.AsNoTracking().FirstAsync(o => o.Id == id);
+          apply(order);                                     // reapply the *operation*
+          try { await db.SaveChangesAsync(); return; }
+          catch (DbUpdateConcurrencyException)
+          {
+              db.ChangeTracker.Clear();
+              await Task.Delay(Random.Shared.Next(5, 40));  // jitter
+          }
+      }
+      throw new ConcurrencyConflictException(id);
+      ```
+
+      #### How it relates
+      - Contention is what makes the bound necessary; Merge is what `apply` must do.
+
+  - term: Contention
+    short: "How often two writers want the same record at the same time. It decides whether optimistic locking is nearly free or actively harmful."
+    see: [ Retry loop, Hot row, Pessimistic locking ]
+    detail: |
+      With `n` writers arriving together on one row, the first round produces one winner and `n−1` conflicts, the next round `n−2`, and so on. Draining them costs `n(n+1)/2` writes for `n` updates, and the last writer waits through `n−1` full round trips. At `n = 8` that is 36 statements; at `n = 50` it is 1,275.
+
+      ::anim contention::
+
+      #### Common values
+      | Conflict rate | Verdict |
+      | --- | --- |
+      | < 1% | Optimistic locking, no further thought needed |
+      | 1–5% | Fine; add jitter and keep the attempt bound at 3 |
+      | 5–20% | Re-examine the write. Can it become `SET n = n + 1`? |
+      | > 20% | Change the design: shard the row, queue per key, or lock pessimistically |
+
+      The failure mode is vicious because it is self-reinforcing: retries add load, added load lengthens the window between read and write, and a longer window raises the conflict rate.
+
+      #### How it relates
+      - A Hot row is the usual cause; Pessimistic locking is the usual remedy above 20%.
+    anim:
+      key: contention
+      title: "Eight writers, one row"
+      svg: "optimistic-locking/anim-contention.svg"
+      alt: "Animated view of eight writers contending for one hot row, showing retry rounds and the total number of update statements needed"
+      steps:
+        - say: "Eight requests increment the same daily counter. All eight read `version 41` within the same millisecond — none of them is doing anything wrong."
+          hl: [ ct-card ]
+          text: { ct-note: "all eight read version 41" }
+        - say: "All eight send a conditional `UPDATE`. The database does eight row writes for what is logically eight increments."
+          text: { ct-att: "8", ct-round: "1", ct-note: "eight statements in flight, one row" }
+        - say: "Exactly one matches. The version moves to 42 and the other seven are told zero rows changed."
+          fill:
+            ct-w1: "#e3eedc"
+            ct-w2: "#f9e3df"
+            ct-w3: "#f9e3df"
+            ct-w4: "#f9e3df"
+            ct-w5: "#f9e3df"
+            ct-w6: "#f9e3df"
+            ct-w7: "#f9e3df"
+            ct-w8: "#f9e3df"
+          text: { ct-ver: "count = 7311 · version = 42", ct-done: "1 of 8", ct-waste: "7" }
+        - say: "The seven re-read and try again. Seven more writes buy exactly one more success — and the six losers are now on their third read."
+          text: { ct-round: "2", ct-att: "15", ct-done: "2 of 8", ct-waste: "13", ct-ver: "count = 7312 · version = 43" }
+          fill: { ct-w2: "#e3eedc" }
+        - say: "Round three: six writes, one success. Work per success keeps rising while the success rate falls — this is the shape of the collapse."
+          text: { ct-round: "3", ct-att: "21", ct-done: "3 of 8", ct-waste: "18", ct-ver: "count = 7313 · version = 44" }
+          fill: { ct-w3: "#e3eedc" }
+        - say: "Draining all eight costs 36 statements for 8 logical increments, and writer 8 waited through seven full round trips. Most real systems give up at three attempts and return `409` instead."
+          text: { ct-round: "8", ct-att: "36", ct-done: "8 of 8", ct-waste: "28", ct-ver: "count = 7318 · version = 49" }
+          fill:
+            ct-w4: "#e3eedc"
+            ct-w5: "#e3eedc"
+            ct-w6: "#e3eedc"
+            ct-w7: "#e3eedc"
+            ct-w8: "#e3eedc"
+        - say: "Nothing here is a bug. Optimistic locking did exactly what it promises; the row is simply the wrong unit of concurrency for a counter."
+          unhl: [ ct-card ]
+          text: { ct-note: "the mechanism is fine — the data model is not" }
+        - say: "The fixes change the shape, not the retry policy: `SET count = count + 1` with no read at all, or shard the counter across 16 rows and sum on read."
+          text: { ct-note: "shard the row, or do the arithmetic in the database" }
+
+  - term: Hot row
+    short: "A single record that a disproportionate share of writes target — a global counter, a popular product's stock, a celebrity's follower count."
+    see: [ Contention, Sharded counter, Retry loop ]
+    detail: |
+      Row-level optimistic locking serialises writes per row, so a hot row caps throughput at roughly one write per round trip — a few hundred per second at best, and far fewer across a network.
+
+      The three standard escapes, in increasing order of effort:
+
+      **Do the arithmetic in the database.** `UPDATE counters SET n = n + 1` has no read phase, so there is nothing to conflict. This solves the majority of real hot rows and needs no new concepts.
+
+      **Shard the row.** Split the counter into 16 or 64 rows keyed by `(id, shard)`, write to a random shard, and `SUM` on read. Contention falls by the shard count; reads get slightly more expensive.
+
+      **Queue per key.** Route every write for a key to one consumer, so writes are serialised by construction rather than by retry. This is what partitioned log consumers give you for free.
+
+      #### How it relates
+      - This is Contention concentrated in one place; Sharded counter is the standard fix.
+
+  - term: Sharded counter
+    short: "Splitting one contended row into N rows that are written independently and summed on read, trading read cost for write throughput."
+    see: [ Hot row, Contention ]
+    detail: |
+      ```sql
+      CREATE TABLE signup_counter (
+        day   date  NOT NULL,
+        shard smallint NOT NULL,     -- 0..15
+        n     bigint NOT NULL DEFAULT 0,
+        PRIMARY KEY (day, shard)
+      );
+
+      -- write: pick a shard at random
+      UPDATE signup_counter SET n = n + 1 WHERE day = current_date AND shard = floor(random() * 16);
+
+      -- read
+      SELECT sum(n) FROM signup_counter WHERE day = current_date;
+      ```
+
+      #### Common values
+      | Writes/sec on the key | Shards | Read cost |
+      | --- | --- | --- |
+      | < 100 | 1 | 1 row |
+      | 100–1,000 | 8–16 | 8–16 rows |
+      | 1,000–10,000 | 64 | 64 rows, usually one index scan |
+      | > 10,000 | Aggregate in a stream instead | — |
+
+      The trade is explicit and usually favourable: reads of a counter are far cheaper than writes, and a 16-row sum is still a single index range scan. Cache the total if even that is too much.
+
+      #### How it relates
+      - It only helps when the value is **commutative**. A sharded status field makes no sense; a sharded sum does.
+
+  - term: ETag
+    short: "An opaque token in an HTTP response identifying this version of this representation. The same version token, exposed to clients you do not control."
+    see: [ If-Match, Precondition Failed, Version token, Mid-air collision ]
+    detail: |
+      ```http
+      HTTP/1.1 200 OK
+      ETag: "a4f1c0"
+      ```
+
+      Two forms. A **strong** validator (`"a4f1c0"`) promises byte-for-byte equality of the representation. A **weak** one (`W/"a4f1c0"`) promises only semantic equivalence and is explicitly **not allowed** for `If-Match`, because "close enough" is not a basis on which to accept a write.
+
+      The value is opaque: clients must echo it, never parse it. That freedom is the point — you can derive it from a version column, a row hash or a `rowversion`, and change how tomorrow without breaking a single client.
+
+      ```csharp
+      // Derive it from the same token the database already maintains
+      var etag = new EntityTagHeaderValue($"\"{Convert.ToBase64String(order.RowVersion)}\"");
+      ```
+
+      Do not forget to quote it. An unquoted `ETag: abc` is malformed, and proxies and client libraries disagree entertainingly about what to do with it.
+
+      #### How it relates
+      - Clients send it back in If-Match; a mismatch produces Precondition Failed.
+
+  - term: If-Match
+    short: "The request header carrying the token the client last saw. The server applies the write only if it still matches — a conditional update, over HTTP."
+    see: [ ETag, Precondition Failed, Mid-air collision, Conditional update ]
+    detail: |
+      ```http
+      PUT /articles/7 HTTP/1.1
+      If-Match: "a4f1c0"
+      Content-Type: application/json
+      ```
+
+      Defined in RFC 9110 §13.1.1. `If-Match: *` means "only if the resource exists at all", which pairs neatly with `If-None-Match: *` for "create only if it does not" — the two together give you upsert semantics without a custom protocol.
+
+      The design question is what to do with a `PUT` or `PATCH` that carries no `If-Match` at all. Accepting it is a blind overwrite and silently reintroduces the lost update; rejecting it with `428 Precondition Required` forces every client to participate. For an internal API, require it. For a public one, require it on resources that matter and document it loudly.
+
+      ```csharp
+      app.MapPut("/articles/{id}", async (int id, [FromHeader(Name = "If-Match")] string? ifMatch, ...) =>
+      {
+          if (string.IsNullOrEmpty(ifMatch)) return Results.StatusCode(428);
+          // …
+      });
+      ```
+
+      Note that `If-Match` on a `GET` is about cache revalidation, not concurrency — the concurrency use is on unsafe methods.
+
+      #### How it relates
+      - Carries an ETag; fails with Precondition Failed; it is Conditional update at the HTTP layer.
+
+  - term: Precondition Failed
+    short: "`412`. The `If-Match` token did not match the current state, so the server applied nothing. The specific, correct status for a stale write."
+    see: [ If-Match, ETag, Conflict resolution ]
+    detail: |
+      Choosing the right status matters more than it looks, because clients and SDKs branch on it.
+
+      #### Common values
+      | Status | Means | Use for |
+      | --- | --- | --- |
+      | `412 Precondition Failed` | A request precondition header did not hold | A stale `If-Match` — the standard answer |
+      | `409 Conflict` | The request conflicts with current state | A conflict detected without a precondition header, e.g. a version in the body |
+      | `428 Precondition Required` | You must send a precondition | An unconditional write to a resource that demands one |
+      | `423 Locked` | Someone else holds it (WebDAV) | Explicit check-out models, not optimistic locking |
+
+      Make the `412` body useful. Returning the current `ETag` and the current representation saves the client an entire round trip, and it is the difference between a merge UI that feels instant and one that flickers:
+
+      ```json
+      { "error": "stale_etag", "currentEtag": "\"b91d33\"", "current": { "title": "…", "body": "…" } }
+      ```
+
+      #### How it relates
+      - It is the HTTP form of a zero Affected-row count, and the trigger for Conflict resolution in the client.
+
+  - term: Mid-air collision
+    short: "The HTTP spec's name for a lost update across unconditional `PUT`s: two clients `GET` a resource and both `PUT` their edits, and the later one wins by accident."
+    see: [ If-Match, Lost update, ETag ]
+    detail: |
+      Exactly the lost update problem, at the edge of the system and with a longer window: a mobile client may hold a representation for minutes while offline, then sync.
+
+      Two details make the HTTP case harder than the database one. The client may be offline long enough that the version is genuinely ancient, so "re-read and merge" might mean reconciling a whole day of changes. And you do not control the client, so you cannot assume it participates — which is why requiring `If-Match` with a `428` is a real design choice rather than pedantry.
+
+      For a `PATCH` with JSON Merge Patch or JSON Patch, the body already describes a *change* rather than a *result*, which makes a server-side merge far more often safe. That is a good argument for `PATCH` over `PUT` on collaborative resources, independently of concurrency.
+
+      #### How it relates
+      - If-Match is the fix; Lost update is the same bug one layer down.
+
+  - term: Conditional write
+    short: "The non-relational form: a write that the store applies only if a condition on the current item holds. DynamoDB, Cosmos DB, S3 and Redis each spell it differently."
+    see: [ Conditional update, Expected version, ETag ]
+    detail: |
+      ```csharp
+      // Cosmos DB — the _etag the item already carries
+      await container.ReplaceItemAsync(order, order.Id,
+          requestOptions: new ItemRequestOptions { IfMatchEtag = order.ETag });
+      // throws CosmosException with StatusCode 412 on mismatch
+      ```
+
+      ```python
+      # DynamoDB — any condition on the current item, not just a version
+      table.put_item(
+          Item=order,
+          ConditionExpression="attribute_not_exists(pk) OR version = :v",
+          ExpressionAttributeValues={":v": 7},
+      )   # raises ConditionalCheckFailedException
+      ```
+
+      #### Common values
+      | Store | Mechanism | Failure |
+      | --- | --- | --- |
+      | DynamoDB | `ConditionExpression` | `ConditionalCheckFailedException` |
+      | Cosmos DB | `IfMatchEtag` against `_etag` | `412` |
+      | MongoDB | `version` in the filter, check `matchedCount` | 0 matched |
+      | Redis | `WATCH` key, then `MULTI`/`EXEC` | `EXEC` returns nil |
+      | S3 | `If-Match` / `If-None-Match` on `PutObject` | `412` |
+      | etcd | compare-and-swap on `mod_revision` | `succeeded: false` |
+
+      DynamoDB's version is the most general of these, because the condition is an arbitrary expression rather than a version comparison: `ConditionExpression="on_hand >= :qty"` enforces a business rule in the same atomic write.
+
+      #### How it relates
+      - It is Conditional update outside SQL; Expected version is the event-sourced variant.
+
+  - term: Expected version
+    short: "Appending to an event stream with the version you believe it ends at. The append fails if events arrived in between — optimistic locking as the only concurrency control an event store needs."
+    see: [ Conditional write, Aggregate boundary, Optimistic concurrency control ]
+    detail: |
+      ```csharp
+      var result = await client.AppendToStreamAsync(
+          $"order-{id}",
+          StreamState.StreamRevision(expectedVersion),   // "I decided based on exactly these events"
+          events);                                       // WrongExpectedVersionException if not
+      ```
+
+      It falls out of the data model rather than being bolted on. A stream is append-only, events are numbered consecutively, and a unique constraint on `(stream_id, version)` *is* optimistic concurrency — which is why you can build a serviceable event store on plain PostgreSQL.
+
+      The semantics are also stronger than a row version, because the expectation is about the **entire decision basis**. A command that read 14 events and decided to emit one more is asserting that those 14 events are still the whole history. If a fifteenth appeared, the decision may no longer hold and must be retaken.
+
+      The usual expectations are `Any` (no check), `NoStream` (create only), `StreamExists`, and a specific revision. Reach for a specific revision whenever the command's decision depended on the state it read, which is nearly always.
+
+      #### How it relates
+      - Aggregate boundary is what makes a single stream version a sufficient check.
+
+  - term: Aggregate boundary
+    short: "The set of records that must stay consistent together, and therefore the right thing to version as a unit — the order and its lines, not each line separately."
+    see: [ Expected version, Write skew, Version token ]
+    detail: |
+      Versioning the wrong unit is the commonest structural mistake with optimistic locking, and it shows up in two symmetric ways.
+
+      **Too fine.** Each order line carries its own version. Two users edit different lines concurrently and both succeed — but the order total, an invariant spanning all the lines, is now wrong. Nothing detected it because no single versioned record changed twice.
+
+      **Too coarse.** One version on a customer record that holds their profile, their addresses and their preferences. An address edit now conflicts with an unrelated marketing-opt-in toggle, and users see spurious failures.
+
+      The rule from domain-driven design is the useful one: put the version on the **aggregate root** and bump it when any part of the aggregate changes. The invariant then has exactly one guard.
+
+      ```csharp
+      // Bump the root's version even though only a child changed
+      order.Version++;
+      order.Lines.Add(new OrderLine(sku, qty));
+      // UPDATE orders SET version = 8 WHERE id = 42 AND version = 7  →  guards the whole aggregate
+      ```
+
+      #### How it relates
+      - Write skew is what happens when the invariant crosses the boundary you chose.
+
+  - term: Write skew
+    short: "Two transactions each read an overlapping set, each write a *different* row, and both pass their version checks — while jointly breaking a rule neither one violated alone."
+    see: [ Aggregate boundary, Serializable isolation, Lost update ]
+    detail: |
+      The anomaly that optimistic locking structurally cannot catch, because each transaction's version check was about the row it wrote, and the rule spans rows it only read.
+
+      ::figure::
+
+      Real instances: the last two seats on a flight sold to different bookings; two meeting rooms double-booked at overlapping times; a credit limit respected by each of two concurrent charges and broken by their sum.
+
+      Three fixes, in order of how often they are the right one:
+
+      - **Materialise the invariant.** Put the thing the rule is about into one row and version it — an `on_call_count`, a `seats_remaining` the booking decrements conditionally. Now there is something to conflict on.
+      - **Use `SERIALIZABLE`.** PostgreSQL's SSI detects exactly this and aborts one transaction with `40001`. It costs throughput and demands a retry loop, but it needs no modelling work.
+      - **Lock the read set** with `SELECT … FOR UPDATE` on the rows the decision depends on, turning the read into a write-intent.
+
+      #### How it relates
+      - It is the strongest argument for choosing the Aggregate boundary deliberately, and for keeping Serializable isolation in the toolbox.
+    figure:
+      svg: "optimistic-locking/figure-write-skew.svg"
+      alt: "Two transactions each check that two doctors are on call, each updates a different row with a correct version check, and both succeed, leaving nobody on call"
+
+  - term: Serializable isolation
+    short: "Letting the database detect conflicts for you by guaranteeing the outcome matches some serial order. PostgreSQL's SSI does this optimistically and aborts the loser with `40001`."
+    see: [ Write skew, Pessimistic locking, Retry loop ]
+    detail: |
+      PostgreSQL's Serializable Snapshot Isolation is itself an optimistic mechanism — it tracks read/write dependencies at runtime and aborts a transaction when the pattern could not have arisen serially. You get protection from write skew and every other anomaly, at the price of a mandatory retry loop: under `SERIALIZABLE`, *any* transaction can fail with `40001 serialization_failure` and must be retried in full.
+
+      ```sql
+      BEGIN ISOLATION LEVEL SERIALIZABLE;
+      -- …
+      COMMIT;  -- may raise 40001; retry the whole transaction
+      ```
+
+      #### Common values
+      | Level | Lost update | Write skew | Cost |
+      | --- | --- | --- | --- |
+      | Read Committed (PG, SQL Server default) | Possible | Possible | Baseline |
+      | Repeatable Read (PG snapshot) | Prevented | Possible | Low |
+      | Serializable (PG SSI) | Prevented | Prevented | 10–30% throughput, plus retries |
+      | Snapshot (SQL Server) | Update conflict error | Possible | Version-store I/O in `tempdb` |
+
+      It is not a replacement for a version column, because it only covers writes inside a single transaction. It can do nothing about a user who read a form ten minutes ago.
+
+      #### How it relates
+      - It catches Write skew, which a version token cannot; both need a Retry loop.
+
+  - term: Optimistic offline lock
+    short: "Fowler's name for the pattern when the gap between read and write is a human one — a form open in a browser — and the version token has to survive a round trip through the client."
+    see: [ Think time, Version token, Mid-air collision ]
+    detail: |
+      Named in *Patterns of Enterprise Application Architecture*, and "offline" is the operative word: the business transaction spans several system transactions with a person in the middle, so no database lock could possibly cover it.
+
+      The practical work is carrying the token out to the client and back without losing it, and without trusting it:
+
+      ```html
+      <input type="hidden" name="version" value="7">
+      ```
+
+      Three rules that matter. **Never trust the returned token for anything but comparison** — it is user input, so an integer version should be parsed as an integer and a `rowversion` validated as base64 before it reaches a query. **Make the conflict message specific**; "someone else changed this record while you were editing" with a diff is usable, "Error saving" is not. And **do not clear the form on conflict** — the user's typing is the one thing in the system you cannot regenerate.
+
+      The pessimistic counterpart, Pessimistic Offline Lock, takes an application-level lease with a timeout instead. It suits documents that genuinely cannot be merged, and it brings its own problems: a user who closes the tab holds the record until the lease expires.
+
+      #### How it relates
+      - Think time is why it exists; Mid-air collision is its HTTP-native form.
+
+  - term: Soft delete
+    short: "Marking rows deleted rather than removing them. It interacts badly with optimistic locking, because a conflicting update and a deleted row both report zero rows affected."
+    see: [ Affected-row count, Conflict resolution ]
+    detail: |
+      Zero rows affected is ambiguous, and soft delete makes that ambiguity routine rather than rare. A global `WHERE is_deleted = false` filter — EF Core's `HasQueryFilter`, SQLAlchemy's query events — means a soft-deleted row vanishes from every query, so the conflict path has to distinguish three cases it cannot see apart:
+
+      | Cause of 0 rows | Right response |
+      | --- | --- |
+      | Version mismatch | `409` or merge and retry |
+      | Row soft-deleted meanwhile | `410 Gone` — retrying will never help |
+      | Row never existed | `404` |
+
+      The fix is a diagnostic read on the conflict path only, bypassing the filter:
+
+      ```csharp
+      var row = await db.Orders.IgnoreQueryFilters()
+                               .Select(o => new { o.Id, o.Version, o.IsDeleted })
+                               .FirstOrDefaultAsync(o => o.Id == id);
+
+      return row switch
+      {
+          null                 => Results.NotFound(),
+          { IsDeleted: true }  => Results.StatusCode(410),
+          _                    => Results.Conflict(new { currentVersion = row.Version }),
+      };
+      ```
+
+      Retrying a soft-deleted row is the bug this prevents: the retry loop burns all three attempts on a row that can never match.
+
+      #### How it relates
+      - It is the awkward corner of Affected-row count, and it needs its own branch in Conflict resolution.
+
+  - term: Deadlock
+    short: "Two transactions each holding a lock the other needs. Optimistic locking cannot deadlock, because it holds nothing between the read and the write."
+    see: [ Pessimistic locking, Contention, Retry loop ]
+    detail: |
+      This is the genuinely free win, and it is worth knowing why. A deadlock needs circular *hold-and-wait*; optimistic locking's only lock is the implicit row lock the engine takes for the duration of one `UPDATE` statement, which is released at the end of that statement. There is no cycle to form.
+
+      The honest caveat is that the deadlock is replaced by a conflict, not removed. Both failures mean "retry", both need a bounded loop, and both get worse with contention. The difference is in the shape: a deadlock is detected by the engine after a wait (SQL Server's monitor runs every 5 seconds by default; PostgreSQL's `deadlock_timeout` is 1 second), while a conflict is known immediately.
+
+      Multi-row transactions can still deadlock *around* optimistic locking if they touch rows in inconsistent orders — the version check does not change lock ordering. Updating rows in a deterministic order, usually by primary key, remains good practice.
+
+      #### How it relates
+      - It is the failure Pessimistic locking owns and this pattern avoids; both are made worse by Contention.
+
+  - term: Idempotency key
+    short: "A caller-supplied key making a repeated request a no-op. It answers 'did my request get through?'; optimistic locking answers 'did the data change under me?'"
+    see: [ Retry loop, Conditional write, Optimistic concurrency control ]
+    detail: |
+      These are routinely confused, and a system that needs both and has only one is a system with a bug waiting.
+
+      | Question | Mechanism | Failure it prevents |
+      | --- | --- | --- |
+      | Did my *request* arrive twice? | Idempotency key | Double charge from a client retry or a network timeout |
+      | Did someone else change the *data*? | Version token | Lost update |
+
+      An idempotency key is supplied by the caller and is stable across that caller's retries. A version token is supplied by the store and changes on every write. Retrying with the same idempotency key is correct; retrying with the same version token is the bug described under `DbUpdateConcurrencyException`.
+
+      They compose well: the idempotency key dedupes the request at the edge, and the version check guards the data underneath. A payment endpoint wants both — the key so a timeout does not charge twice, the version so a concurrent refund is not overwritten.
+
+      #### How it relates
+      - It is what makes a Retry loop safe around a side effect.
+
+commands:
+  heading: "Essential code patterns"
+  tocLabel: "Code patterns"
+  note: "If a snippet ignores the rows-affected count, it has a version column and no optimistic locking."
+  groups:
+    - group: "Declare the token"
+      items:
+        - lang: csharp
+          code: |
+            // EF Core — SQL Server rowversion, maintained by the database
+            public class Order
+            {
+                public int Id { get; set; }
+                public decimal Total { get; set; }
+                [Timestamp] public byte[] RowVersion { get; set; } = default!;
+            }
+
+            // or in the model builder
+            modelBuilder.Entity<Order>().Property(o => o.RowVersion).IsRowVersion();
+          what: "The engine bumps the token on every write, so no code path can forget to."
+        - lang: csharp
+          code: |
+            // EF Core + Npgsql — use PostgreSQL's hidden xmin, no schema change
+            modelBuilder.Entity<Order>().UseXminAsConcurrencyToken();
+
+            // Or a plain integer you control, portable to any engine
+            modelBuilder.Entity<Order>().Property(o => o.Version).IsConcurrencyToken();
+          what: "`xmin` costs nothing to add; an `int` costs a column and is readable in logs."
+        - lang: python
+          code: |
+            from sqlalchemy.orm import Mapped, mapped_column
+
+            class Order(Base):
+                __tablename__ = "orders"
+                id: Mapped[int] = mapped_column(primary_key=True)
+                total: Mapped[Decimal]
+                version_id: Mapped[int] = mapped_column(nullable=False)
+
+                __mapper_args__ = {"version_id_col": version_id}
+          what: "SQLAlchemy increments `version_id` and adds it to every `UPDATE … WHERE`."
+        - lang: sql
+          code: |
+            ALTER TABLE orders ADD COLUMN version integer NOT NULL DEFAULT 1;
+          what: "The hand-rolled version, for when there is no ORM in the path."
+
+    - group: "Write conditionally and detect the conflict"
+      items:
+        - lang: sql
+          code: |
+            UPDATE orders
+               SET total = @total,
+                   version = version + 1
+             WHERE id = @id
+               AND version = @expectedVersion;
+            -- 1 row: won.  0 rows: somebody else wrote first.
+          what: "The whole mechanism. Everything else on this page is sugar over this statement."
+        - lang: csharp
+          code: |
+            var rows = await connection.ExecuteAsync(
+                """
+                UPDATE orders SET total = @Total, version = version + 1
+                 WHERE id = @Id AND version = @ExpectedVersion
+                """,
+                new { Total = total, Id = id, ExpectedVersion = expected });
+
+            if (rows == 0) throw new ConcurrencyConflictException(id, expected);
+          what: "Dapper returns the affected-row count — ignoring it silently disables the check."
+        - lang: python
+          code: |
+            cur = conn.execute(
+                "UPDATE orders SET total = %s, version = version + 1 "
+                "WHERE id = %s AND version = %s",
+                (total, order_id, expected),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrencyConflict(order_id, expected)
+          what: "psycopg exposes the same count as `cursor.rowcount`."
+        - lang: csharp
+          code: |
+            try
+            {
+                await db.SaveChangesAsync();
+            }
+            catch (DbUpdateConcurrencyException ex)
+            {
+                var entry    = ex.Entries.Single();
+                var database = await entry.GetDatabaseValuesAsync();
+                if (database is null) return Results.StatusCode(410);   // deleted meanwhile
+                return Results.Conflict(new { current = database.ToObject() });
+            }
+          what: "EF Core raises on a short row count and hands you the entities that lost."
+
+    - group: "Resolve and retry"
+      items:
+        - lang: csharp
+          code: |
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                var order = await db.Orders.FirstAsync(o => o.Id == id);
+                apply(order);                               // reapply the operation, not the old result
+                try { await db.SaveChangesAsync(); return; }
+                catch (DbUpdateConcurrencyException)
+                {
+                    db.ChangeTracker.Clear();               // drop the stale snapshot
+                    await Task.Delay(Random.Shared.Next(5, 40));
+                }
+            }
+            throw new ConcurrencyConflictException(id);
+          what: "Bounded, jittered, re-reading each time. Never wrap a side effect in this loop."
+        - lang: csharp
+          code: |
+            // Merge: keep the caller's edits, adopt the store's version
+            foreach (var property in entry.Metadata.GetProperties())
+            {
+                var proposed = entry.Property(property.Name).CurrentValue;
+                var original = entry.Property(property.Name).OriginalValue;
+                var current  = database[property];
+
+                if (Equals(proposed, original))                       // this caller did not touch it
+                    entry.Property(property.Name).CurrentValue = current;
+            }
+            entry.OriginalValues.SetValues(database);                 // without this the retry fails forever
+          what: "Field-level merge: only fields this caller actually changed are written."
+        - lang: python
+          code: |
+            from sqlalchemy.orm.exc import StaleDataError
+
+            for attempt in range(3):
+                order = session.get(Order, order_id)
+                apply(order)
+                try:
+                    session.commit()
+                    break
+                except StaleDataError:
+                    session.rollback()
+                    session.expire_all()                   # force a fresh read next time round
+                    time.sleep(random.uniform(0.005, 0.04))
+            else:
+                raise ConcurrencyConflict(order_id)
+          what: "`expire_all()` is the SQLAlchemy equivalent of clearing the change tracker."
+
+    - group: "Over HTTP"
+      items:
+        - lang: csharp
+          code: |
+            app.MapGet("/articles/{id:int}", async (int id, AppDb db) =>
+            {
+                var a = await db.Articles.FindAsync(id);
+                return a is null
+                    ? Results.NotFound()
+                    : Results.Ok(a).WithETag($"\"{a.Version}\"");
+            });
+
+            app.MapPut("/articles/{id:int}", async (
+                int id, ArticleDto dto, AppDb db,
+                [FromHeader(Name = "If-Match")] string? ifMatch) =>
+            {
+                if (string.IsNullOrWhiteSpace(ifMatch)) return Results.StatusCode(428);
+
+                var rows = await db.Articles
+                    .Where(a => a.Id == id && a.Version == int.Parse(ifMatch.Trim('"')))
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(a => a.Body, dto.Body)
+                        .SetProperty(a => a.Version, a => a.Version + 1));
+
+                return rows == 0 ? Results.StatusCode(412) : Results.NoContent();
+            });
+          what: "`ExecuteUpdate` keeps the check in one statement — no load, no change tracking."
+        - lang: python
+          code: |
+            @app.put("/articles/{article_id}")
+            def update(article_id: int, dto: ArticleDto, if_match: str | None = Header(None)):
+                if if_match is None:
+                    raise HTTPException(428, "If-Match required")
+
+                rows = session.execute(
+                    update_stmt(article_id, dto, expected=int(if_match.strip('"')))
+                ).rowcount
+                if rows == 0:
+                    raise HTTPException(412, "stale ETag")
+                return Response(status_code=204)
+          what: "The same shape in FastAPI; `412` is the status, not `409`."
+
+    - group: "In other stores"
+      items:
+        - lang: csharp
+          code: |
+            // Redis — WATCH the key, then make the write conditional on it
+            var tx = db.CreateTransaction();
+            tx.AddCondition(Condition.StringEqual("order:42:version", 7));
+            _ = tx.StringSetAsync("order:42", payload);
+            _ = tx.StringIncrementAsync("order:42:version");
+
+            if (!await tx.ExecuteAsync()) { /* somebody changed it — re-read and retry */ }
+          what: "StackExchange.Redis turns `WATCH`/`MULTI`/`EXEC` into a condition on the transaction."
+        - lang: python
+          code: |
+            with r.pipeline() as pipe:
+                while True:
+                    try:
+                        pipe.watch("order:42")
+                        current = json.loads(pipe.get("order:42"))
+                        pipe.multi()
+                        pipe.set("order:42", json.dumps(apply(current)))
+                        pipe.execute()          # WatchError if the key changed since WATCH
+                        break
+                    except redis.WatchError:
+                        continue
+          what: "The raw `WATCH` loop — note that `EXEC` aborting is the conflict signal."
+        - lang: csharp
+          code: |
+            // Event store — the expected stream revision is the version check
+            await client.AppendToStreamAsync(
+                $"order-{id}",
+                StreamState.StreamRevision(expectedRevision),
+                events);   // WrongExpectedVersionException if events arrived meanwhile
+          what: "The decision asserts that the history it read is still the whole history."
+        - lang: python
+          code: |
+            table.update_item(
+                Key={"pk": f"ORDER#{order_id}"},
+                UpdateExpression="SET total = :t, version = :nv",
+                ConditionExpression="version = :v",
+                ExpressionAttributeValues={":t": total, ":nv": expected + 1, ":v": expected},
+            )   # botocore.exceptions.ClientError / ConditionalCheckFailedException
+          what: "DynamoDB conditions are arbitrary expressions, so `on_hand >= :qty` works too."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - "No locks held between read and write, so a slow client, a long form or a crashed process costs nothing."
+      - "Cannot deadlock — there is no hold-and-wait, so the whole class of failure disappears."
+      - "Readers never block writers and writers never block readers; reporting queries do not queue behind edits."
+      - "The token travels anywhere a value can: an HTTP header, a hidden form field, a message, a mobile app's local store."
+      - "Almost free when conflicts are rare — one extra column and one extra `WHERE` clause."
+      - "Conflicts become explicit events you can count, alert on and show to a user, instead of silent data loss."
+  bad:
+    heading: Cons
+    items:
+      - "Work can be thrown away. A transaction may do everything right and be told at the very end to start over."
+      - "Degrades badly under contention: `n` concurrent writers cost `n(n+1)/2` writes, and the last one waits through `n−1` round trips."
+      - "No fairness. The slowest or unluckiest writer can lose repeatedly while others sail through."
+      - "Every call site needs conflict handling; one place that ignores the rows-affected count silently disables the protection."
+      - "Guards a record, not an invariant — write skew across rows passes every version check."
+      - "A retry is only safe if the operation can be reapplied; anything with a side effect needs an idempotency key as well."
+
+useCases:
+  - title: "A back-office form with real think time"
+    body: "A support agent opens a customer record, reads the history, types notes and saves four minutes later. A pessimistic lock would hold a row for those four minutes — and forever if the agent closes the tab. The version goes into a hidden field and comes back with the submission; on the rare collision the agent sees what changed and which fields are in conflict, with their own typing still on screen."
+
+  - title: "A mobile app that syncs after being offline"
+    body: "A field engineer updates job sheets on a train with no signal, and the app syncs on reconnect. Each record carries the `ETag` it was fetched with, and each `PUT` sends `If-Match`. Records nobody else touched sync silently; the handful that collide come back `412` with the current representation in the body, so the app can present a merge without another round trip."
+
+  - title: "An order aggregate edited by several services"
+    body: "Pricing, fulfilment and customer service all write to orders. The version lives on the order root and is bumped by any change to the order or its lines, so the invariant 'total equals the sum of the lines' has exactly one guard. Services that lose a race re-read and reapply their own operation, and no service needs to know what the others do."
+
+  - title: "Append-only command handling in an event-sourced service"
+    body: "Each command loads its aggregate's stream, decides, and appends with the revision it read. A concurrent command that appended first makes the second append fail, and the handler replays its decision against the new history. The store needs no locking configuration at all — the uniqueness of `(stream_id, version)` is the entire concurrency control."
+
+  - title: "A public API that will not accept blind overwrites"
+    body: "A documents API answers an unconditional `PUT` with `428 Precondition Required`, forcing every integrator to fetch first and echo the `ETag`. It makes a client's sloppy sync loop fail loudly during integration, instead of quietly deleting a customer's edits six months later."
+
+when:
+  note: "Rare conflicts and a long gap between read and write → optimistic. Frequent conflicts and a short gap → pessimistic. The length of the gap is usually the easier of the two to measure."
+  good:
+    heading: "Use it when…"
+    items:
+      - "Conflicts are genuinely rare — under a few percent of writes touch a record somebody else is writing."
+      - "The gap between read and write spans something you do not control: a user, a network hop, a queue."
+      - "Writers are spread across services, processes or devices, so no single lock could cover them all."
+      - "You need the check to survive leaving the database — an HTTP API, a mobile client, a form post."
+      - "The operation can be reapplied cheaply against fresh state, so a retry is correct rather than just quiet."
+      - "You are already event-sourced: with an **event store**, the expected stream version gives you this for nothing."
+  bad:
+    heading: "Avoid it when…"
+    items:
+      - "One record takes a large share of all writes — a global counter, a celebrity account. Shard the row or read **hot partitions** first."
+      - "Conflicts routinely exceed ~20% of writes. A short pessimistic `SELECT … FOR UPDATE` is cheaper and fairer than a retry storm."
+      - "The invariant spans rows the write does not touch, such as 'at least one doctor on call'. Use `SERIALIZABLE` isolation or materialise the rule into one row."
+      - "The retry would repeat a side effect — a charge, an email, a webhook. Add an **idempotency** key first, or the retry becomes the bug."
+      - "The new value is a pure function of the old one. `UPDATE t SET n = n + 1` needs no version column at all; see **database performance**."
+      - "Writers are strictly ordered by design, as in a partitioned log consumer. The partition already serialises them — see **Kafka**."
+
+gotchas:
+  note: "Half of these are the same mistake: treating a conflict as an error to swallow rather than a decision to make."
+  items:
+    - mistake: "Ignoring the affected-row count"
+      why: "The database raises nothing. `ExecuteNonQuery` returns `0`, the method returns normally, and the conflict is invisible — while the version column gives everyone reviewing the code the impression it is handled."
+      fix: "Check the count at every call site, or let an ORM do it for you. A test that runs two saves against one stale entity and asserts the second throws is worth more than the column."
+
+    - mistake: "Retrying with the same stale version"
+      why: "The retry loop re-reads nothing, or re-reads but keeps the original snapshot, so every attempt sends the same `WHERE version = 7` and fails identically. The loop burns its budget and then reports a conflict that a single fresh read would have resolved."
+      fix: "Re-read inside the loop and clear the tracked state — `db.ChangeTracker.Clear()`, `session.expire_all()`, or in EF Core's merge path `entry.OriginalValues.SetValues(database)`."
+
+    - mistake: "Resolving the conflict by resubmitting the stale value"
+      why: "`catch (DbUpdateConcurrencyException) { reload(); save(); }` reads well and performs the exact lost update the version column was added to prevent. The check fired; the handler then discarded the other writer's change on purpose."
+      fix: "Reapply the operation, not the result. Keep `AddItem(sku, 5.00)` rather than the computed total of 24.00, so the retry composes with whatever else landed."
+
+    - mistake: "Using `updated_at` as the concurrency token"
+      why: "Two writes in the same clock tick produce the same timestamp, so the second compares equal and passes. `datetime2(3)` on SQL Server has millisecond resolution, which modern hardware writes through comfortably — and clock adjustment or replication can move the value backwards."
+      fix: "Use a monotonic counter or a database-maintained `rowversion`/`xmin`. Keep `updated_at` for display, where it belongs."
+
+    - mistake: "Versioning the wrong unit"
+      why: "A version per order line lets two users edit different lines concurrently while leaving the order total wrong — no single record changed twice, so nothing conflicts. A single version over an entire customer profile has the opposite fault: unrelated edits collide and users learn to distrust the save button."
+      fix: "Version the aggregate root, bumping it whenever any part of the aggregate changes, so each invariant has exactly one guard."
+
+    - mistake: "Retrying around a side effect"
+      why: "The transaction charges a card, then fails the version check. The retry charges it again. The version check did its job and the retry policy undid it, because the loop was wrapped around more than the write."
+      fix: "Move side effects outside the retry, or give them an idempotency key so the second attempt is a no-op. Writing an outbox row inside the transaction and dispatching after commit solves both."
+
+    - mistake: "Treating every conflict as a `500`"
+      why: "A conflict is a normal, expected outcome of a healthy concurrent system, not a server fault. Logged as an error it buries real failures, pages somebody at 3 a.m., and — because the client sees a `500` — triggers a blind retry of the whole request rather than a merge."
+      fix: "Return `409`, or `412` when a precondition header was the thing that failed, and include the current state. Count conflicts as a business metric; alert on the rate, not on each one."
+
+    - mistake: "Assuming the ORM covers writers it never sees"
+      why: "The version is maintained in application code, and a bulk import, a support script or a stored procedure updates rows without touching it. Those writes are invisible to every version check in the system, and so are the updates they quietly overwrite."
+      fix: "Use a database-maintained token (`rowversion`, `xmin`) so no write path can skip it, or enforce the bump in a trigger. Hold bulk jobs to the same rule."
+
+alternatives:
+  columns: [ Approach, Best for, Complexity, "Cost under contention", "Key difference vs optimistic locking" ]
+  rows:
+    - self: true
+      cells: [ "**Optimistic locking**", "Rare conflicts, long read-write gaps, writers spread across processes", "Low", "Poor — retries scale as n²", "—" ]
+    - cells: [ "**Pessimistic lock** (`SELECT … FOR UPDATE`)", "Frequent conflicts, short transactions, queue-like tables", "Low", "Good — writers wait in line, fairly", "Blocks instead of failing; can deadlock; cannot span a user's think time" ]
+    - cells: [ "**Serializable isolation**", "Invariants spanning several rows", "Low to write, high to tune", "Moderate — aborts rise with load", "The database detects conflicts for you, including write skew, but only within one transaction" ]
+    - cells: [ "**Last-write-wins**", "Caches, presence, telemetry, anything disposable", "None", "Excellent — nothing ever conflicts", "Does not detect conflicts at all; silently loses data by design" ]
+    - cells: [ "**Single-writer per key**", "High-throughput hot keys, ordered state machines", "Medium — needs partitioning and routing", "Excellent — serialised by construction", "Removes concurrency rather than detecting it; adds a queue and its own latency" ]
+    - cells: [ "**CRDTs / commutative updates**", "Offline-first apps, collaborative editing, counters", "High", "Excellent — merges always succeed", "Conflicts are resolved automatically by the data type; you give up arbitrary invariants" ]
+  notes:
+    - "**Pick a pessimistic lock** if the conflict rate is above roughly 20% and the transaction is short — waiting 3 ms beats retrying three times, and the queue is fair."
+    - "**Pick serializable isolation** if the rule you are protecting spans rows the write does not touch and you would rather pay throughput than remodel the data."
+    - "**Pick last-write-wins** only when you can say out loud which data you are willing to lose. For a view counter that is fine; for a price it is not."
+    - "**Pick a single writer per key** when one key is hot enough that retries dominate — a partitioned log consumer gives you this ordering for free."
+    - "**Pick CRDTs** if clients must keep working offline for long stretches and the merge rule can genuinely be expressed in the data type."
+
+resources:
+  - url: "https://learn.microsoft.com/ef/core/saving/concurrency"
+    title: "EF Core — Handling concurrency conflicts"
+    why: "The reference for concurrency tokens, `DbUpdateConcurrencyException` and the three resolution strategies, with runnable samples."
+  - url: "https://www.rfc-editor.org/rfc/rfc9110.html#name-if-match"
+    title: "RFC 9110 §13.1.1 — `If-Match`"
+    why: "The normative text for conditional requests, including why weak validators are not allowed and when `412` applies."
+  - url: "https://martinfowler.com/eaaCatalog/optimisticOfflineLock.html"
+    title: "Fowler — Optimistic Offline Lock"
+    why: "The pattern as it applies to business transactions that span several system transactions, with the pessimistic counterpart alongside."
+  - url: "https://docs.sqlalchemy.org/en/20/orm/versioning.html"
+    title: "SQLAlchemy — Configuring a version counter"
+    why: "The Python side: `version_id_col`, custom version generators, and how `StaleDataError` is raised."
+  - url: "https://www.postgresql.org/docs/current/transaction-iso.html"
+    title: "PostgreSQL — Transaction isolation"
+    why: "Explains exactly which anomalies each level prevents, and why `SERIALIZABLE` requires a retry loop for `40001`."
+  - url: "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/WorkingWithItems.html#WorkingWithItems.ConditionalUpdate"
+    title: "DynamoDB — Conditional writes"
+    why: "The most general form of the pattern: arbitrary conditions on the current item, not just a version comparison."

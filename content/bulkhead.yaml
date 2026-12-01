@@ -1,0 +1,966 @@
+title: Bulkhead
+slug: bulkhead
+tagline: A ship survives a hole because the hull is divided. An unbounded pool is a hull with no walls.
+asof: Dec 2026 · examples in Polly v8, Resilience4j and asyncio
+description: "Bulkhead cheatsheet: isolating resource pools per dependency, thread-pool versus semaphore isolation, sizing the limit with Little's Law, queue depth, and how bulkheads combine with timeouts and circuit breakers."
+aliases:
+  - Bulkhead
+  - bulkhead pattern
+  - bulkhead isolation
+  - concurrency limit
+  - resource isolation
+  - thread pool isolation
+  - semaphore isolation
+  - noisy neighbour
+  - pool exhaustion
+  - partition failure domain
+keywords:
+  - bulkhead
+  - resilience
+  - isolation
+  - concurrency
+  - thread pool
+  - cascading failure
+  - microservices
+  - fault tolerance
+  - connection pool
+  - back pressure
+related: [ circuit-breaker, backpressure, load-shedding, littles-law, graceful-degradation ]
+overview:
+  - "A service calls three dependencies from one pool of threads or connections. Two are healthy and one is slow. Within seconds every slot in the pool is occupied by a request waiting on the slow one, and the service stops answering anything at all — including requests that never needed the failing dependency."
+  - "A **bulkhead** is a bound on how much of a shared resource any one consumer may hold. Give each dependency its own concurrency limit — twenty permits for payments, sixty for the catalogue — and the slow one can consume only its own compartment. Checkout fails fast while browsing and search keep working."
+  - "The pattern never makes anything faster. It converts a total failure into a partial one, decided in advance rather than by whichever call happened to saturate the pool first. The hard part is not the code, which is a semaphore, but choosing the numbers: a limit too low wastes capacity, and one too high is no bulkhead at all."
+architecture:
+  svg: bulkhead/architecture.svg
+  alt: One shared resource pool where a slow dependency blocks everything, compared with separate bounded pools per dependency
+  caption: Not about throughput — about choosing in advance what fails together.
+howItWorks:
+  - md: The first animation is a shared pool being exhausted by one slow dependency, then the same traffic with limits in place. The second is how to pick the numbers, and what has to sit beside them.
+  - note: the failure is never the slow dependency. it is the unbounded wait for it.
+  - anim:
+      id: anim-exhaust
+      title: 1 · Pool exhaustion, and the limit that prevents it
+      svg: bulkhead/anim-exhaust.svg
+      alt: A shared thread pool being exhausted by one slow dependency, then the same traffic with a per-dependency concurrency limit
+      steps:
+        - say: An ordinary afternoon. Six hundred requests a second across three dependencies, all fast, and the worker pool is almost idle.
+          hl: [ be-pool ]
+          text:
+            be-m1: "catalogue  400/s × 0.004 s =  1.6 threads"
+            be-m2: "search     180/s × 0.011 s =  2.0 threads"
+            be-m3: "payments    20/s × 0.040 s =  0.8 threads  →  total ≈ 4 of 200"
+            be-o1: "every request answered in single-digit milliseconds"
+            be-v: "200 threads is wildly more than this workload needs"
+          fill:
+            be-v: "#2f6b3f"
+            be-verd: "#e3eedc"
+        - say: The payment provider degrades. Nothing fails — responses simply take nine seconds instead of forty milliseconds.
+          unhl: [ be-pool ]
+          hl: [ be-pay ]
+          text:
+            be-payt: "9,000 ms · 20 req/s · degraded"
+            be-m3: "payments    20/s × 9.0 s   = 180 threads  ← the same traffic, 225x the holding time"
+          fill:
+            be-pay: "#f9e3df"
+            be-payt: "#c53b3b"
+            be-m3: "#c53b3b"
+        - say: "That is the whole mechanism. Threads in use is arrival rate times holding time, so latency multiplied by 225 multiplies occupancy by 225 — with no increase in traffic at all."
+          text:
+            be-mathn: "threads in use = arrival rate × holding time (Little's Law)"
+            be-poolt: "184 of 200 in use"
+            be-v: "nobody sent more requests; each one just stayed much longer"
+          fill:
+            be-fill: "#c53b3b"
+            be-v: "#c53b3b"
+            be-verd: "#f9e3df"
+        - say: Seconds later the pool is full. New requests queue, and the queue grows because the drain rate is now governed by the slowest dependency.
+          text:
+            be-poolt: "200 of 200 in use · 4,100 queued"
+            be-int2: "arrivals unchanged; completions collapsed"
+            be-o1: "every request slow, then every request timing out"
+          fill:
+            be-poolt: "#c53b3b"
+        - say: "And here is the real damage. Catalogue and search are perfectly healthy, and nobody can reach them — there is no thread left to run a 4 ms call."
+          unhl: [ be-pay ]
+          hl: [ be-cat, be-sea ]
+          text:
+            be-catt: "4 ms · healthy · unreachable"
+            be-seat: "11 ms · healthy · unreachable"
+            be-o1: "browsing broken, search broken, and the cause is the payment provider"
+            be-v: "a shared pool makes every dependency's availability the minimum of all of them"
+          fill:
+            be-catt: "#c53b3b"
+            be-seat: "#c53b3b"
+        - say: "Now the same outage with a bulkhead. Payments gets twenty permits, and the twenty-first caller is rejected immediately rather than queued."
+          unhl: [ be-cat, be-sea ]
+          hl: [ be-pay ]
+          text:
+            be-phase: "the same nine-second payment provider, with a limit of 20 on it"
+            be-payt: "9,000 ms · limit 20 · rejecting the rest"
+            be-m3: "payments    capped at 20 threads — by construction, not by luck"
+            be-poolt: "24 of 200 in use"
+          fill:
+            be-m3: "#2f6b3f"
+            be-fill: "#2f6b3f"
+            be-poolt: "#5f6f66"
+        - say: Catalogue and search have 176 free threads and keep answering in milliseconds. The failure stayed in its compartment.
+          unhl: [ be-pay ]
+          hl: [ be-cat, be-sea ]
+          text:
+            be-catt: "4 ms · 400 req/s · ok"
+            be-seat: "11 ms · 180 req/s · ok"
+            be-o1: "checkout fails immediately; browsing and search are unaffected"
+            be-v: "partial failure, chosen in advance, instead of total failure by accident"
+          fill:
+            be-catt: "#2f6b3f"
+            be-seat: "#2f6b3f"
+            be-v: "#2f6b3f"
+            be-verd: "#e3eedc"
+        - say: "Note what did not improve. Checkout is still broken — the same twenty customers per second are still unable to pay, and the provider is still slow."
+          unhl: [ be-cat, be-sea ]
+          text:
+            be-outn: "what the bulkhead did not do"
+            be-o1: "payments is exactly as broken as it was"
+            be-o2: "the bulkhead bought containment, not availability — it never makes anything faster"
+          fill:
+            be-v: "#23362e"
+            be-verd: "#e8ece2"
+        - say: "The rejection also has to be fast and explicit. A caller that waits for a permit has simply moved the unbounded queue one layer up."
+          hl: [ be-pool ]
+          text:
+            be-outn: "what rejection must look like"
+            be-o1: "fail fast with 503 and Retry-After, or queue a SMALL bounded number"
+            be-o2: "an unbounded wait for a permit recreates the original problem one layer up"
+        - say: "And it needs a timeout beside it. Without one, a permit is held for as long as the dependency wants, so a limit of twenty is a promise about threads and not about time."
+          unhl: [ be-pool ]
+          text:
+            be-phase: "a bulkhead without a timeout is half a bulkhead"
+            be-mathn: "holding time is set by the timeout, so the timeout sets the real limit"
+            be-m1: "timeout 2 s, limit 20  →  at most 10 completions/s through this path"
+            be-m2: "no timeout, limit 20   →  20 permits held indefinitely by a hung dependency"
+            be-m3: " "
+            be-v: "bound the concurrency AND the holding time, or you have bounded nothing"
+          fill:
+            be-m2: "#c53b3b"
+            be-v: "#2f6b3f"
+            be-verd: "#e3eedc"
+  - anim:
+      id: anim-size
+      title: 2 · Choosing the number
+      svg: bulkhead/anim-size.svg
+      alt: Sizing a bulkhead from throughput and latency, and how the queue, the timeout and the circuit breaker interact with it
+      steps:
+        - say: "Start from Little's Law. Concurrency is arrival rate times service time, so the permits you need are the ones a healthy dependency actually occupies."
+          hl: [ bs-calc ]
+          text:
+            bs-f1: "L  =  λ × W        (in flight = arrivals/s × seconds each)"
+            bs-f2: "payments at steady state: 20/s × 0.040 s = 0.8 concurrent calls"
+        - say: "Size for the peak, not the average, and multiply by a headroom factor — the dependency being somewhat slower than usual must not trip the limit."
+          text:
+            bs-f1: "limit  =  peak λ × p99 W × headroom"
+            bs-f2: "40/s × 0.25 s × 2  =  20 permits"
+            bs-f3: "use the p99 latency, not the mean: the mean is what works, the p99 is what saturates"
+          fill:
+            bs-f1: "#2f6b3f"
+        - say: "Now the permits themselves. A semaphore is the cheap form — it caps concurrency on the calling thread and costs essentially nothing."
+          unhl: [ bs-calc ]
+          hl: [ bs-perm ]
+          text:
+            bs-p1: "semaphore: a counter, no extra threads"
+            bs-p2: "near-zero overhead, the right default"
+            bs-p3: "but the caller's own thread does the waiting"
+          fill:
+            bs-p1: "#2f6b3f"
+        - say: "A separate thread pool is the stronger form. It also isolates the caller from a dependency that blocks, which a semaphore cannot do."
+          text:
+            bs-permn: "semaphore, or a pool of its own"
+            bs-p1: "semaphore → caps concurrency, caller still blocks"
+            bs-p2: "own thread pool → caller hands off and stays free"
+            bs-p3: "pool costs memory and context switches; use it for blocking I/O you do not control"
+        - say: "Then the overflow. Permits full means a decision: reject immediately, or hold a small bounded queue — and the queue must be small."
+          unhl: [ bs-perm ]
+          hl: [ bs-queue ]
+          text:
+            bs-q1: "queue 0   → fail fast, lowest latency, most rejections"
+            bs-q2: "queue ~ limit → absorbs bursts, adds a bounded wait"
+            bs-q3: "queue large → a slow dependency becomes a slow service again"
+          fill:
+            bs-q3: "#c53b3b"
+        - say: "A long queue is the mistake that undoes the pattern. Items wait, time out, and are retried — so you spend capacity on work whose caller has already gone."
+          text:
+            bs-queuen: "why the queue stays small"
+            bs-q1: "a 10,000-deep queue holds 10,000 requests nobody is waiting for any more"
+            bs-q2: "drop oldest, or reject on arrival: both beat serving the dead"
+            bs-q3: "if the queue is always full, the limit is wrong — not the queue"
+          fill:
+            bs-q2: "#2f6b3f"
+        - say: "Beside the bulkhead sit two other controls. The timeout bounds the holding time, which is what makes the permit count mean anything."
+          unhl: [ bs-queue ]
+          hl: [ bs-rest ]
+          text:
+            bs-r1: "timeout → bounds how long a permit is held"
+            bs-r2: " "
+            bs-r3: " "
+          fill:
+            bs-r1: "#2f6b3f"
+        - say: "And the circuit breaker stops you spending the whole compartment on calls that are failing anyway — it opens, and the permits are released for the retry that might work."
+          text:
+            bs-r1: "timeout → bounds how long a permit is held"
+            bs-r2: "circuit breaker → stops paying for calls that are already failing"
+            bs-r3: "retry with jitter → but only INSIDE the limit, never around it"
+          fill:
+            bs-r2: "#2f6b3f"
+        - say: "The ordering matters. Retries belong inside the bulkhead, so a retry storm consumes its own compartment rather than three times the permits."
+          text:
+            bs-restn: "the order they wrap in"
+            bs-r1: "bulkhead → circuit breaker → retry → timeout → the call"
+            bs-r2: "a retry outside the limit multiplies concurrency by the attempt count"
+            bs-r3: "a retry inside it is bounded by the same permits as everything else"
+            bs-n1: "Polly orders strategies outermost-first; Resilience4j decorates innermost-first. Check which you have."
+          fill:
+            bs-r2: "#c53b3b"
+        - say: "Finally, make the limit observable. Permits in use, rejections and queue depth are the three signals, and rejections are the one that tells you the number is wrong."
+          unhl: [ bs-rest ]
+          text:
+            bs-n1: "export: permits in use / limit · rejections per second · time waiting for a permit"
+            bs-n2: "rejections during healthy operation = the limit is too low. Never reached, ever = it is too high to protect anything."
+            bs-v: "tune from the saturation metric, not from a guess that nobody revisits"
+          fill:
+            bs-v: "#2f6b3f"
+        - say: "Or let it tune itself. Adaptive concurrency raises and lowers the limit from observed latency, which handles dependencies whose capacity changes."
+          text:
+            bs-calcn: "when a fixed number is not good enough"
+            bs-f1: "adaptive: raise the limit while latency is flat, lower it when latency rises"
+            bs-f2: "AIMD, Gradient or Vegas-style controllers — Netflix concurrency-limits, Envoy adaptive concurrency"
+            bs-f3: "start fixed and measured; move to adaptive only when a fixed number demonstrably cannot fit"
+            bs-n1: "a fixed limit you computed and monitor beats an adaptive one you do not understand"
+            bs-n2: " "
+          fill:
+            bs-f1: "#23362e"
+            bs-v: "#23362e"
+            bs-verd: "#e8ece2"
+concepts:
+  - term: Bulkhead
+    short: A bound on how much of a shared resource one consumer may hold, so its failure cannot take the rest.
+    see: [ Pool exhaustion, Concurrency limit, Blast radius ]
+    detail: |-
+      Named after a ship's watertight compartments: a hole floods one compartment rather than the hull. In software the shared resource is usually threads, connections or memory, and the consumer is a dependency, a tenant or a class of request.
+
+      The pattern is a choice about failure modes, not about performance. Without it, the first dependency to saturate the pool decides what fails — and it takes everything. With it, you decide in advance which compartment can flood.
+
+      #### What can be bulkheaded
+
+      | Resource | Bound by |
+      | --- | --- |
+      | Worker threads | a semaphore or a dedicated pool |
+      | Database connections | a pool per purpose |
+      | HTTP connections | per-host limits |
+      | Memory | per-request caps, streaming |
+      | Whole processes | separate pods or clusters |
+
+      #### How it relates
+
+      - It prevents **pool exhaustion**, and the number it enforces is a **concurrency limit**.
+  - term: Pool exhaustion
+    short: Every slot in a shared pool occupied by waits on one slow dependency, so nothing else can run.
+    see: [ Bulkhead, Holding time, Cascading failure ]
+    detail: |-
+      The failure the pattern exists for. It does not need a traffic spike: the same arrival rate with a much longer holding time produces the same occupancy as a huge spike would, which is why a dependency slowing down is more dangerous than one failing outright.
+
+      A dependency returning errors quickly releases its slot. A dependency that hangs holds it, so "slow" costs you far more than "down".
+
+      #### Occupancy at 20 requests per second
+
+      | Latency | Threads held |
+      | --- | --- |
+      | 40 ms | 0.8 |
+      | 400 ms | 8 |
+      | 2 s | 40 |
+      | 9 s | 180 |
+      | No timeout, hung | everything, eventually |
+
+      #### How it relates
+
+      - **Holding time** is the multiplier, which is why a **timeout** is half the fix.
+  - term: Concurrency limit
+    short: The maximum number of simultaneous calls allowed to one dependency — the number the bulkhead enforces.
+    see: [ Little's Law sizing, Queue depth, Saturation metrics ]
+    detail: |-
+      It bounds in-flight work, not requests per second. That distinction matters: a rate limit says "no more than 100 per second" and says nothing about how many are in flight if each takes a minute. A concurrency limit bounds exactly the thing that consumes the resource.
+
+      It is also the number people set by guesswork and never revisit. Compute it, export it as a metric with its utilisation, and treat rejections during healthy operation as a signal it is wrong.
+
+      #### Limit versus rate limit
+
+      | Control | Bounds | Protects |
+      | --- | --- | --- |
+      | Concurrency limit | in-flight calls | your own resources |
+      | Rate limit | calls per second | the callee, and fairness |
+      | Both | the usual production answer | — |
+
+      #### How it relates
+
+      - **Little's Law sizing** is how you pick it; **saturation metrics** are how you know it is right.
+  - term: Little's Law sizing
+    short: Permits ≈ peak arrival rate × p99 latency × headroom — the arithmetic behind the number.
+    see: [ Concurrency limit, Holding time, Adaptive concurrency ]
+    detail: |-
+      L = λW. In-flight work equals arrival rate times time in system, so the permits a healthy dependency needs are its peak rate multiplied by its p99 service time. Add a factor of two or three so normal variation does not trip the limit.
+
+      Use p99 rather than the mean. The mean describes the traffic that works; the tail is what fills the pool.
+
+      #### Worked example
+
+      | Input | Value |
+      | --- | --- |
+      | Peak arrival rate | 40/s |
+      | p99 latency | 250 ms |
+      | L = λW | 10 concurrent |
+      | Headroom ×2 | **limit 20** |
+      | Timeout | 2 s — caps the worst case |
+
+      #### How it relates
+
+      - Little's Law covers the law itself; this is the one place it is used backwards.
+  - term: Holding time
+    short: How long a call occupies its slot — the multiplier that turns a slow dependency into an outage.
+    see: [ Timeout, Pool exhaustion, Concurrency limit ]
+    detail: |-
+      Occupancy scales linearly with holding time, so a dependency 200 times slower consumes 200 times the slots at identical traffic. This is why "it got slow" is a worse incident than "it went down".
+
+      The timeout is what bounds it. Without one, holding time is whatever the dependency decides, and a hung connection holds a permit until the process restarts.
+
+      #### What sets it
+
+      | Factor | Effect |
+      | --- | --- |
+      | Dependency latency | the baseline |
+      | Retries inside the call | multiplies it |
+      | Timeout | the hard ceiling |
+      | TCP timeouts (no app timeout) | minutes, or never |
+
+      #### How it relates
+
+      - A **timeout** is what makes a **concurrency limit** a bound on resources rather than on count alone.
+  - term: Semaphore isolation
+    short: A counter capping concurrent calls, with the caller's own thread doing the work.
+    see: [ Thread-pool isolation, Concurrency limit, Queue depth ]
+    detail: |-
+      The cheap form, and the right default. Acquire a permit, make the call, release it. No extra threads, no context switches, and almost no overhead — which matters because the bulkhead sits on every call.
+
+      Its limit is that the caller's thread still blocks for the duration. In an async runtime that is fine, since the thread is not actually occupied. In a blocking model, a semaphore caps concurrency but does not protect the caller from the wait.
+
+      ```csharp
+      if (!await _gate.WaitAsync(TimeSpan.Zero, ct)) return TooBusy();
+      try { return await CallAsync(ct); } finally { _gate.Release(); }
+      ```
+
+      #### How it relates
+
+      - **Thread-pool isolation** is the stronger alternative when the call blocks a thread you need.
+  - term: Thread-pool isolation
+    short: Giving a dependency its own pool, so the calling thread hands the work off and stays free.
+    see: [ Semaphore isolation, Holding time, Blast radius ]
+    detail: |-
+      Stronger and more expensive. The caller submits work to a dedicated pool and is not blocked by it, so even a dependency that hangs cannot consume the request-serving threads.
+
+      It costs memory per pool, context switches per call, and it loses thread-local context unless you propagate it explicitly — including the trace context, which is a common source of broken traces. Reach for it when the dependency blocks and you cannot make it async.
+
+      #### Semaphore or pool
+
+      | Situation | Choose |
+      | --- | --- |
+      | Async I/O throughout | semaphore |
+      | A blocking driver or SDK | own pool |
+      | Many dependencies | semaphores — pools do not scale |
+      | One dependency known to hang | own pool |
+
+      #### How it relates
+
+      - Both enforce the same **concurrency limit**; they differ in who waits.
+  - term: Queue depth
+    short: How many callers may wait for a permit — small on purpose, because a long queue undoes the pattern.
+    see: [ Fail fast, Concurrency limit, Backpressure ]
+    detail: |-
+      Zero depth means immediate rejection: lowest latency, most rejections, and the clearest signal. A small queue — roughly the size of the limit — absorbs bursts without letting a slow dependency become a slow service.
+
+      A large queue reintroduces the original problem. Requests wait, their callers time out and retry, and you spend scarce capacity completing work nobody is waiting for any more.
+
+      #### Choosing depth
+
+      | Depth | Behaviour |
+      | --- | --- |
+      | 0 | fail fast — the safest default |
+      | ≈ limit | absorbs short bursts |
+      | Large | a slow dependency becomes a slow service |
+      | Unbounded | the thing you were trying to prevent |
+
+      #### How it relates
+
+      - A permanently full queue means the **concurrency limit** is wrong, not the queue.
+  - term: Fail fast
+    short: Rejecting immediately when the compartment is full, rather than waiting for a slot.
+    see: [ Queue depth, Graceful degradation, Saturation metrics ]
+    detail: |-
+      The rejection is the feature. A caller that learns in a millisecond that checkout is unavailable can show a message, try later, or fall back. A caller that waits thirty seconds for a permit has had its own resources consumed by your outage.
+
+      Make the rejection explicit and machine-readable — 503 with `Retry-After`, a specific exception type — so callers can distinguish "too busy, retry" from "broken, do not".
+
+      #### What a good rejection looks like
+
+      | Element | Why |
+      | --- | --- |
+      | Immediate | the caller keeps its own resources |
+      | 503 + `Retry-After` | retryable, with a hint |
+      | A distinct metric | separates rejection from error |
+      | A fallback where one exists | degraded beats absent |
+
+      #### How it relates
+
+      - Load shedding is the same decision applied at the edge rather than per dependency.
+  - term: Timeout
+    short: The ceiling on holding time, without which a concurrency limit bounds counts but not resources.
+    see: [ Holding time, Concurrency limit, Circuit breaker interplay ]
+    detail: |-
+      Every call out of the process needs one. Default client timeouts are frequently minutes or absent, so "the dependency hung" means permits are held until the process restarts.
+
+      Set it from the dependency's p99 plus margin, not from a round number. And remember it multiplies with retries: three attempts at a two-second timeout is a six-second holding time, which is what the bulkhead must be sized against.
+
+      #### Typical values
+
+      | Call | Timeout |
+      | --- | --- |
+      | In-cluster RPC | 100–500 ms |
+      | Database query | 1–5 s |
+      | Third-party API | 2–10 s |
+      | Anything with no timeout | unbounded — fix it |
+
+      #### How it relates
+
+      - It bounds **holding time**, which is what makes the permit count a real bound.
+  - term: Circuit breaker interplay
+    short: The breaker stops spending the compartment on calls that are already failing; the bulkhead bounds what it can spend.
+    see: [ Bulkhead, Timeout, Fail fast ]
+    detail: |-
+      They solve adjacent problems and are routinely confused. A bulkhead limits *how much* of a resource a dependency may hold. A breaker decides *whether to call at all*, based on recent failures.
+
+      Together they cover both: during a partial degradation the bulkhead caps the damage, and once failures dominate the breaker opens and stops paying even the capped price. Neither replaces the other.
+
+      #### Division of labour
+
+      | Control | Question |
+      | --- | --- |
+      | Bulkhead | how much may this dependency consume? |
+      | Circuit breaker | should we call it at all right now? |
+      | Timeout | how long may one call take? |
+      | Retry | should we try again, and when? |
+
+      #### How it relates
+
+      - Circuit breaker covers the breaker in full; here it is the control that sits inside the bulkhead.
+  - term: Strategy ordering
+    short: Bulkhead outermost, then breaker, then retry, then timeout — because a retry outside the limit multiplies concurrency.
+    see: [ Circuit breaker interplay, Timeout, Concurrency limit ]
+    detail: |-
+      Order decides behaviour. A retry wrapped *outside* the bulkhead can hold several permits for one logical request, so a retry storm multiplies concurrency by the attempt count — exactly when you can least afford it. Inside, retries are bounded by the same permits as everything else.
+
+      Libraries disagree about direction. Polly v8 applies strategies outermost-first in the order you add them; Resilience4j decorates innermost-first, so the composition reads backwards. Check which you have and write a test.
+
+      #### The usual order
+
+      | Position | Control |
+      | --- | --- |
+      | Outermost | bulkhead |
+      | | circuit breaker |
+      | | retry |
+      | Innermost | timeout, then the call |
+
+      #### How it relates
+
+      - Getting this wrong is why a **bulkhead** sometimes fails to bound anything.
+  - term: Blast radius
+    short: How much of the system one failure can reach — the thing a bulkhead shrinks.
+    see: [ Bulkhead, Per-tenant bulkhead, Process isolation ]
+    detail: |-
+      Without compartments, the radius is the whole service: any saturating dependency takes every endpoint with it. With them, it is one dependency's compartment, and everything else degrades gracefully.
+
+      Draw it deliberately. The compartments should follow the lines you want failures to stop at — per dependency is the common one, but per tenant, per endpoint class or per customer tier are all valid, and sometimes more useful.
+
+      #### Common compartment lines
+
+      | Dimension | Prevents |
+      | --- | --- |
+      | Per dependency | one slow service taking all |
+      | Per tenant | a noisy neighbour |
+      | Critical vs optional endpoints | a nice-to-have taking checkout |
+      | Per customer tier | free users affecting paying ones |
+
+      #### How it relates
+
+      - **Process isolation** is the same idea at the strongest available granularity.
+  - term: Per-tenant bulkhead
+    short: Limiting concurrency per tenant, so one customer's load cannot consume the shared service.
+    see: [ Blast radius, Noisy neighbour, Fail fast ]
+    detail: |-
+      In a multi-tenant system the dependency may be fine while one tenant's traffic saturates the pool. A per-tenant limit, or a fair-share allocation, keeps one customer's bad afternoon out of everyone else's.
+
+      The usual implementation is a limit per tenant plus a reserve pool, so a quiet tenant always has a slot even when a loud one is at its cap. Doing it purely proportionally starves small tenants at exactly the wrong moment.
+
+      #### Allocation strategies
+
+      | Strategy | Note |
+      | --- | --- |
+      | Fixed limit per tenant | simple, wastes capacity |
+      | Fair share with a reserve | the usual production choice |
+      | Weighted by tier | aligns with what customers pay for |
+      | Dedicated pool for the largest | isolation, at a cost |
+
+      #### How it relates
+
+      - Multitenancy covers the broader isolation question; this is its concurrency dimension.
+  - term: Noisy neighbour
+    short: One consumer degrading everyone else through a shared resource — the problem bulkheads bound.
+    see: [ Per-tenant bulkhead, Pool exhaustion, Blast radius ]
+    detail: |-
+      It need not be malicious or even unusual: a customer running a bulk import, a retry loop with no backoff, a crawler. Shared pools mean their consumption is everyone's problem, and the symptom is widespread slowness with no failing component.
+
+      Bulkheads bound it; they do not detect it. You also want per-consumer metrics, so the answer to "who is doing this?" takes seconds rather than an afternoon.
+
+      #### Detecting it
+
+      | Signal | Shows |
+      | --- | --- |
+      | Concurrency by tenant | who is holding the resource |
+      | Rejections by tenant | who is hitting their limit |
+      | Latency by tenant | who is affected |
+      | Top-N by in-flight calls | the culprit, directly |
+
+      #### How it relates
+
+      - A **per-tenant bulkhead** is the fix; rate limiting addresses the same problem by rate rather than concurrency.
+  - term: Process isolation
+    short: Separate pods, instances or clusters — the strongest bulkhead, and the most expensive.
+    see: [ Blast radius, Bulkhead, Per-tenant bulkhead ]
+    detail: |-
+      In-process bulkheads share a heap, a garbage collector and a CPU quota, so a dependency causing memory pressure or GC pauses still affects everything. Separate processes remove that last coupling.
+
+      The usual form is splitting by workload: a deployment for interactive requests and another for batch, or a separate instance for the largest tenants. The cost is more things to operate and capacity that cannot be shared.
+
+      #### Levels of isolation
+
+      | Level | Isolates | Cost |
+      | --- | --- | --- |
+      | Semaphore | concurrency | negligible |
+      | Thread pool | concurrency, blocking | memory |
+      | Process or pod | memory, GC, CPU | a deployment |
+      | Cluster | everything, including blast radius of a deploy | substantial |
+
+      #### How it relates
+
+      - It is the far end of the **blast radius** spectrum, past what a **bulkhead** in code can give you.
+  - term: Connection pool bulkhead
+    short: Separate database and HTTP connection pools per purpose, because those pools exhaust the same way.
+    see: [ Pool exhaustion, Concurrency limit, Timeout ]
+    detail: |-
+      Thread pools get the attention, but connection pools fail identically and are usually smaller. One shared pool of, say, 100 database connections means a slow reporting query can starve the transactional path that needs two.
+
+      Split by purpose — interactive versus reporting, read versus write — and make sure the pool's own acquisition timeout is short. Waiting for a connection is just another unbounded queue.
+
+      #### Settings that matter
+
+      | Setting | Guidance |
+      | --- | --- |
+      | Max pool size | per purpose, not per process |
+      | Acquisition timeout | short — seconds, not minutes |
+      | Command timeout | always set it explicitly |
+      | HTTP per-host connections | raise from the low defaults, then bound |
+
+      #### How it relates
+
+      - It is the same **bulkhead** applied to a resource people forget is also a pool.
+  - term: Adaptive concurrency
+    short: Letting the limit move with observed latency, instead of fixing a number that will drift.
+    see: [ Concurrency limit, Saturation metrics, Little's Law sizing ]
+    detail: |-
+      A fixed limit assumes the dependency's capacity is stable. Often it is not — it scales, it is shared, it is slower at 09:00. Adaptive controllers raise the limit while latency stays flat and lower it when latency rises, finding the knee of the curve automatically.
+
+      The algorithms come from congestion control: AIMD, Gradient, Vegas. Envoy's adaptive concurrency filter and Netflix's concurrency-limits library implement them. Start with a fixed, computed, monitored limit; adopt adaptive when you can show a fixed one cannot fit.
+
+      #### Trade-offs
+
+      | | Fixed | Adaptive |
+      | --- | --- | --- |
+      | Predictable | yes | less so |
+      | Handles capacity change | no | yes |
+      | Easy to explain | yes | not always |
+      | Tuning burden | revisit periodically | its own parameters |
+
+      #### How it relates
+
+      - It replaces **Little's Law sizing** with a controller, and still needs **saturation metrics**.
+  - term: Saturation metrics
+    short: Permits in use, rejections and wait time — the three numbers that say whether the limit is right.
+    see: [ Concurrency limit, Fail fast, Adaptive concurrency ]
+    detail: |-
+      A bulkhead you cannot see is a number nobody can defend. Export utilisation as a ratio, count rejections separately from errors, and record how long callers wait for a permit.
+
+      The interpretation is simple. Rejections while the dependency is healthy mean the limit is too low. A limit never approached in a year is not protecting anything, and you have no idea whether it would.
+
+      #### What to alert on
+
+      | Signal | Meaning |
+      | --- | --- |
+      | Utilisation sustained over ~80% | approaching the bound |
+      | Rejections while healthy | limit too low |
+      | Rejections during an incident | working as designed |
+      | Wait time rising | the queue is absorbing too much |
+
+      #### How it relates
+
+      - They are the feedback loop that keeps a **concurrency limit** honest over time.
+  - term: Cascading failure
+    short: One component's saturation propagating outwards until the whole system is down.
+    see: [ Pool exhaustion, Fail fast, Blast radius ]
+    detail: |-
+      Pool exhaustion rarely stops at one service. The saturated service slows, its callers' pools fill waiting for it, their callers follow, and an edge dependency becomes a platform outage — often with no failing component anywhere in the middle.
+
+      Bulkheads break the chain by making each link fail fast instead of absorbing unbounded waits. They are most valuable several hops from the original fault, where nobody would otherwise think to look.
+
+      #### The chain
+
+      | Step | What happens |
+      | --- | --- |
+      | 1 | Dependency slows |
+      | 2 | Caller's pool fills |
+      | 3 | Caller slows, its callers' pools fill |
+      | 4 | Retries multiply the load |
+      | 5 | The system does not recover when the fault clears |
+
+      #### How it relates
+
+      - Failing fast is what stops step 3; graceful degradation decides what to serve instead.
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: the limit is peak rate × p99 latency × headroom. write the calculation in a comment.
+  groups:
+    - group: The pattern itself
+      items:
+        - lang: csharp
+          code: |-
+            // the whole idea, with no library at all
+            private readonly SemaphoreSlim _payments = new(20);   // 40/s × 0.25 s × 2
+
+            public async Task<Receipt> ChargeAsync(Order o, CancellationToken ct)
+            {
+                // Zero wait: reject immediately rather than queueing behind a slow dependency
+                if (!await _payments.WaitAsync(TimeSpan.Zero, ct))
+                    throw new BulkheadRejectedException("payments");
+
+                try
+                {
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    cts.CancelAfter(TimeSpan.FromSeconds(2));     // bounds the holding time
+                    return await _psp.ChargeAsync(o, cts.Token);
+                }
+                finally { _payments.Release(); }                  // ALWAYS, even on throw
+            }
+          what: Twelve lines. The `finally` and the timeout are what make it a bound on resources rather than a bound on optimism.
+        - lang: python
+          code: |-
+            payments = asyncio.Semaphore(20)
+
+            async def charge(order: Order) -> Receipt:
+                if payments.locked() and payments._value <= 0:     # fail fast, do not queue
+                    raise BulkheadRejected("payments")
+                async with payments:
+                    async with asyncio.timeout(2.0):               # bounds holding time
+                        return await psp.charge(order)
+          what: "`async with` releases on every path including cancellation. A leaked permit is a bulkhead that shrinks to zero over hours."
+    - group: Polly v8
+      items:
+        - lang: csharp
+          code: |-
+            // order matters: outermost first in Polly v8
+            var pipeline = new ResiliencePipelineBuilder<HttpResponseMessage>()
+                .AddConcurrencyLimiter(new ConcurrencyLimiterOptions
+                {
+                    PermitLimit = 20,          // peak 40/s × p99 0.25 s × 2
+                    QueueLimit  = 0,           // fail fast; a queue here hides the problem
+                })
+                .AddCircuitBreaker(new HttpCircuitBreakerStrategyOptions
+                {
+                    FailureRatio = 0.5, MinimumThroughput = 20,
+                    BreakDuration = TimeSpan.FromSeconds(15),
+                })
+                .AddRetry(new HttpRetryStrategyOptions
+                {
+                    MaxRetryAttempts = 2, UseJitter = true,
+                })
+                .AddTimeout(TimeSpan.FromSeconds(2))
+                .Build();
+          what: Bulkhead, breaker, retry, timeout — in that order. Retries inside the limiter can only consume permits the compartment already owns.
+        - lang: csharp
+          code: |-
+            // a pipeline per dependency, registered by name — that is the isolation
+            services.AddResiliencePipeline<string, HttpResponseMessage>("payments", b => b
+                .AddConcurrencyLimiter(20).AddTimeout(TimeSpan.FromSeconds(2)));
+
+            services.AddResiliencePipeline<string, HttpResponseMessage>("catalogue", b => b
+                .AddConcurrencyLimiter(60).AddTimeout(TimeSpan.FromMilliseconds(500)));
+
+            // ONE shared pipeline for all dependencies is not a bulkhead - it is the
+            // shared pool you were trying to get away from, with extra steps.
+          what: The compartments are the point. A single pipeline reused everywhere restores exactly the coupling the pattern removes.
+    - group: Resilience4j
+      items:
+        - lang: yaml
+          code: |-
+            resilience4j.bulkhead:
+              instances:
+                payments:
+                  maxConcurrentCalls: 20
+                  maxWaitDuration: 0          # fail fast
+                catalogue:
+                  maxConcurrentCalls: 60
+                  maxWaitDuration: 10ms
+
+            # the thread-pool variant, for calls that block a thread you need back
+            resilience4j.thread-pool-bulkhead:
+              instances:
+                legacy-soap:
+                  maxThreadPoolSize: 10
+                  coreThreadPoolSize: 10
+                  queueCapacity: 10
+          what: "Two kinds, deliberately: a semaphore for async calls, a dedicated pool for a blocking client you do not control."
+    - group: Connection pools
+      items:
+        - code: |-
+            # one pool per PURPOSE, not one per process
+            Host=db;Database=shop;Maximum Pool Size=40;Timeout=3;Command Timeout=5     # interactive
+            Host=db;Database=shop;Maximum Pool Size=10;Timeout=3;Command Timeout=120   # reporting
+
+            # Timeout here is pool ACQUISITION: how long to wait for a free connection.
+            # Leave it at the default and a slow report starves checkout silently.
+          what: Connection pools exhaust exactly like thread pools and are usually far smaller. A short acquisition timeout is the bulkhead.
+        - lang: csharp
+          code: |-
+            // HTTP: per-host limits are a bulkhead whether or not you set them
+            services.AddHttpClient("payments")
+                .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+                {
+                    MaxConnectionsPerServer = 20,                        // the real limit
+                    PooledConnectionLifetime = TimeSpan.FromMinutes(2),  // honour DNS changes
+                    ConnectTimeout = TimeSpan.FromSeconds(2),
+                });
+          what: The default per-host limit on .NET Framework was 2 and caused years of mystery stalls. Set it explicitly so the number is a decision.
+    - group: Per-tenant compartments
+      items:
+        - lang: csharp
+          code: |-
+            // one noisy tenant must not consume the shared pool
+            private readonly ConcurrentDictionary<string, SemaphoreSlim> _perTenant = new();
+            private readonly SemaphoreSlim _reserve = new(20);   // always something left
+
+            public async Task<T> RunAsync<T>(string tenant, Func<Task<T>> work)
+            {
+                var gate = _perTenant.GetOrAdd(tenant, _ => new SemaphoreSlim(10));
+
+                if (await gate.WaitAsync(TimeSpan.Zero))
+                    try { return await work(); } finally { gate.Release(); }
+
+                // over their share: may still proceed if the shared reserve has room
+                if (await _reserve.WaitAsync(TimeSpan.Zero))
+                    try { return await work(); } finally { _reserve.Release(); }
+
+                throw new BulkheadRejectedException(tenant);
+            }
+          what: A per-tenant cap plus a shared reserve. A purely proportional split starves small tenants exactly when the system is busy.
+    - group: Making it observable
+      items:
+        - lang: csharp
+          code: |-
+            // utilisation as a ratio, and rejections counted separately from errors
+            _meter.CreateObservableGauge("bulkhead.utilisation",
+                () => new Measurement<double>(
+                    (Limit - _payments.CurrentCount) / (double)Limit,
+                    new KeyValuePair<string, object>("dependency", "payments")));
+
+            _rejections = _meter.CreateCounter<long>("bulkhead.rejections");
+            // _rejections.Add(1, new("dependency", "payments"));
+          what: Counting rejections as errors hides the pattern working. They are a separate outcome and deserve a separate series.
+        - lang: promql
+          code: |-
+            # the limit is too LOW: rejections while the dependency is healthy
+            sum(rate(bulkhead_rejections_total[5m])) by (dependency)
+              and on(dependency) (dependency_latency_p99 < 0.3)
+
+            # the limit is too HIGH: utilisation never approaches 1 under any load
+            max_over_time(bulkhead_utilisation[30d]) < 0.3
+
+            # working as designed: rejections rise exactly when the dependency degrades
+            sum(rate(bulkhead_rejections_total[5m])) by (dependency)
+          what: The second query is the one nobody runs. A limit that has never been reached has never been tested either.
+    - group: Sizing, written down
+      items:
+        - code: |-
+            limit = peak_arrival_rate × p99_latency × headroom
+
+            payments:   40/s × 0.25 s × 2  = 20      timeout 2 s
+            catalogue: 400/s × 0.05 s × 3  = 60      timeout 500 ms
+            search:    180/s × 0.06 s × 4  = 43 → 40 timeout 1 s
+
+            # and the throughput the limit implies, as a sanity check:
+            #   max completions/s = limit / p99_latency
+            #   payments: 20 / 0.25 = 80/s   (twice the peak — enough headroom)
+          what: Put this in a comment next to the number. A limit with a visible derivation gets revisited; a bare `20` never does.
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - One slow dependency can no longer take down endpoints that do not use it.
+      - Failure becomes partial and predictable rather than total and arbitrary.
+      - Rejections are fast, so callers keep their own resources and can degrade.
+      - A semaphore costs almost nothing, so the protection is close to free.
+      - Per-tenant compartments bound a noisy neighbour without rate limiting.
+      - It breaks cascading failure several hops from the original fault.
+  bad:
+    heading: Cons
+    items:
+      - It never improves availability of the thing it protects — only containment.
+      - The limit is a number that must be computed, monitored and revisited.
+      - Too low and you reject traffic the system could have served.
+      - Too high and it protects nothing, while looking like it does.
+      - Thread-pool isolation costs memory and loses ambient context, including traces.
+      - Compartments do not isolate memory, GC or CPU without separate processes.
+useCases:
+  - title: A payment provider that degrades
+    body: Latency goes from 40 ms to 9 s with no errors. A limit of 20 keeps occupancy bounded, so checkout fails fast while browsing, search and account pages keep serving — instead of every page timing out.
+  - title: Reporting queries starving the transactional path
+    body: One shared connection pool means a 90-second report can hold connections a two-millisecond checkout query needs. Separate pools with separate command timeouts keep the interactive path unaffected.
+  - title: A noisy tenant
+    body: One customer starts a bulk import and consumes the shared worker pool. A per-tenant limit plus a shared reserve means their import is throttled and everyone else sees normal latency.
+  - title: An optional feature on a critical page
+    body: A recommendations service is nice to have, and when it slows it should not take the product page with it. A tight limit and a short timeout turn a degraded recommender into a page rendered without recommendations.
+  - title: A legacy SOAP client that blocks
+    body: A vendor SDK with no async API and a habit of hanging. A dedicated thread pool of ten means it can occupy only those ten threads, and the request-serving threads are never blocked by it.
+when:
+  note: anything that can be slow gets a limit, a timeout, and somewhere for the overflow to go
+  good:
+    heading: Use it when…
+    items:
+      - One process calls several dependencies with different reliability profiles.
+      - A dependency can get slow rather than simply fail.
+      - Some endpoints matter far more than others and should survive independently.
+      - The service is multi-tenant and one tenant's load can affect the rest.
+      - You use a bounded shared resource — threads, connections, memory — which is always.
+  bad:
+    heading: Avoid or defer it when…
+    items:
+      - There is exactly one dependency and nothing to isolate it from. Use **a timeout and a circuit breaker**.
+      - The call is in-memory and cannot block. Use **nothing**; there is no resource to exhaust.
+      - You cannot measure the dependency's rate and latency yet. Use **a timeout first**, then size the limit.
+      - The real problem is too much traffic overall. Use **load shedding** or **rate limiting** at the edge.
+      - You would set the limit by guesswork and never look at it again. Use **adaptive concurrency**, or compute it properly.
+gotchas:
+  items:
+    - mistake: A bulkhead with no timeout
+      why: Permits are held for as long as the dependency decides. A hung connection holds its permit until the process restarts, so a limit of twenty becomes twenty permanently lost slots.
+      fix: always pair the limit with a timeout, and size the limit against the timeout rather than the happy-path latency. Together they bound both count and duration.
+    - mistake: A large queue in front of the limit
+      why: Requests wait, their callers time out and retry, and you spend the compartment completing work nobody is waiting for. The slow dependency has become a slow service again.
+      fix: queue zero or roughly the size of the limit, and reject the rest with 503 and `Retry-After`. A permanently full queue means the limit is wrong, not the queue.
+    - mistake: Retries wrapped outside the bulkhead
+      why: One logical request can hold several permits at once, so a retry storm multiplies concurrency by the attempt count exactly when the compartment is already full.
+      fix: put retries inside the limiter. Check your library's ordering — Polly applies outermost-first, Resilience4j decorates innermost-first — and write a test that asserts it.
+    - mistake: One shared pipeline for every dependency
+      why: A single resilience pipeline reused everywhere is the shared pool with extra configuration. There are no compartments, so there is no isolation.
+      fix: one named pipeline per dependency, each with its own computed limit and timeout. The separation is the pattern.
+    - mistake: A limit chosen by guesswork
+      why: Round numbers are either so low that healthy traffic is rejected or so high they never engage. Both look identical in a dashboard that only shows errors.
+      fix: compute it as peak rate × p99 latency × headroom, write the calculation in a comment, and alert when utilisation stays high or rejections appear during healthy operation.
+    - mistake: Forgetting the connection pool
+      why: Thread limits get the attention while a shared database pool of 100 connections sits behind them. A slow report starves checkout, and no thread-level metric shows it.
+      fix: separate pools per purpose, a short acquisition timeout, and an explicit command timeout. Export pool utilisation alongside the thread metrics.
+    - mistake: Counting rejections as errors
+      why: The bulkhead working looks identical to the bulkhead failing, so nobody can tell whether the limit is doing its job or breaking healthy traffic.
+      fix: emit rejections as their own metric with the dependency as a label, and keep them out of the error-rate SLI unless they genuinely affect users.
+    - mistake: Leaking permits
+      why: An early return or an exception on a path without `finally` leaks a permit each time. The compartment silently shrinks over hours, and the service gets slower with no deploy and no traffic change.
+      fix: release in `finally`, or use a `using`/`async with` scope. Add a test that runs the failure path a thousand times and asserts the count is unchanged.
+alternatives:
+  columns:
+    - Control
+    - Bounds
+    - Complexity
+    - Cost
+    - Key difference vs a bulkhead
+  rows:
+    - self: true
+      cells:
+        - "**Bulkhead**"
+        - concurrent calls per dependency
+        - Low
+        - a semaphore
+        - —
+    - cells:
+        - "**Timeout**"
+        - duration of one call
+        - Very low
+        - none
+        - Bounds holding time, not how many may hold at once — needed together
+    - cells:
+        - "**Circuit breaker**"
+        - whether to call at all
+        - Low
+        - a little state
+        - Reacts to failure; a bulkhead bounds consumption even while succeeding
+    - cells:
+        - "**Rate limiting**"
+        - calls per second
+        - Low
+        - a counter
+        - Bounds rate, not in-flight work — a slow call evades it entirely
+    - cells:
+        - "**Load shedding**"
+        - total admitted work
+        - Medium
+        - a priority scheme
+        - Edge-level and global; a bulkhead is per dependency, inside the service
+    - cells:
+        - "**Backpressure**"
+        - producer speed
+        - Medium
+        - protocol support
+        - Slows the source rather than rejecting at the boundary
+    - cells:
+        - "**Process isolation**"
+        - everything, including memory and GC
+        - High
+        - separate deployments
+        - Strongest isolation; capacity can no longer be shared
+  notes:
+    - "**Pick a timeout first** if you only do one thing — it is the cheapest bound and most systems lack it."
+    - "**Pick a bulkhead plus a timeout** as the standard pairing for any call that can be slow."
+    - "**Pick a circuit breaker as well** once a dependency fails often enough that calling it is usually wasted."
+    - "**Pick load shedding** when the problem is total incoming load rather than one dependency."
+    - "**Pick process isolation** when memory or GC pressure crosses compartments and an in-process limit cannot help."
+resources:
+  - url: https://learn.microsoft.com/en-us/azure/architecture/patterns/bulkhead
+    title: Microsoft — Bulkhead pattern
+    why: the pattern stated cleanly, with the isolation levels and when each is worth it.
+  - url: https://www.pollydocs.org/strategies/rate-limiter.html
+    title: Polly — rate limiter and concurrency limiter
+    why: the .NET implementation, including how strategies compose and in what order.
+  - url: https://resilience4j.readme.io/docs/bulkhead
+    title: Resilience4j — Bulkhead
+    why: the semaphore and thread-pool variants side by side, with the configuration for each.
+  - url: https://github.com/Netflix/concurrency-limits
+    title: Netflix — concurrency-limits
+    why: adaptive limits derived from congestion control, and the reasoning behind them.
+  - url: https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/adaptive_concurrency_filter
+    title: Envoy — adaptive concurrency filter
+    why: the same idea applied at the proxy, so services get it without code changes.
+  - url: https://sre.google/sre-book/addressing-cascading-failures/
+    title: Google SRE Book — Addressing cascading failures
+    why: how pool exhaustion propagates and why systems fail to recover after the fault clears.

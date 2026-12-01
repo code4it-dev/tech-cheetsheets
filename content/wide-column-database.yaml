@@ -1,0 +1,967 @@
+title: Wide-column database
+slug: wide-column-database
+tagline: A distributed hash map whose values are sorted maps. Everything else follows from that.
+asof: Dec 2026 · Apache Cassandra 5.0 · ScyllaDB · HBase · Google Cloud Bigtable
+description: "Wide-column database cheatsheet: partition and clustering keys, the token ring, LSM-tree storage, query-first modelling, compaction, tombstones and when Cassandra-style stores are the wrong answer."
+aliases:
+  - Wide-column database
+  - wide column
+  - column-family database
+  - Cassandra
+  - Apache Cassandra
+  - ScyllaDB
+  - HBase
+  - Bigtable
+  - partition key
+  - clustering key
+  - SSTable
+  - LSM tree
+  - compaction
+  - token ring
+keywords:
+  - wide-column
+  - cassandra
+  - scylladb
+  - hbase
+  - bigtable
+  - nosql
+  - lsm tree
+  - partition key
+  - time series
+  - distributed database
+related: [ eventual-consistency, key-value-document-database, hot-partitions, database-performance, kafka ]
+overview:
+  - "A wide-column store is what you reach for when one machine can no longer hold the writes. Cassandra, ScyllaDB, HBase and Bigtable all take the same bet: give up joins, ad-hoc queries and cross-row transactions, and in return get linear write scaling across hundreds of nodes with no single point of failure."
+  - "The data model is two levels deep. A **partition key** is hashed to decide which nodes hold the data; inside that partition, rows are stored sorted by a **clustering key**. Reading one partition is a single sequential disk read of adjacent rows, which is why these stores are extraordinarily good at \"the last N things for this id\" and extraordinarily bad at everything else."
+  - "The name comes from the second level: rows in one partition need not share the same columns, so a partition can be very wide and very sparse. In practice the modern CQL model looks like tables, and the distinctive part is not the columns at all — it is that **you design a table per query**, store the same fact several times, and accept that there is no way to ask a question you did not plan for."
+footnote: "Bigtable and HBase are range-partitioned rather than hash-partitioned, so they keep keys sorted globally and support range scans across partitions. Cassandra and ScyllaDB hash the partition key, which spreads load better and removes range scans entirely. Most of this page applies to both; where it does not, the text says so."
+architecture:
+  svg: wide-column-database/architecture.svg
+  alt: The wide-column row model on the left and the token ring with replication on the right
+  caption: Partition key picks the node, clustering key orders the rows inside it, and an LSM tree makes the writes cheap.
+howItWorks:
+  - md: The first animation follows one `INSERT` from the client to disk. The second is the modelling discipline that the storage engine forces on you — and what happens when you ignore it.
+  - note: one partition = one sequential read. everything good here comes from that sentence
+  - anim:
+      id: anim-write
+      title: 1 · One INSERT, from the client to an SSTable
+      svg: wide-column-database/anim-write.svg
+      alt: A write routed by token to three replicas, appended to the commitlog and memtable, flushed to an SSTable and later compacted
+      steps:
+        - say: A sensor reading arrives. The client sends it to any node in the cluster — there is no leader and no router, so every node can act as coordinator.
+          hl: [ ww-cli ]
+          text:
+            ww-clit2: "sends to n6"
+            ww-v: "a write is about to begin"
+        - say: "The coordinator hashes the partition key to a token. That number alone decides which nodes own the data: `murmur3('s-77')` lands in the range owned by n1."
+          hl: [ ww-coord ]
+          unhl: [ ww-cli ]
+          text:
+            ww-ct: "murmur3('s-77')"
+            ww-ct2: "token = -4139…  → n1"
+            ww-v: "no lookup table, no metadata service — the key is the routing"
+        - say: With a replication factor of 3, the owner plus the next two nodes clockwise get the write. All three are sent in parallel.
+          unhl: [ ww-coord ]
+          hl: [ ww-r1, ww-r2, ww-r3 ]
+          text:
+            ww-r1t: "write sent"
+            ww-r2t: "write sent"
+            ww-r3t: "write sent"
+            ww-v: "three copies, sent at once, not one after another"
+        - say: Inside a replica the write is first appended to the commitlog. An append to the end of a file, with no seek and no read of existing data.
+          unhl: [ ww-r2, ww-r3 ]
+          hl: [ ww-log ]
+          text:
+            ww-logt: "commitlog ← append (durable)"
+            ww-v: "this append is the durability guarantee"
+          fill:
+            ww-logt: "#2f6b3f"
+        - say: Then it goes into the memtable, a sorted in-memory structure for this table. At that point the replica acknowledges — the write never touched the existing data at all.
+          unhl: [ ww-log ]
+          hl: [ ww-mem ]
+          text:
+            ww-memt: "memtable — 1 row, sorted"
+            ww-r1t: "ack"
+            ww-r2t: "ack"
+            ww-nodet: "acknowledged: append + memory write only"
+            ww-v: "no read-before-write: that is why writes are ~constant cost"
+          fill:
+            ww-memt: "#2f6b3f"
+            ww-r1t: "#2f6b3f"
+            ww-r2t: "#2f6b3f"
+        - say: Two acknowledgements satisfy `QUORUM` out of three, so the coordinator answers the client. The third replica catches up in the background.
+          unhl: [ ww-mem ]
+          hl: [ ww-cli ]
+          text:
+            ww-clit2: "applied"
+            ww-r3t: "ack (late) — repaired later"
+            ww-v: "2 of 3 is enough; the third is still converging"
+          fill:
+            ww-clit2: "#2f6b3f"
+        - say: Later the memtable fills and is flushed to disk as an SSTable — written once, sequentially, and never modified again.
+          unhl: [ ww-cli ]
+          hl: [ ww-s3 ]
+          text:
+            ww-memt: "memtable — flushed, now empty"
+            ww-s3t: "SSTable-3 · 10:04–10:06"
+            ww-logt: "commitlog — segment recyclable"
+            ww-v: "immutable files: no in-place update, ever"
+          fill:
+            ww-s3t: "#2f6b3f"
+            ww-s3: "#e8ece2"
+        - say: "Which is where the cost moves. A read for `s-77` may now have to consult three SSTables plus the memtable, because a row's columns can live in any of them."
+          unhl: [ ww-s3 ]
+          hl: [ ww-s1, ww-s2 ]
+          text:
+            ww-costt: "a read may touch every SSTable that could hold the key"
+            ww-v: "writes got cheap by making reads do the merging — read amplification"
+          fill:
+            ww-v: "#c53b3b"
+            ww-verd: "#f9e3df"
+        - say: Bloom filters and partition indexes cut that down — each SSTable is asked "could you possibly contain this key?" and most answer no without touching disk.
+          unhl: [ ww-s1, ww-s2 ]
+          text:
+            ww-nodet: "bloom filter: 'definitely not here' is free"
+            ww-v: "a false positive costs one wasted seek; a false negative cannot happen"
+          fill:
+            ww-v: "#23362e"
+            ww-verd: "#e8ece2"
+        - say: Compaction then merges SSTables in the background, keeping the newest version of each cell and dropping expired tombstones. Read cost comes back down, at the price of disk I/O and temporary space.
+          hl: [ ww-s4 ]
+          text:
+            ww-s1t: "merged"
+            ww-s2t: "merged"
+            ww-s3t: "merged"
+            ww-s4t: "SSTable-4 · 10:00–10:06 (compacted)"
+            ww-costt: "one file per partition range again"
+            ww-v: "the LSM bargain: cheap writes, background merging, bursty I/O"
+          fill:
+            ww-s4t: "#2f6b3f"
+            ww-s4: "#e3eedc"
+            ww-s1t: "#5f6f66"
+            ww-s2t: "#5f6f66"
+            ww-s3t: "#5f6f66"
+        - say: "And notice what never happened: no lock, no read of the old row, no coordination beyond the three replicas. That is the whole reason this shape scales linearly with nodes."
+          unhl: [ ww-s4 ]
+          text:
+            ww-phase: "every write is an append; every node is equal; adding nodes adds throughput"
+            ww-v: "linear write scaling, bought with joins, ad-hoc queries and transactions"
+          fill:
+            ww-v: "#2f6b3f"
+            ww-verd: "#e3eedc"
+  - anim:
+      id: anim-model
+      title: 2 · Query-first modelling, and the query you forgot
+      svg: wide-column-database/anim-model.svg
+      alt: The same facts stored in two tables so that two different queries each read one partition, and a third query that has no table to serve it
+      steps:
+        - say: "Start with the question, not the entity. First question: show a customer their recent orders, newest first."
+          hl: [ wm-q ]
+          text:
+            wm-qt: "question 1"
+            wm-qt2: "SELECT * FROM … WHERE customer_id = 'c-12' LIMIT 20"
+        - say: "So the table is built for exactly that: partition by customer, cluster by time descending. The rows the query wants are already adjacent on disk, in the order it wants them."
+          unhl: [ wm-q ]
+          hl: [ wm-t1 ]
+          text:
+            wm-t1n: "orders_by_customer"
+            wm-t1k: "PRIMARY KEY ((customer_id), ordered_at DESC, order_id)"
+            wm-t1r1: "c-12 │ 10:40 │ o-991 │ €42.00 │ shipped"
+            wm-t1r2: "c-12 │ 09:15 │ o-984 │ €18.50 │ shipped"
+            wm-t1r3: "c-12 │ 08:02 │ o-980 │ €7.20  │ refunded"
+            wm-costt: "cost: one node, one partition, one sequential read"
+          fill:
+            wm-t1k: "#2f6b3f"
+        - say: "Second question, from the warehouse: all orders placed today that are still unshipped. The first table cannot answer it — the partition key is the customer, and the warehouse does not have one."
+          unhl: [ wm-t1 ]
+          hl: [ wm-q ]
+          text:
+            wm-qt: "question 2"
+            wm-qt2: "SELECT * FROM … WHERE day = '2026-12-01' AND status = 'pending'"
+            wm-v: "a different question needs a different partition key"
+          fill:
+            wm-v: "#c53b3b"
+            wm-verd: "#f9e3df"
+        - say: In a relational database you would add an index. Here you add a table, and write every order into both.
+          unhl: [ wm-q ]
+          hl: [ wm-t2 ]
+          text:
+            wm-t2n: "orders_by_day_status"
+            wm-t2k: "PRIMARY KEY ((day, status), ordered_at, order_id)"
+            wm-t2r1: "2026-12-01 │ pending │ 10:40 │ o-991 │ c-12"
+            wm-t2r2: "2026-12-01 │ pending │ 10:38 │ o-990 │ c-71"
+            wm-t2r3: "2026-12-01 │ pending │ 10:31 │ o-989 │ c-04"
+            wm-costt: "cost: one node, one partition — again"
+            wm-v: "duplication is the design, not a smell"
+          fill:
+            wm-t2k: "#2f6b3f"
+            wm-v: "#2f6b3f"
+            wm-verd: "#e3eedc"
+        - say: "The price is paid on write. One order is now two inserts, and a status change is a delete in one partition plus an insert in another — applications own what a relational engine would do for them."
+          unhl: [ wm-t2 ]
+          text:
+            wm-costt: "one logical order = 2 writes; a status change = delete + insert"
+            wm-costt2: "and no foreign key, no cascade, no engine checking that the copies agree"
+            wm-v: "you traded engine work for application work, deliberately"
+          fill:
+            wm-v: "#23362e"
+            wm-verd: "#e8ece2"
+        - say: "Now the query nobody planned for: total revenue per country this month. There is no table for it, and no partition key in the request."
+          hl: [ wm-q ]
+          text:
+            wm-qt: "question 3 — the one that arrives after launch"
+            wm-qt2: "SELECT country, sum(total) FROM orders WHERE month = '2026-12' GROUP BY country"
+            wm-v: "no partition key, an aggregate, and a range over everything"
+          fill:
+            wm-v: "#c53b3b"
+            wm-verd: "#f9e3df"
+        - say: "`ALLOW FILTERING` will run it. It also asks every node for every partition, holds the cluster hostage for the duration, and gets slower every week as the data grows."
+          unhl: [ wm-q ]
+          text:
+            wm-costt: "cost: a full cluster scan — every node, every partition"
+            wm-costt2: "latency grows with total data, not with the answer size"
+            wm-v: "ALLOW FILTERING is a load test you run against production by accident"
+        - say: "The honest answers are three: add a table and backfill it, maintain a counter table on write, or push the question to an analytics store that was built for scans."
+          text:
+            wm-qt: "three real options"
+            wm-qt2: "new table + backfill  ·  counter table maintained on write  ·  Spark / Trino / a warehouse"
+            wm-costt: "pick one before the dashboard ships, not after"
+            wm-costt2: " "
+            wm-v: "a wide-column store answers the questions you designed for, and only those"
+          fill:
+            wm-v: "#23362e"
+            wm-verd: "#e8ece2"
+        - say: "Which is the real selection criterion. If you can enumerate your access patterns today and they are stable, this model is excellent. If you cannot, the first unplanned question costs a migration."
+          text:
+            wm-phase: "the question to ask before choosing: do I know all my queries?"
+            wm-v: "known queries, enormous write volume → yes. Exploratory questions → no."
+          fill:
+            wm-v: "#2f6b3f"
+            wm-verd: "#e3eedc"
+concepts:
+  - term: Partition key
+    short: The part of the primary key that is hashed to decide which nodes store the data.
+    see: [ Clustering key, Token ring, Partition size ]
+    detail: |-
+      The single most consequential decision in the schema. The partition key is hashed to a token, the token picks the owning node, and that is the entire routing mechanism — there is no index to consult and no coordinator that knows where anything lives.
+
+      Two consequences follow. Every read must supply the full partition key, or the coordinator has to ask every node. And every row with the same partition key lives on the same replicas, so a key with far more traffic than the others concentrates that traffic onto three machines.
+
+      #### Choosing one
+
+      | Candidate | Verdict |
+      | --- | --- |
+      | `user_id` for user data | good, if users are of similar size |
+      | `day` for an event log | bad — one partition takes all of today's writes |
+      | `(day, hour)` or `(user_id, day)` | better — a composite that spreads load |
+      | A boolean or a country code | terrible — a handful of enormous partitions |
+
+      ```sql
+      PRIMARY KEY ((sensor_id, day), reading_ts)
+      --          └── partition key ──┘  └ clustering ┘
+      ```
+
+      #### How it relates
+
+      - Picking one with skewed traffic is exactly how hot partitions happen; the **clustering key** orders rows within whatever you choose.
+  - term: Clustering key
+    short: The columns that sort rows inside a partition, and the only free ordering you get.
+    see: [ Partition key, Query-first modelling, Partition size ]
+    detail: |-
+      Rows within a partition are stored physically sorted by the clustering columns, in the order declared. That means `ORDER BY` on those columns costs nothing, a range over them is a contiguous read, and any other ordering is impossible without a different table.
+
+      Declaring `WITH CLUSTERING ORDER BY (reading_ts DESC)` stores newest first, so "the last 20 readings" is a read of the first 20 rows — no sort, no scan backwards.
+
+      #### What the clustering key buys
+
+      | Query | Supported? |
+      | --- | --- |
+      | `WHERE pk = ? AND ts > ?` | yes — a range read |
+      | `WHERE pk = ? ORDER BY ts DESC` | yes, if declared that way |
+      | `WHERE pk = ? AND temp > 20` | no — `temp` is not a clustering column |
+      | `WHERE ts > ?` without the pk | no — no partition to look in |
+
+      #### How it relates
+
+      - Together with the **partition key** it forms the primary key; everything the table can answer is determined by those two.
+  - term: Token ring
+    short: The hash space arranged as a ring, with each node owning ranges of it — consistent hashing in practice.
+    see: [ Partition key, Replication factor, Virtual nodes ]
+    detail: |-
+      Hash the partition key with murmur3 to get a 64-bit token, and look up which node owns that point on the ring. Replicas are the next N−1 nodes clockwise. Because ownership is derived from the hash rather than stored in a catalogue, every node can route any request and no component is special.
+
+      Adding a node takes over part of the ring from its neighbours, so only that fraction of the data moves — the property that makes scaling out routine rather than a migration.
+
+      #### Ring facts
+
+      | Property | Value |
+      | --- | --- |
+      | Hash function | murmur3, 64-bit |
+      | Token range | −2⁶³ to 2⁶³−1 |
+      | Virtual nodes per node | 8–16 (modern default) |
+      | Data moved when adding a node | roughly 1/N of the total |
+
+      #### How it relates
+
+      - **Virtual nodes** split each physical node's ownership into many small ranges so the ring stays balanced.
+  - term: Virtual nodes
+    short: Each physical node owns many small token ranges instead of one large one, keeping the ring balanced.
+    see: [ Token ring, Replication factor, Repair ]
+    detail: |-
+      With one token per node, a cluster of five machines has five arbitrary ring segments, and they are never the same size. With 16 vnodes each, the law of large numbers smooths ownership out, and a failed node's work is picked up by many peers rather than by its single neighbour.
+
+      The cost is repair and streaming: more ranges means more work to compare and more connections during a rebuild. Early Cassandra defaulted to 256 vnodes and repairs became painful; the modern default is 16 or fewer with a token allocation algorithm that keeps balance anyway.
+
+      #### Settings
+
+      | `num_tokens` | Trade-off |
+      | --- | --- |
+      | 1 | perfect streaming, poor balance |
+      | 8–16 | the modern default |
+      | 256 | balanced, but slow repairs |
+
+      #### How it relates
+
+      - They make the **token ring** balanced without manual token assignment.
+  - term: Replication factor
+    short: How many copies of each partition exist, set per keyspace and per datacentre.
+    see: [ Token ring, Consistency level, Repair ]
+    detail: |-
+      RF is a property of the keyspace, not of the cluster, and it is specified per datacentre with `NetworkTopologyStrategy`. RF 3 in each of two regions means six copies in total and lets each region satisfy `LOCAL_QUORUM` without crossing the ocean.
+
+      RF and consistency level are different dials and are constantly confused. RF decides how many copies exist; the consistency level decides how many must answer a given request.
+
+      #### Typical choices
+
+      | Setting | Use |
+      | --- | --- |
+      | RF 1 | dev only — one node down loses data |
+      | RF 3 | the standard production value |
+      | RF 3 per DC, two DCs | multi-region, `LOCAL_QUORUM` reads |
+      | RF 5 | survives two simultaneous failures |
+
+      ```sql
+      CREATE KEYSPACE iot WITH replication =
+        {'class': 'NetworkTopologyStrategy', 'eu-west': 3, 'us-east': 3};
+      ```
+
+      #### How it relates
+
+      - RF is the N in the quorum arithmetic; the **consistency level** is the R and the W.
+  - term: Consistency level
+    short: How many replicas must answer a particular statement — chosen per request, not per cluster.
+    see: [ Replication factor, Lightweight transaction, Repair ]
+    detail: |-
+      Set on each statement: `ONE` for a view counter, `QUORUM` where recency matters, `LOCAL_QUORUM` to keep a multi-region cluster from paying cross-ocean latency on every read. With RF 3, `QUORUM` reads and `QUORUM` writes overlap in at least one replica, so a read sees the newest write.
+
+      The common multi-region mistake is `QUORUM` rather than `LOCAL_QUORUM`: the former needs a majority across all datacentres and so pays a cross-region round trip on every single operation.
+
+      #### Levels
+
+      | Level | Replicas needed (RF 3) |
+      | --- | --- |
+      | `ONE` | 1 — fastest, may be stale |
+      | `QUORUM` | 2 of 3, cluster-wide |
+      | `LOCAL_QUORUM` | 2 of 3 in the local DC |
+      | `ALL` | 3 — any failure fails the request |
+      | `SERIAL` | Paxos, for `IF` statements |
+
+      #### How it relates
+
+      - This is the tunable-consistency dial that eventual consistency describes in general.
+  - term: LSM tree
+    short: The storage engine — buffer writes in memory, flush sorted runs to disk, and merge them in the background.
+    see: [ SSTable, Memtable and commitlog, Compaction ]
+    detail: |-
+      A log-structured merge tree inverts the B-tree's trade. A B-tree updates data in place, which means a seek and a read before every write; an LSM tree appends to a log and a sorted memory buffer, then writes whole sorted files sequentially. Writes become near-constant-cost and hugely parallel.
+
+      The cost shows up as read amplification (a key may be in any of several files) and write amplification (the same row is rewritten each time compaction merges it). Bloom filters fix most of the read cost; compaction strategy decides the rest.
+
+      #### LSM versus B-tree
+
+      | | LSM | B-tree |
+      | --- | --- | --- |
+      | Write path | append, sequential | in-place, random |
+      | Read path | merge several files | one tree descent |
+      | Write amplification | compaction | page splits |
+      | Best at | heavy writes | heavy reads, updates |
+
+      #### How it relates
+
+      - **SSTables** are its on-disk files; **compaction** is the background merge that keeps their number down.
+  - term: Memtable and commitlog
+    short: A write goes to an append-only log for durability and a sorted memory structure for serving, then is acknowledged.
+    see: [ LSM tree, SSTable, Compaction ]
+    detail: |-
+      The commitlog is a sequential append shared by all tables on the node — it exists only for crash recovery, and is never read during normal operation. The memtable is a per-table sorted structure in memory that serves reads of recently written data.
+
+      When the memtable passes a threshold it is flushed to an SSTable and the corresponding commitlog segments can be recycled. A node that crashes replays the commitlog to rebuild memtables, which is why commitlog fsync settings are a durability choice, not a performance knob.
+
+      #### Durability settings
+
+      | `commitlog_sync` | Guarantee |
+      | --- | --- |
+      | `periodic` (default, 10 s) | fast; up to 10 s of writes lost on power failure |
+      | `batch` | fsync before ack; slower, no loss |
+      | `group` | batched fsync, a middle ground |
+
+      #### How it relates
+
+      - They are the in-memory half of the **LSM tree**; the flush produces an **SSTable**.
+  - term: SSTable
+    short: An immutable, sorted file of rows, written once by a flush or a compaction and never modified.
+    see: [ LSM tree, Compaction, Bloom filter ]
+    detail: |-
+      Sorted String Tables hold rows in clustering order along with an index and a bloom filter. Immutability is what makes them cheap to write, trivially safe to read concurrently, and simple to back up — a snapshot is a set of hard links.
+
+      It is also why an update is just a newer cell in a newer file, and a delete is a tombstone rather than an erasure. Nothing is ever changed in place, so the current value of a row is "the newest version across all files that might contain it".
+
+      #### What a read must do
+
+      | Step | Cost |
+      | --- | --- |
+      | Check the memtable | memory |
+      | Ask each SSTable's bloom filter | memory |
+      | Read the partition index of candidates | memory or one seek |
+      | Read and merge the matching rows | one seek each |
+
+      #### How it relates
+
+      - **Compaction** merges them; a **bloom filter** keeps most of them from being touched at all.
+  - term: Compaction
+    short: The background job that merges SSTables, keeps the newest cell for each value and drops expired tombstones.
+    see: [ SSTable, Tombstone, LSM tree ]
+    detail: |-
+      Without compaction, the number of SSTables grows without bound and reads get steadily slower. With it, you pay disk I/O and temporary space in the background in exchange for keeping read cost roughly flat. The strategy you pick is one of the few storage-level choices that genuinely matters.
+
+      Size-tiered is the default and is write-optimised, but can need up to 50% free disk for a large compaction. Leveled is read-optimised and keeps space overhead near 10%, at the price of far more write amplification. Time-window is the correct answer for time series with a TTL, because whole files expire together and are simply deleted.
+
+      #### Strategies
+
+      | Strategy | Best for | Watch out for |
+      | --- | --- | --- |
+      | `SizeTieredCompactionStrategy` | write-heavy | needs lots of free disk |
+      | `LeveledCompactionStrategy` | read-heavy, updates | high write amplification |
+      | `TimeWindowCompactionStrategy` | time series with TTL | wrong window = many files |
+      | `UnifiedCompactionStrategy` (5.0) | a tunable unification | newer, fewer war stories |
+
+      #### How it relates
+
+      - It is what keeps the **LSM tree** readable, and the only thing that actually removes a **tombstone**.
+  - term: Tombstone
+    short: A delete is a write — a marker that suppresses older values until compaction can remove both.
+    see: [ Compaction, gc_grace_seconds, Query-first modelling ]
+    detail: |-
+      Because SSTables are immutable, deleting cannot erase anything. It writes a tombstone, which shadows every older version of that cell. Reads must therefore read the tombstones too, and a partition with many thousands of them becomes slow to read even though it contains almost no live data.
+
+      The classic failure is a queue-shaped table: rows inserted and deleted in the same partition, so a read scans a million tombstones to find three live rows. Cassandra warns at 1,000 tombstones per read and fails the query at 100,000 — limits worth treating as design constraints rather than tuning parameters.
+
+      #### Thresholds
+
+      | Setting | Default |
+      | --- | --- |
+      | `tombstone_warn_threshold` | 1,000 |
+      | `tombstone_failure_threshold` | 100,000 |
+      | `gc_grace_seconds` | 864,000 (10 days) |
+
+      #### How it relates
+
+      - Only **compaction** removes them, and only after **gc_grace_seconds** has passed.
+  - term: gc_grace_seconds
+    short: How long a tombstone is kept so every replica learns about the delete — and the deadline for repair.
+    see: [ Tombstone, Repair, Compaction ]
+    detail: |-
+      A tombstone must outlive the slowest path by which a replica might learn of the delete. If it is collected before a replica that missed it is repaired, that replica still holds the old value, and the next read repair will helpfully propagate the deleted row back to everyone. Deleted data returns from the dead.
+
+      So the rule is operational, not theoretical: full repair must complete on every node within `gc_grace_seconds`. Lowering it to reclaim space without shortening the repair cycle is how resurrection bugs happen.
+
+      #### Values
+
+      | Value | When |
+      | --- | --- |
+      | 10 days (default) | repair runs weekly |
+      | 3 days | repair runs daily, reliably |
+      | 0 | only for TTL-only tables with TWCS and no deletes |
+
+      #### How it relates
+
+      - It is the contract between **tombstone** collection and the **repair** schedule.
+  - term: Query-first modelling
+    short: Design a table per query, duplicate the data, and accept that an unplanned question needs a new table.
+    see: [ Partition key, Denormalization, Materialized view ]
+    detail: |-
+      The method is literally backwards from relational design: list the queries, give each one a table whose partition key is exactly what the query knows and whose clustering key is exactly the order it wants, then write the same fact into all of them.
+
+      This is not a workaround. With no joins and no query planner, the only way a question can be answered in one disk read is if someone arranged the data that way in advance. The second animation is this process, and the limit it runs into.
+
+      #### The checklist, per query
+
+      | Question | Must be |
+      | --- | --- |
+      | What does the caller know? | the partition key |
+      | What order does it want? | the clustering key |
+      | How big can one partition get? | under ~100 MB |
+      | Who keeps the copies in sync? | your code, in a batch |
+
+      #### How it relates
+
+      - It produces **denormalization** by design, and **materialized views** are the engine's partial automation of it.
+  - term: Denormalization
+    short: Storing the same fact in several tables so each query reads exactly one partition.
+    see: [ Query-first modelling, Batch, Materialized view ]
+    detail: |-
+      One order lives in `orders_by_customer`, `orders_by_day_status` and perhaps `orders_by_courier`. Writes multiply, storage multiplies, and in exchange every read is a single-partition lookup. Disk is cheap and predictable latency is not, so the trade is usually right — but it must be deliberate.
+
+      The hard part is keeping copies consistent when a value changes. A status change is a delete in one table and an insert in another, and nothing in the engine checks that you did both.
+
+      #### Costs
+
+      | Aspect | Effect |
+      | --- | --- |
+      | Write volume | × number of tables |
+      | Storage | × number of tables |
+      | Read latency | one partition, predictable |
+      | Consistency between copies | your responsibility |
+
+      #### How it relates
+
+      - A logged **batch** makes the multi-table write atomic, at a real performance cost.
+  - term: Batch
+    short: A grouped set of statements — atomic when logged, but not a transaction and not a bulk-loading tool.
+    see: [ Denormalization, Lightweight transaction, Query-first modelling ]
+    detail: |-
+      A logged batch guarantees that all its statements eventually apply, by writing a batchlog first and replaying it on failure. It gives atomicity, not isolation: other readers can see some statements applied and not others.
+
+      Its intended use is exactly the denormalization problem — update the three tables holding one logical fact together. Its most common misuse is as a bulk loader, where a batch spanning many partitions makes one coordinator responsible for writes across the cluster and is slower than the individual statements it replaced.
+
+      #### Use and misuse
+
+      | Batch of | Verdict |
+      | --- | --- |
+      | The same row in 3 denormalized tables | correct use |
+      | Many rows of one partition | fine, and fast |
+      | 10,000 rows across the cluster | an anti-pattern |
+      | `UNLOGGED` across partitions | faster, no atomicity |
+
+      #### How it relates
+
+      - It is the tool that keeps **denormalized** copies in step.
+  - term: Secondary index
+    short: An index on a non-key column — local to each node, and safe only when the partition key is also known.
+    see: [ Materialized view, Query-first modelling, Partition key ]
+    detail: |-
+      A classic secondary index is stored per node, covering only that node's data. Querying it without a partition key means asking every node, so latency scales with cluster size rather than with the size of the answer. It is acceptable when the query also restricts the partition key, and poor otherwise.
+
+      Cassandra 5.0's Storage-Attached Indexes are a substantial improvement — indexes live beside the SSTables, support multiple columns and numeric ranges, and cost far less to maintain — but the distributed fan-out for an unrestricted query is still there.
+
+      #### When an index is acceptable
+
+      | Case | Verdict |
+      | --- | --- |
+      | `WHERE pk = ? AND indexed_col = ?` | fine |
+      | Low cardinality, no partition key | scans everything |
+      | Very high cardinality (nearly unique) | one row per index entry — pointless |
+      | Frequently updated column | index churn |
+
+      #### How it relates
+
+      - A purpose-built table from **query-first modelling** beats an index for any query that runs often.
+  - term: Materialized view
+    short: An engine-maintained second table with a different primary key — convenient, and historically fragile.
+    see: [ Secondary index, Denormalization, Query-first modelling ]
+    detail: |-
+      A materialized view automates the denormalization: declare a view with a different partition key and the engine writes to it on every base-table write. It removes the risk of your code forgetting a copy.
+
+      It has been marked experimental in Cassandra for years, with known consistency edge cases where a view can drift from the base table and no supported way to repair it short of rebuilding. Many production teams maintain the second table by hand for exactly that reason. Check your version's status before relying on one.
+
+      #### View versus hand-written table
+
+      | | Materialized view | Your own table |
+      | --- | --- | --- |
+      | Kept in sync by | the engine | your code |
+      | Can drift | yes, known issues | only if you have a bug |
+      | Repairable | rebuild only | normal repair |
+      | Write cost | hidden | visible |
+
+      #### How it relates
+
+      - It is the engine's attempt at **denormalization**; the manual version is more work and more predictable.
+  - term: Counter column
+    short: A special column type for distributed increments — commutative, and with rules of its own.
+    see: [ Consistency level, Query-first modelling, Tombstone ]
+    detail: |-
+      Counters exist because read-modify-write is unsafe in an eventually consistent store. `UPDATE … SET views = views + 1` is commutative, so concurrent increments merge rather than clobbering one another.
+
+      The restrictions are strict. A counter table can contain only counter columns besides the primary key, counters cannot have a TTL, and deleting then re-incrementing a counter gives undefined results. Counter writes are also more expensive than normal writes, because they do require a read on the replica.
+
+      #### Rules
+
+      | Rule | Detail |
+      | --- | --- |
+      | Table contents | only counters plus the key |
+      | TTL | not supported |
+      | Delete then reuse | undefined — never do it |
+      | Idempotent? | no — a retried increment counts twice |
+
+      #### How it relates
+
+      - That last row is why counters and retries need care; it is the same hazard idempotency describes.
+  - term: Lightweight transaction
+    short: A compare-and-set via Paxos — linearizable, roughly four round trips, and not a general transaction.
+    see: [ Consistency level, Counter column, Batch ]
+    detail: |-
+      `INSERT … IF NOT EXISTS` and `UPDATE … IF column = ?` run a Paxos round among replicas to agree on one outcome. This is the only way to get linearizability in Cassandra, and it is the right tool for claiming a unique username or reserving a seat.
+
+      It costs about four round trips instead of one, and contention on a single key degrades badly. Accord, the general-purpose transaction protocol being added to Cassandra, aims to improve on this; until it is production-standard, treat LWTs as a scalpel.
+
+      #### Cost and scope
+
+      | Property | Value |
+      | --- | --- |
+      | Round trips | ~4 |
+      | Scope | one partition |
+      | Throughput on one hot key | poor |
+      | Good for | uniqueness, reservations, state machines |
+
+      #### How it relates
+
+      - It is the exception to the tunable **consistency level** dial, which otherwise cannot give linearizability.
+  - term: Partition size
+    short: How much data sits under one partition key — the number that decides whether the cluster is healthy.
+    see: [ Partition key, Clustering key, Compaction ]
+    detail: |-
+      A partition is read, repaired, compacted and streamed as a unit, so an oversized one hurts in every one of those paths. The working guidance is to keep partitions under about 100 MB and 100,000 rows; past that, repairs stall, compactions need enormous scratch space, and a single read can stall a node.
+
+      The fix is almost always bucketing: add a time or shard component to the partition key so one logical series spans many bounded partitions.
+
+      #### Guidance
+
+      | Metric | Target | Danger |
+      | --- | --- | --- |
+      | Partition size | under 100 MB | over 1 GB |
+      | Rows per partition | under 100,000 | millions |
+      | Cells per partition | under 2 billion (hard limit) | — |
+
+      ```sql
+      -- unbounded: one partition grows forever
+      PRIMARY KEY ((sensor_id), reading_ts)
+      -- bounded: one partition per sensor per day
+      PRIMARY KEY ((sensor_id, day), reading_ts)
+      ```
+
+      #### How it relates
+
+      - An oversized partition is usually also a hot one, which is the hot-partition problem in its storage form.
+  - term: Repair
+    short: The scheduled anti-entropy that compares replicas and ships differences, and the deadline tombstones depend on.
+    see: [ gc_grace_seconds, Replication factor, Consistency level ]
+    detail: |-
+      Replicas drift: a node restarts mid-stream, a hint expires, a write is dropped under load. Repair builds Merkle trees per token range, compares them and streams the mismatches. It is routine operational work, not an emergency procedure.
+
+      Full repair is expensive; incremental repair marks already-repaired data so later runs skip it; `-pr` repairs only the primary ranges, so running it on every node covers the cluster once without duplicating work. Tools like Reaper exist because scheduling this reliably by hand is harder than it sounds.
+
+      #### Repair types
+
+      | Command | Use |
+      | --- | --- |
+      | `nodetool repair -pr` | the routine weekly pass |
+      | `nodetool repair --full` | after a long outage |
+      | Incremental | large clusters, frequent runs |
+      | `-dc` scoped | avoid cross-region streaming |
+
+      #### How it relates
+
+      - It must finish within **gc_grace_seconds**, or deleted data can come back.
+commands:
+  heading: Essential CQL & operations
+  tocLabel: CQL
+  note: every CREATE TABLE should be written directly under the query it exists to serve
+  groups:
+    - group: Keyspace and schema
+      items:
+        - code: |-
+            CREATE KEYSPACE iot WITH replication = {
+              'class': 'NetworkTopologyStrategy',
+              'eu-west': 3,                      -- RF per datacentre, not per cluster
+              'us-east': 3
+            };
+          what: "`SimpleStrategy` is for a single-DC laptop. Anything that might ever get a second region starts with `NetworkTopologyStrategy`."
+        - code: |-
+            -- query: "the last N readings for a sensor, newest first"
+            CREATE TABLE readings (
+              sensor_id   text,
+              day         date,                  -- bucket: bounds the partition
+              reading_ts  timestamp,
+              temp        float,
+              humidity    float,
+              PRIMARY KEY ((sensor_id, day), reading_ts)
+            ) WITH CLUSTERING ORDER BY (reading_ts DESC)
+              AND default_time_to_live = 7776000  -- 90 days
+              AND compaction = {'class': 'TimeWindowCompactionStrategy',
+                                'compaction_window_unit': 'DAYS',
+                                'compaction_window_size': 1};
+          what: "TTL plus time-window compaction is the whole time-series recipe: expired data leaves as whole files, with no tombstone scanning."
+        - code: |-
+            -- the same orders, shaped for two different questions
+            CREATE TABLE orders_by_customer (
+              customer_id text, ordered_at timestamp, order_id uuid,
+              total decimal, status text,
+              PRIMARY KEY ((customer_id), ordered_at, order_id)
+            ) WITH CLUSTERING ORDER BY (ordered_at DESC);
+
+            CREATE TABLE orders_by_day_status (
+              day date, status text, ordered_at timestamp, order_id uuid,
+              customer_id text, total decimal,
+              PRIMARY KEY ((day, status), ordered_at, order_id)
+            );
+          what: Two tables, one fact. The duplication is the design — there is no join that could have produced the second view.
+    - group: Reading and writing
+      items:
+        - code: |-
+            -- good: the partition key is fully specified, the range is on a clustering column
+            SELECT * FROM readings
+             WHERE sensor_id = 's-77' AND day = '2026-12-01'
+               AND reading_ts > '2026-12-01 09:00'
+             LIMIT 100;
+
+            -- bad: no partition key. Asks every node, and gets slower every week.
+            SELECT * FROM readings WHERE temp > 30 ALLOW FILTERING;
+          what: "`ALLOW FILTERING` is the database asking you to confirm a full scan. Treat seeing it in a code review as a design bug."
+        - code: |-
+            -- keep the denormalized copies in step, atomically
+            BEGIN BATCH
+              INSERT INTO orders_by_customer   (customer_id, ordered_at, order_id, total, status)
+                VALUES ('c-12', '2026-12-01 10:40', 4f1e…, 42.00, 'pending');
+              INSERT INTO orders_by_day_status (day, status, ordered_at, order_id, customer_id, total)
+                VALUES ('2026-12-01', 'pending', '2026-12-01 10:40', 4f1e…, 'c-12', 42.00);
+            APPLY BATCH;
+          what: Atomic, not isolated, and only worth it for the same logical row. A batch spanning thousands of partitions is slower than the statements alone.
+        - code: |-
+            -- the one linearizable operation available: compare-and-set via Paxos
+            INSERT INTO usernames (name, user_id) VALUES ('ada', 7a1c…) IF NOT EXISTS;
+
+            UPDATE orders SET status = 'shipped'
+             WHERE order_id = 4f1e… IF status = 'pending';
+          what: About four round trips instead of one. Correct for a uniqueness claim, ruinous in a hot loop.
+    - group: C# driver
+      items:
+        - lang: csharp
+          code: |-
+            var cluster = Cluster.Builder()
+                .AddContactPoints("c1.internal", "c2.internal")
+                .WithLoadBalancingPolicy(new TokenAwarePolicy(
+                    new DCAwareRoundRobinPolicy("eu-west")))   // send to a replica, not a random node
+                .WithQueryOptions(new QueryOptions()
+                    .SetConsistencyLevel(ConsistencyLevel.LocalQuorum))
+                .Build();
+
+            var session = await cluster.ConnectAsync("iot");
+
+            // prepare once, reuse forever: the driver then knows the token and routes directly
+            var insert = await session.PrepareAsync(
+                "INSERT INTO readings (sensor_id, day, reading_ts, temp) VALUES (?, ?, ?, ?)");
+
+            await session.ExecuteAsync(insert.Bind("s-77", day, ts, 21.4f));
+          what: "Token-aware routing on a prepared statement removes one network hop from every request: the coordinator is already a replica."
+        - lang: csharp
+          code: |-
+            // paging is the only safe way to read a lot: never materialise a big partition
+            var stmt = new SimpleStatement(
+                "SELECT * FROM readings WHERE sensor_id = ? AND day = ?", "s-77", day)
+                .SetPageSize(500)
+                .SetConsistencyLevel(ConsistencyLevel.LocalOne);
+
+            await foreach (var row in (await session.ExecuteAsync(stmt)))
+                Handle(row.GetValue<float>("temp"));
+          what: The driver fetches pages transparently. Without a page size, one query can try to return a 100 MB partition into your heap.
+    - group: Python driver
+      items:
+        - lang: python
+          code: |-
+            cluster = Cluster(
+                ["c1.internal", "c2.internal"],
+                load_balancing_policy=TokenAwarePolicy(DCAwareRoundRobinPolicy("eu-west")),
+                execution_profiles={
+                    EXEC_PROFILE_DEFAULT: ExecutionProfile(
+                        consistency_level=ConsistencyLevel.LOCAL_QUORUM)},
+            )
+            session = cluster.connect("iot")
+
+            insert = session.prepare(
+                "INSERT INTO readings (sensor_id, day, reading_ts, temp) VALUES (?, ?, ?, ?)")
+            session.execute(insert, ("s-77", day, ts, 21.4))
+          what: Same two settings that matter everywhere — a token-aware policy and a `LOCAL_` consistency level.
+        - lang: python
+          code: |-
+            # concurrent writes beat batches for bulk loading, by a wide margin
+            from cassandra.concurrent import execute_concurrent_with_args
+
+            rows = [(s, day, ts, t) for s, ts, t in readings]
+            execute_concurrent_with_args(session, insert, rows, concurrency=64)
+          what: Spreads the load over every replica instead of making one coordinator responsible for all of it, which is what an unlogged cross-partition batch does.
+    - group: Operations
+      items:
+        - code: |-
+            nodetool status                       # UN = up/normal; check ownership is even
+            nodetool tablestats iot.readings      # partition size: max, mean, tombstones per read
+            nodetool tpstats                      # dropped mutations = the cluster is overloaded
+            nodetool compactionstats              # pending compactions should return to zero
+          what: "`tablestats` is where a bad partition key confesses: a max partition size far above the mean is a hot partition waiting to page someone."
+        - code: |-
+            # the repair cycle that gc_grace_seconds depends on
+            nodetool repair -pr iot               # primary ranges only; run on EVERY node
+            # must complete cluster-wide within gc_grace_seconds (default 10 days)
+
+            # verify there is no drift before lowering gc_grace_seconds
+            nodetool tablestats iot.readings | grep -i tombstone
+          what: Missing the repair window is how deleted rows come back. Alert on the time since the last successful repair, not just on failures.
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - Write throughput scales close to linearly with nodes, and writes never seek.
+      - No leader and no single point of failure — every node can coordinate any request.
+      - Multi-region active-active replication is a keyspace setting, not a project.
+      - Predictable single-digit-millisecond reads when the query matches the partition key.
+      - Consistency is tunable per statement, so you pay for recency only where it matters.
+      - Adding capacity moves only a fraction of the data and needs no downtime.
+  bad:
+    heading: Cons
+    items:
+      - No joins, no ad-hoc queries, no aggregates — an unplanned question costs a new table and a backfill.
+      - The same fact is stored several times and your code owns keeping the copies in step.
+      - A bad partition key is extremely hard to change once data is in it.
+      - Deletes are writes; tombstones and `gc_grace_seconds` are real operational concerns.
+      - Compaction and repair are ongoing work that must be scheduled and watched.
+      - Transactions are limited to one partition via Paxos, at roughly four round trips.
+useCases:
+  - title: Sensor and telemetry ingestion
+    body: Millions of readings a second from devices that never update anything. Partition by `(sensor_id, day)`, cluster by timestamp descending, add a TTL and time-window compaction — expired data leaves as whole files, with no tombstone scanning at all.
+  - title: Message and event history
+    body: A chat or activity feed where the only question is "the last N items for this conversation". The partition is the conversation, the clustering key is the timestamp, and a page of history is one sequential read regardless of how many years exist.
+  - title: A global user profile store
+    body: Reads from every continent with no tolerance for cross-ocean latency. RF 3 in each region and `LOCAL_QUORUM` keeps every read inside its own datacentre, and a region failure drops capacity rather than availability.
+  - title: Order and shipment tracking at scale
+    body: High write volume with a handful of well-known read paths — by customer, by day and status, by courier. Each gets a table, writes go out in a logged batch, and every screen reads one partition.
+  - title: Audit and compliance logs
+    body: Append-only, never updated, queried by subject and time range, retained for years. The LSM write path is close to ideal, and nothing in the workload needs the features that were given up.
+when:
+  note: can you list every query you will ever run? if not, this is the wrong database
+  good:
+    heading: Use it when…
+    items:
+      - Write volume exceeds what one machine or one sharded primary can take.
+      - The access patterns are known, stable, and all start from a known key.
+      - You need active-active across regions with local-latency reads.
+      - The workload is append-heavy — events, telemetry, logs, messages.
+      - Availability during node and region failures matters more than ad-hoc querying.
+  bad:
+    heading: Avoid it when…
+    items:
+      - You need joins, aggregates or exploratory queries. Use **PostgreSQL**, or a warehouse for analytics.
+      - Transactions must span rows or tables. Use **a relational database**, or Accord when it is production-standard.
+      - The queries are not known yet and the product is still finding its shape. Use **PostgreSQL** and migrate later if volume demands it.
+      - The whole dataset fits comfortably on one server. Use **PostgreSQL**; the operational cost here buys nothing.
+      - You want a flexible document model with secondary indexes. Use **a document database**.
+gotchas:
+  items:
+    - mistake: An unbounded partition key
+      why: "`PRIMARY KEY ((sensor_id), ts)` grows forever. At a reading a second a partition passes 100 MB in weeks, and then repairs stall, compactions need huge scratch space and a single read can stall a node."
+      fix: bucket the partition key by time or by a shard number — `((sensor_id, day), ts)` — so every partition is bounded by construction. Choose the bucket so partitions stay under about 100 MB.
+    - mistake: Using the table as a queue
+      why: Inserting and deleting rows in the same partition leaves a tombstone per deleted row. A read then scans a million tombstones to return three live rows, and eventually trips the 100,000-tombstone failure threshold.
+      fix: use a real queue or log — Kafka, SQS, a broker. If it must stay here, use a TTL with time-window compaction so data expires as whole files rather than as tombstones.
+    - mistake: "`ALLOW FILTERING` in production code"
+      why: It silently converts a query into a full cluster scan. It is fast on a developer's 10,000-row table and ruinous on a billion-row cluster, so it passes review and fails at scale.
+      fix: ban it in review. Add the table the query needs, or push the question to an analytics engine over the same data.
+    - mistake: Lowering `gc_grace_seconds` without checking the repair cycle
+      why: If a tombstone is collected before a replica that missed the delete has been repaired, that replica still holds the old value — and read repair propagates the deleted row back to the others.
+      fix: measure how long a full repair actually takes cluster-wide, set `gc_grace_seconds` comfortably above it, and alert on repairs that have not completed.
+    - mistake: Batching thousands of rows across partitions
+      why: A logged batch makes one coordinator responsible for every statement in it. A large multi-partition batch is slower than the individual writes, and it builds a batchlog backlog that can destabilise the node.
+      fix: use batches only for the same logical row in several denormalized tables. For bulk loading, run concurrent prepared statements, which spread across all replicas.
+    - mistake: Reaching for a secondary index instead of a table
+      why: A query on an index without a partition key is sent to every node, so latency scales with cluster size and gets worse with every node you add to fix it.
+      fix: add a purpose-built table for any query that runs often. Keep indexes for rare queries that also restrict the partition key, and prefer SAI on Cassandra 5.0.
+    - mistake: Treating consistency level as a cluster-wide setting
+      why: Defaulting everything to `QUORUM` in a two-region cluster puts a cross-ocean round trip on every request, and defaulting everything to `ONE` makes stale reads reach the one place that needed recency.
+      fix: set `LOCAL_QUORUM` as the default and choose per statement. Write the level next to the query so the choice is visible.
+    - mistake: Retrying a counter update
+      why: Counter increments are not idempotent. A timed-out write that actually succeeded, plus a retry, counts twice — and there is no key to deduplicate on.
+      fix: do not retry counter writes blindly. Where the count must be exact, record events as rows and aggregate, rather than incrementing a counter in place.
+alternatives:
+  columns:
+    - Store
+    - Best for
+    - Complexity
+    - Cost / license
+    - Key difference vs Cassandra-style stores
+  rows:
+    - self: true
+      cells:
+        - "**Cassandra / ScyllaDB**"
+        - huge write volume, known queries, multi-region
+        - High
+        - Apache 2.0; Scylla AGPL plus a cloud offering
+        - —
+    - cells:
+        - "**HBase**"
+        - Hadoop ecosystems, range scans
+        - Very high
+        - Apache 2.0, needs HDFS and ZooKeeper
+        - Range-partitioned with a master, so scans work but regions must be split
+    - cells:
+        - "**Google Cloud Bigtable**"
+        - the same model, fully managed
+        - Low to run
+        - usage-based, no free tier
+        - No operations at all, and no control over compaction or repair
+    - cells:
+        - "**DynamoDB**"
+        - key-value and document workloads on AWS
+        - Low to run
+        - per-request or provisioned
+        - Same partition-key discipline, managed, with its own hot-partition limits
+    - cells:
+        - "**PostgreSQL (partitioned)**"
+        - anything that fits on one primary
+        - Low
+        - free
+        - Joins, transactions and ad-hoc queries; one writer, so writes cap out
+    - cells:
+        - "**ClickHouse**"
+        - analytics and aggregates over events
+        - Medium
+        - Apache 2.0
+        - Columnar and built for scans — the opposite read pattern
+    - cells:
+        - "**MongoDB**"
+        - flexible documents, varied queries
+        - Medium
+        - SSPL, or Atlas
+        - Secondary indexes and ad-hoc queries, with lower write ceilings
+  notes:
+    - "**Pick ScyllaDB** when you want the Cassandra model with substantially better throughput per node and no JVM tuning."
+    - "**Pick Bigtable** when the model fits but you do not want to own compaction, repair and ring operations."
+    - "**Pick PostgreSQL** unless write volume genuinely exceeds one primary — it is the right default, and it stays the right default much longer than people expect."
+    - "**Pick ClickHouse** for the dashboard, and keep the wide-column store for the writes; they are complements, not competitors."
+    - "**Pick DynamoDB** on AWS when the access patterns are just as fixed but you would rather buy the operations."
+resources:
+  - url: https://cassandra.apache.org/doc/latest/
+    title: Apache Cassandra documentation
+    why: the authoritative reference for CQL, compaction strategies and the operational commands.
+  - url: https://www.datastax.com/learn/data-modeling-by-example
+    title: DataStax — Cassandra data modelling by example
+    why: query-first modelling worked through on real schemas, which is the skill this store actually demands.
+  - url: https://docs.scylladb.com/stable/
+    title: ScyllaDB documentation
+    why: a drop-in-compatible implementation, and the clearest writing anywhere on the storage engine internals.
+  - url: https://static.googleusercontent.com/media/research.google.com/en//archive/bigtable-osdi06.pdf
+    title: Bigtable — A Distributed Storage System for Structured Data
+    why: the 2006 paper the whole category descends from, and still the clearest statement of the model.
+  - url: https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf
+    title: Dynamo — Amazon's Highly Available Key-value Store
+    why: the other half of Cassandra's parentage — the ring, the quorums and the hinted handoff.
+  - url: https://cassandra.apache.org/_/blog/Apache-Cassandra-5.0-Announcement.html
+    title: Apache Cassandra 5.0 announcement
+    why: what changed with Storage-Attached Indexes, unified compaction and vector search.

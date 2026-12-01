@@ -1,0 +1,785 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Eventual consistency · Tech cheatsheets</title>
+<meta name="description" content="Eventual consistency cheatsheet: the consistency spectrum, replication lag, session guarantees, quorums, conflict resolution with LWW and CRDTs, and how to size the convergence window.">
+<meta name="aliases" content="Eventual consistency, eventually consistent, replication lag, read-your-writes, monotonic reads, session consistency, bounded staleness, tunable consistency, quorum reads, read repair, last-write-wins, CRDT, PACELC">
+<meta name="related" content="wide-column-database, key-value-document-database, fan-out, hot-partitions, cqrs">
+<meta name="keywords" content="eventual consistency, replication, distributed systems, CAP theorem, quorum, conflict resolution, CRDT, consistency models, NoSQL, replication lag">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&family=Kalam:wght@400;700&family=Work+Sans:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="../assets/notebook.css?v=94ab1103">
+<script src="../assets/site.js?v=ebce4bd2" defer></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.js" defer></script>
+</head>
+<body data-root="..">
+<div class="layout">
+  <nav class="toc" aria-label="Sections">
+    <a href="#overview">Overview</a>
+    <a href="#architecture">Architecture</a>
+    <a href="#how-it-works">How it works</a>
+    <a href="#concepts">Key concepts</a>
+    <a href="#commands">Patterns</a>
+    <a href="#pros-cons">Pros &amp; cons</a>
+    <a href="#use-cases">Use cases</a>
+    <a href="#when">When to use</a>
+    <a href="#gotchas">Gotchas</a>
+    <a href="#alternatives">Alternatives</a>
+    <a href="#resources">Resources</a>
+    <a href="#related">Related</a>
+  </nav>
+
+  <main>
+    <header class="hero" id="overview">
+      <h1>Eventual consistency</h1>
+      <p class="tagline">Every replica agrees in the end. The bugs all live in the word <em>end</em>.</p>
+      <span class="meta">As of Dec 2026 · models as defined by Cosmos DB, DynamoDB, Cassandra 5.0 and PostgreSQL replication</span>
+      <p>A single database on a single machine has one copy of the truth, and every reader sees the same thing. The moment you keep more than one copy — for durability, for read capacity, for a second region — the copies can disagree, and you have to decide what a reader is allowed to see while they do.</p>
+      <p><b>Eventual consistency</b> is the weakest useful answer: if writes stop, all replicas converge to the same value. Nothing is promised about when, about what you see before then, or about the order in which updates appear. In exchange, a write is acknowledged as soon as one replica has it, reads can be served by the nearest copy, and the system stays available when the network between regions does not.</p>
+      <p>The practical work is almost never choosing eventual consistency in the abstract. It is deciding, per operation, how much staleness is tolerable; adding <b>session guarantees</b> so a user at least sees their own writes; and picking a <b>conflict resolution</b> rule <em>before</em> two replicas accept conflicting writes — because the default rule, last-write-wins, resolves conflicts by silently throwing data away.</p>
+      <p class="meta">This page is about replica convergence. Transaction isolation levels (read committed, repeatable read, serializable) are a different axis: they govern concurrent transactions on one copy of the data, not agreement between copies.</p>
+    </header>
+
+    <section id="architecture">
+      <h2>Architecture / mental model</h2>
+      <div class="diagram">
+        <svg viewBox="0 0 800 360" role="img" aria-label="The consistency spectrum from linearizable to eventual, and the asynchronous replication that produces it">
+          <defs>
+            <marker id="ec-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+          </defs>
+          <text x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">consistency is a dial, not a switch &mdash; and every notch left costs latency</text>
+
+          <rect x="20" y="36" width="148" height="92" rx="8" fill="#f9e3df" stroke="#e6b3ad" stroke-width="1.5"/>
+          <text x="94" y="58" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">linearizable</text>
+          <text x="94" y="78" font-size="9.5" text-anchor="middle" fill="#5f6f66">one copy, one timeline</text>
+          <text x="94" y="94" font-size="9.5" text-anchor="middle" fill="#5f6f66">cross-region write: 100 ms+</text>
+          <text x="94" y="114" font-size="9.5" text-anchor="middle" fill="#c53b3b">unavailable during a partition</text>
+
+          <rect x="176" y="36" width="148" height="92" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="250" y="58" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">bounded staleness</text>
+          <text x="250" y="78" font-size="9.5" text-anchor="middle" fill="#5f6f66">at most K versions</text>
+          <text x="250" y="94" font-size="9.5" text-anchor="middle" fill="#5f6f66">or T seconds behind</text>
+          <text x="250" y="114" font-size="9.5" text-anchor="middle" fill="#5f6f66">staleness you can reason about</text>
+
+          <rect x="332" y="36" width="148" height="92" rx="8" fill="#e3eedc" stroke="#2f6b3f" stroke-width="2"/>
+          <text x="406" y="58" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">session</text>
+          <text x="406" y="78" font-size="9.5" text-anchor="middle" fill="#5f6f66">read-your-writes</text>
+          <text x="406" y="94" font-size="9.5" text-anchor="middle" fill="#5f6f66">monotonic reads</text>
+          <text x="406" y="114" font-size="9.5" text-anchor="middle" fill="#2f6b3f">the usual sweet spot</text>
+
+          <rect x="488" y="36" width="148" height="92" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="562" y="58" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">consistent prefix</text>
+          <text x="562" y="78" font-size="9.5" text-anchor="middle" fill="#5f6f66">writes seen in order</text>
+          <text x="562" y="94" font-size="9.5" text-anchor="middle" fill="#5f6f66">never a gap in the middle</text>
+          <text x="562" y="114" font-size="9.5" text-anchor="middle" fill="#5f6f66">no reordering surprises</text>
+
+          <rect x="644" y="36" width="136" height="92" rx="8" fill="#fbf3c4" stroke="#d9c25a" stroke-width="2"/>
+          <text x="712" y="58" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">eventual</text>
+          <text x="712" y="78" font-size="9.5" text-anchor="middle" fill="#5f6f66">converges, one day</text>
+          <text x="712" y="94" font-size="9.5" text-anchor="middle" fill="#5f6f66">cheapest, fastest</text>
+          <text x="712" y="114" font-size="9.5" text-anchor="middle" fill="#5f6f66">no ordering promised</text>
+
+          <line x1="20" y1="142" x2="770" y2="142" stroke="#a9b5a6" stroke-width="1.5" marker-end="url(#ec-arr)"/>
+          <text x="26" y="158" font-size="10" fill="#5f6f66">strongest &middot; slowest &middot; least available</text>
+          <text x="774" y="158" font-size="10" text-anchor="end" fill="#5f6f66">weakest &middot; fastest &middot; most available</text>
+
+          <rect x="20" y="178" width="760" height="122" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="400" y="200" font-size="12" text-anchor="middle" fill="#23362e" font-weight="700">what actually produces it: the acknowledgement does not wait for the replicas</text>
+
+          <rect x="44" y="218" width="150" height="62" rx="6" fill="#e8ece2" stroke="#a9b5a6"/>
+          <text x="119" y="240" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="600">writer</text>
+          <text x="119" y="260" font-size="9.5" text-anchor="middle" fill="#2f6b3f">acked in 4 ms</text>
+
+          <rect x="244" y="218" width="150" height="62" rx="6" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+          <text x="319" y="240" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="600">leader / coordinator</text>
+          <text x="319" y="260" font-size="9.5" text-anchor="middle" fill="#5f6f66">durable here, now</text>
+
+          <rect x="444" y="206" width="150" height="40" rx="6" fill="#e8ece2" stroke="#a9b5a6"/>
+          <text x="519" y="230" font-size="9.5" text-anchor="middle" fill="#5f6f66">replica A &mdash; 20 ms behind</text>
+
+          <rect x="444" y="254" width="150" height="40" rx="6" fill="#f9e3df" stroke="#e6b3ad"/>
+          <text x="519" y="278" font-size="9.5" text-anchor="middle" fill="#c53b3b">replica B &mdash; 900 ms behind</text>
+
+          <line x1="196" y1="249" x2="240" y2="249" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#ec-arr)"/>
+          <line x1="396" y1="240" x2="440" y2="228" stroke="#5f6f66" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ec-arr)"/>
+          <line x1="396" y1="258" x2="440" y2="272" stroke="#5f6f66" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ec-arr)"/>
+
+          <rect x="628" y="218" width="132" height="62" rx="6" fill="#fbf3c4" stroke="#d9c25a"/>
+          <text x="694" y="240" font-size="10" text-anchor="middle" fill="#23362e" font-weight="600">reader</text>
+          <text x="694" y="258" font-size="9" text-anchor="middle" fill="#5f6f66">sees whichever it hits</text>
+          <line x1="598" y1="226" x2="624" y2="238" stroke="#5f6f66" stroke-width="1.2" marker-end="url(#ec-arr)"/>
+          <line x1="598" y1="272" x2="624" y2="262" stroke="#5f6f66" stroke-width="1.2" marker-end="url(#ec-arr)"/>
+
+          <text class="hand" x="20" y="324" font-size="16" fill="#c53b3b">&ldquo;eventually&rdquo; is a duration you must measure, not a promise you can rely on</text>
+          <text x="20" y="348" font-size="10.5" fill="#5f6f66">Most production bugs live in the convergence window &mdash; the few hundred milliseconds where two replicas disagree and a user is looking at one of them.</text>
+        </svg>
+      </div>
+      <p class="caption">The acknowledgement that does not wait for the replicas is the whole mechanism — everything else on this page is a consequence of it.</p>
+    </section>
+
+    <section id="how-it-works">
+      <h2>How it works</h2>
+      <p>The first animation is the problem in one page load. The second is what happens when two replicas accept writes at the same time and then have to agree.</p>
+      <span class="note" style="margin:-6px 0 14px">"eventually" is a p99 you can measure — go and measure it</span>
+      <div class="anim" id="anim-stale">
+        <h3>1 · A write, an acknowledgement, and a read that misses it</h3>
+        <div class="stage">
+          <svg viewBox="0 0 800 330" role="img" aria-label="A write acknowledged by the leader, a read served by a lagging replica returning a stale value, and the replicas converging">
+            <defs>
+              <marker id="es-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+            </defs>
+            <text id="es-phase" x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">Ada edits her display name, then reloads the page</text>
+
+            <rect id="es-cli" x="20" y="52" width="158" height="88" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="99" y="76" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">Ada's browser</text>
+            <text id="es-clit" x="99" y="98" font-size="10" text-anchor="middle" fill="#5f6f66">about to save a change</text>
+            <text id="es-clit2" x="99" y="118" font-size="10" text-anchor="middle" fill="#5f6f66">&nbsp;</text>
+
+            <rect id="es-leader" x="246" y="52" width="176" height="88" rx="8" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+            <text x="334" y="76" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">leader</text>
+            <text id="es-lv" x="334" y="100" font-size="10.5" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">name = Grace  (v1)</text>
+            <text id="es-lt" x="334" y="120" font-size="10" text-anchor="middle" fill="#5f6f66">accepting writes</text>
+
+            <rect id="es-f1" x="498" y="44" width="282" height="46" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="520" y="62" font-size="10.5" fill="#23362e" font-weight="700">replica A</text>
+            <text id="es-f1v" x="770" y="62" font-size="10.5" text-anchor="end" fill="#5f6f66" font-family="Fira Code, monospace">name = Grace  (v1)</text>
+            <text id="es-f1t" x="520" y="80" font-size="9.5" fill="#5f6f66">same datacentre &middot; lag 20 ms</text>
+
+            <rect id="es-f2" x="498" y="100" width="282" height="46" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="520" y="118" font-size="10.5" fill="#23362e" font-weight="700">replica B</text>
+            <text id="es-f2v" x="770" y="118" font-size="10.5" text-anchor="end" fill="#5f6f66" font-family="Fira Code, monospace">name = Grace  (v1)</text>
+            <text id="es-f2t" x="520" y="136" font-size="9.5" fill="#5f6f66">another region &middot; lag 900 ms</text>
+
+            <g id="es-w" class="hidden">
+              <rect x="186" y="62" width="54" height="26" rx="5" fill="#fbf3c4" stroke="#d9c25a"/>
+              <text x="213" y="79" font-size="9.5" text-anchor="middle" fill="#23362e" font-family="Fira Code, monospace">v2</text>
+            </g>
+
+            <line id="es-rep1" class="hidden" x1="428" y1="80" x2="492" y2="68" stroke="#2f6b3f" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#es-arr)"/>
+            <line id="es-rep2" class="hidden" x1="428" y1="112" x2="492" y2="122" stroke="#5f6f66" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#es-arr)"/>
+
+            <rect id="es-panel" x="20" y="164" width="760" height="86" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="400" y="186" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">the convergence window</text>
+            <text id="es-t1" x="40" y="210" font-size="10.5" fill="#5f6f66">t = 0 ms &mdash; nothing has happened yet</text>
+            <text id="es-t2" x="40" y="230" font-size="10.5" fill="#5f6f66">&nbsp;</text>
+            <text id="es-t3" x="40" y="244" font-size="9.5" fill="#5f6f66">&nbsp;</text>
+
+            <rect id="es-verd" x="20" y="266" width="760" height="44" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="es-v" x="400" y="292" font-size="12.5" text-anchor="middle" fill="#23362e" font-weight="700">three copies, all agreeing &mdash; for now</text>
+          </svg>
+        </div>
+        <div class="controls"></div>
+        <div class="narration"></div>
+      </div>
+      <div class="anim" id="anim-conflict">
+        <h3>2 · Two writers, one key, and the rule that decides</h3>
+        <div class="stage">
+          <svg viewBox="0 0 800 340" role="img" aria-label="Two concurrent writes during a partition, resolved by last-write-wins and by a CRDT merge">
+            <defs>
+              <marker id="ex-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+            </defs>
+            <text id="ex-phase" x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">one shopping cart, two replicas, no connection between them</text>
+
+            <rect id="ex-a" x="20" y="48" width="300" height="104" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="170" y="72" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">replica A &mdash; Dublin</text>
+            <text id="ex-av" x="170" y="98" font-size="10.5" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">cart:9 = { }</text>
+            <text id="ex-at" x="170" y="120" font-size="10" text-anchor="middle" fill="#5f6f66">&nbsp;</text>
+            <text id="ex-ats" x="170" y="140" font-size="9.5" text-anchor="middle" fill="#5f6f66">&nbsp;</text>
+
+            <rect id="ex-split" x="336" y="48" width="128" height="104" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5" stroke-dasharray="5 3"/>
+            <text x="400" y="72" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">link</text>
+            <text id="ex-st" x="400" y="98" font-size="10.5" text-anchor="middle" fill="#2f6b3f">healthy</text>
+            <text id="ex-st2" x="400" y="120" font-size="9.5" text-anchor="middle" fill="#5f6f66">replication flowing</text>
+
+            <rect id="ex-b" x="480" y="48" width="300" height="104" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="630" y="72" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">replica B &mdash; Sydney</text>
+            <text id="ex-bv" x="630" y="98" font-size="10.5" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">cart:9 = { }</text>
+            <text id="ex-bt" x="630" y="120" font-size="10" text-anchor="middle" fill="#5f6f66">&nbsp;</text>
+            <text id="ex-bts" x="630" y="140" font-size="9.5" text-anchor="middle" fill="#5f6f66">&nbsp;</text>
+
+            <rect id="ex-res" x="20" y="170" width="760" height="100" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="ex-rest" x="400" y="192" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">when the link comes back, something has to decide</text>
+
+            <rect id="ex-lww" x="44" y="204" width="340" height="52" rx="6" fill="#fbfcf8" stroke="#a9b5a6"/>
+            <text x="214" y="224" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="600">last-write-wins</text>
+            <text id="ex-lwwv" x="214" y="244" font-size="10" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&mdash;</text>
+
+            <rect id="ex-crdt" x="416" y="204" width="340" height="52" rx="6" fill="#fbfcf8" stroke="#a9b5a6"/>
+            <text x="586" y="224" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="600">CRDT merge (OR-Set)</text>
+            <text id="ex-crdtv" x="586" y="244" font-size="10" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&mdash;</text>
+
+            <rect id="ex-verd" x="20" y="286" width="760" height="44" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="ex-v" x="400" y="312" font-size="12.5" text-anchor="middle" fill="#23362e" font-weight="700">both replicas hold the same empty cart</text>
+          </svg>
+        </div>
+        <div class="controls"></div>
+        <div class="narration"></div>
+      </div>
+    </section>
+
+    <section id="concepts">
+      <h2>Key concepts</h2>
+      <div class="terms">
+        <div class="term"><b>Convergence</b><span>The guarantee that if writes stop, every replica ends up holding the same value.</span><template class="term-detail" data-see="Replication lag, Anti-entropy, Conflict resolution">
+        <p>The entire formal promise of eventual consistency, and it is weaker than it sounds. It says nothing about how long convergence takes, what a reader sees before it happens, or whether the converged value is the one anybody wanted. "If no new updates are made to a given item, eventually all accesses will return the last updated value" — with no bound on <em>eventually</em> and no definition of <em>last</em> when two writes are concurrent.</p>
+        <p>Convergence is also not automatic. It needs a background mechanism — read repair, hinted handoff, Merkle-tree comparison — or a replica that missed an update keeps serving the old value indefinitely.</p>
+        <h4>What convergence does and does not give you</h4>
+        <table><tr><th>Question</th><th>Answer</th></tr>
+        <tr><td>Will replicas agree eventually?</td><td>yes, if the repair machinery runs</td></tr>
+        <tr><td>How long?</td><td>unbounded in theory; measurable in practice</td></tr>
+        <tr><td>Which value wins?</td><td>whatever the conflict rule says</td></tr>
+        <tr><td>Will a reader see intermediate states?</td><td>yes, and in any order</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The time to converge is the <b>replication lag</b>; the rule that picks the surviving value is <b>conflict resolution</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Replication lag</b><span>How far behind the leader a replica is, measured in time or in versions.</span><template class="term-detail" data-see="Convergence, Bounded staleness, Read-your-writes">
+        <p>The number that turns an abstract consistency model into an operational one. Lag is usually reported both ways: in bytes or versions outstanding, and in seconds — the latter being what actually matters to a user staring at a stale page.</p>
+        <p>Lag is not stable. It is near zero most of the time and then spikes: a bulk import, an index rebuild, a GC pause, a cross-region link under load, a replica restoring after restart. Alert on the p99 and on the maximum, never on the mean, which hides exactly the spikes that cause the complaints.</p>
+        <h4>Typical lag</h4>
+        <table><tr><th>Setup</th><th>Normal</th><th>Under stress</th></tr>
+        <tr><td>Same-rack async replica</td><td>under 5 ms</td><td>tens of ms</td></tr>
+        <tr><td>Same-region read replica</td><td>10–50 ms</td><td>seconds</td></tr>
+        <tr><td>Cross-region</td><td>70–200 ms</td><td>minutes during a backlog</td></tr>
+        <tr><td>Replica rebuilding</td><td>—</td><td>hours</td></tr></table>
+        <pre class="language-sql"><code class="language-sql">-- PostgreSQL, on the replica
+SELECT now() - pg_last_xact_replay_timestamp() AS lag;</code></pre><h4>How it relates</h4>
+        <ul>
+        <li>Lag is the width of the window in which <b>read-your-writes</b> can be violated; <b>bounded staleness</b> is a contract that caps it.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Strong consistency</b><span>Reads always reflect the most recent acknowledged write, as if there were one copy.</span><template class="term-detail" data-see="Linearizability, Quorum, CAP and PACELC">
+        <p>The model everybody assumes by default, because it is what a single database gives you for free. Every read returns the value of the latest completed write, so no client ever sees the past.</p>
+        <p>Making it true across replicas costs a round trip: the write must reach a majority before it is acknowledged, or the read must consult a majority, or both. Across regions that is tens to hundreds of milliseconds added to every operation — and during a partition, the side without a majority must refuse service rather than serve a possibly stale answer.</p>
+        <h4>What it costs</h4>
+        <table><tr><th>Deployment</th><th>Added write latency</th></tr>
+        <tr><td>Majority within one AZ</td><td>~1 ms</td></tr>
+        <tr><td>Majority across AZs in a region</td><td>2–5 ms</td></tr>
+        <tr><td>Majority across regions</td><td>60–200 ms</td></tr>
+        <tr><td>Global (Spanner-style, TrueTime)</td><td>~10 ms commit wait</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li><b>Linearizability</b> is the strictest form; a <b>quorum</b> with R + W greater than N is the usual way to approximate it in a replicated store.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Linearizability</b><span>Every operation appears to take effect instantaneously at some point between its call and its return.</span><template class="term-detail" data-see="Strong consistency, Consistent prefix, CAP and PACELC">
+        <p>The precise version of "behaves like a single copy". It is a <em>recency</em> guarantee on single objects: once a write returns, every later read anywhere must see it or something newer. Note what it is not — it says nothing about multi-object transactions, which is serializability's job. A system can be linearizable and still have no transactions at all.</p>
+        <p>It is the guarantee that compare-and-set, distributed locks and uniqueness constraints depend on. If you need "only one of these may succeed", you need linearizability on that object and nothing weaker will do.</p>
+        <h4>Where you actually need it</h4>
+        <table><tr><th>Operation</th><th>Needs linearizability?</th></tr>
+        <tr><td>Leader election, locks</td><td>yes</td></tr>
+        <tr><td>Unique username claim</td><td>yes</td></tr>
+        <tr><td>Balance check before a debit</td><td>yes</td></tr>
+        <tr><td>Timeline, feed, search results</td><td>no</td></tr>
+        <tr><td>View counts, presence, telemetry</td><td>no</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the strong end of the spectrum that eventual consistency sits at the other end of; CAP's "C" is exactly this.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Session guarantees</b><span>Per-client promises — read-your-writes, monotonic reads, monotonic writes, consistent prefix — that make eventual consistency survivable.</span><template class="term-detail" data-see="Read-your-writes, Monotonic reads, Consistent prefix">
+        <p>The middle of the spectrum, and where most production systems should sit. Instead of making all replicas agree, you make one client's view of the system self-consistent: it never sees its own writes disappear and never sees time run backwards. Other clients may still see older data, which is almost always fine.</p>
+        <p>Implementations are cheap. Either pin a session to one replica, or carry a version token (a Cosmos DB session token, a Cassandra timestamp, a PostgreSQL LSN) with each request and have the replica wait until it has caught up to that version before answering.</p>
+        <h4>The four guarantees</h4>
+        <table><tr><th>Guarantee</th><th>Promise</th></tr>
+        <tr><td>Read-your-writes</td><td>you see your own updates</td></tr>
+        <tr><td>Monotonic reads</td><td>you never see an older state than before</td></tr>
+        <tr><td>Monotonic writes</td><td>your writes apply in the order you issued them</td></tr>
+        <tr><td>Consistent prefix</td><td>you see a prefix of the write order, never a gap</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Cosmos DB's default level is exactly this set; <b>bounded staleness</b> adds a cap for other clients too.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Read-your-writes</b><span>After you write, your own subsequent reads see that write — the guarantee users notice when it is missing.</span><template class="term-detail" data-see="Session guarantees, Replication lag, Monotonic reads">
+        <p>The first animation is this guarantee being violated. A user edits their profile, the save succeeds, they reload, and the old value is back. They retry, it looks broken, and they file a bug describing data loss that did not happen.</p>
+        <p>Three standard fixes, in increasing order of sophistication: route reads to the leader for a short window after any write by that user; pin the session to the replica that handled the write; or pass the version the write returned and have any replica block until it has applied at least that version.</p>
+        <h4>Fixes</h4>
+        <table><tr><th>Fix</th><th>Cost</th><th>Caveat</th></tr>
+        <tr><td>Read from leader for N seconds</td><td>leader read load</td><td>N must exceed p99 lag</td></tr>
+        <tr><td>Sticky session to one replica</td><td>uneven load</td><td>breaks on failover</td></tr>
+        <tr><td>Read-at-version token</td><td>a token on every request</td><td>needs store support</td></tr>
+        <tr><td>Optimistic UI</td><td>none, server-side</td><td>lies if the write failed</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Only needed inside the <b>replication lag</b> window; outside it every replica already agrees.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Monotonic reads</b><span>Once you have seen a value, you never see an older one — time does not run backwards for a client.</span><template class="term-detail" data-see="Session guarantees, Read-your-writes, Consistent prefix">
+        <p>Without it, two consecutive reads can hit different replicas and the second can be staler than the first. A comment appears, then disappears on refresh, then appears again. Nothing is corrupt; the reader is simply bouncing between replicas with different lag.</p>
+        <p>This is the guarantee most often broken by accident, because a load balancer round-robining reads across replicas breaks it by default. Hashing the session id to a replica fixes it for free.</p>
+        <h4>Symptoms</h4>
+        <table><tr><th>What the user sees</th><th>Cause</th></tr>
+        <tr><td>A new item flickers in and out</td><td>reads alternating between replicas</td></tr>
+        <tr><td>A deleted row reappears</td><td>stale replica serving a later read</td></tr>
+        <tr><td>Pagination repeats or skips items</td><td>a different replica per page</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li><b>Read-your-writes</b> is about your own writes; this one is about anyone's writes you have already observed.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Consistent prefix</b><span>Readers see writes in the order they were made — possibly an old prefix, but never with a hole in the middle.</span><template class="term-detail" data-see="Session guarantees, Monotonic reads, Convergence">
+        <p>The guarantee that stops causality looking broken. Without it, a replica can apply "reply: about 4pm" before "question: what time?", and a reader sees an answer to a question that has not been asked. The classic example is a chat thread replicated across partitions with no ordering between them.</p>
+        <p>Within a single partition, ordered replication gives this for free. Across partitions it does not, which is why cross-partition causality needs either a causal-consistency layer or a deliberate design that keeps causally related data in one partition.</p>
+        <h4>Where it breaks</h4>
+        <table><tr><th>Setup</th><th>Prefix preserved?</th></tr>
+        <tr><td>One partition, ordered log</td><td>yes</td></tr>
+        <tr><td>Multiple partitions, independent</td><td>no</td></tr>
+        <tr><td>Global secondary index</td><td>often not</td></tr>
+        <tr><td>Change feed per partition</td><td>per partition only</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Keeping a conversation in one partition preserves order, but concentrating traffic that way is how hot partitions start.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Quorum</b><span>Tune read and write quorums so their sets must overlap, and a read is guaranteed to touch the newest write.</span><template class="term-detail" data-see="Tunable consistency, Strong consistency, Read repair">
+        <p>With N replicas, a write that waits for W acknowledgements and a read that consults R replicas are guaranteed to overlap in at least one node when R + W is greater than N. That node holds the newest value, and version numbers pick it out of the responses.</p>
+        <p>It is a dial, not a mode. The same cluster can serve a balance check at quorum and a view count at <code>ONE</code>, paying for consistency only where it is needed.</p>
+        <h4>Common settings (N = 3)</h4>
+        <table><tr><th>R</th><th>W</th><th>Property</th></tr>
+        <tr><td>1</td><td>1</td><td>fastest, fully eventual</td></tr>
+        <tr><td>2</td><td>2</td><td>overlapping — a read sees the latest write</td></tr>
+        <tr><td>1</td><td>3</td><td>fast reads, writes fail if any replica is down</td></tr>
+        <tr><td>3</td><td>1</td><td>fast writes, reads fail if any replica is down</td></tr></table>
+        <pre class="language-sql"><code class="language-sql">-- Cassandra: per statement, not per cluster
+CONSISTENCY QUORUM;
+SELECT balance FROM accounts WHERE id = 7;</code></pre><h4>How it relates</h4>
+        <ul>
+        <li>Overlap gives recency, not isolation: it is still not a transaction, and concurrent writes still need <b>conflict resolution</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Tunable consistency</b><span>Choosing the consistency level per request rather than once for the whole system.</span><template class="term-detail" data-see="Quorum, Bounded staleness, Session guarantees">
+        <p>The design that makes eventual consistency practical. Cassandra sets the level per statement, DynamoDB has a <code>ConsistentRead</code> flag per query, Cosmos DB has five account-level levels that a request may strengthen. The same application can pay 90 ms for a payment check and 3 ms for a profile picture.</p>
+        <p>The trap is defaulting the whole system to the strongest level anyone needed once. You then pay for consistency on the 99% of requests that never needed it, and the performance argument for the store evaporates.</p>
+        <h4>Levels across stores</h4>
+        <table><tr><th>Store</th><th>Weakest</th><th>Strongest</th></tr>
+        <tr><td>Cassandra</td><td><code>ONE</code></td><td><code>ALL</code> / <code>SERIAL</code></td></tr>
+        <tr><td>DynamoDB</td><td>eventual (default)</td><td><code>ConsistentRead = true</code></td></tr>
+        <tr><td>Cosmos DB</td><td>Eventual</td><td>Strong</td></tr>
+        <tr><td>MongoDB</td><td><code>readConcern: local</code></td><td><code>readConcern: linearizable</code></td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>In Dynamo-style stores the dial is the <b>quorum</b>; in Cosmos DB it is a named level including <b>bounded staleness</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Bounded staleness</b><span>A contract capping how far behind reads may be — at most K versions or T seconds.</span><template class="term-detail" data-see="Replication lag, Tunable consistency, Session guarantees">
+        <p>The useful middle ground when "eventually" is too vague to design against. The store promises reads are never more than, say, 5 seconds or 100 operations behind, and enforces it by throttling writes if replication falls further behind. That turns an unbounded risk into a number you can put in a spec and test.</p>
+        <p>The cost is that the enforcement is real: if a region falls behind, writes slow down to let replication catch up. Staleness becomes a latency problem rather than a correctness one, which is usually the better trade.</p>
+        <h4>Choosing the bound</h4>
+        <table><tr><th>Use</th><th>Bound</th></tr>
+        <tr><td>Dashboards, analytics</td><td>30–300 s</td></tr>
+        <tr><td>Product catalogue, pricing</td><td>1–5 s</td></tr>
+        <tr><td>Inventory shown to buyers</td><td>100–500 ms</td></tr>
+        <tr><td>Anything a user just edited</td><td>use session guarantees instead</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It bounds <b>replication lag</b> by contract rather than by hope; <b>session guarantees</b> cover the same user, this covers everyone.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Anti-entropy</b><span>Background repair that compares replicas and ships the differences, so convergence actually happens.</span><template class="term-detail" data-see="Read repair, Hinted handoff, Convergence">
+        <p>Replication streams drop messages, nodes restart mid-stream, and hints expire. Without a process that periodically compares replicas, divergence is permanent. Anti-entropy is that process: build a Merkle tree of each replica's data range, compare roots, descend only where they differ, and stream the mismatching rows.</p>
+        <p>In Cassandra this is <code>nodetool repair</code>, and it must run within the shortest <code>gc_grace_seconds</code> window or deleted rows can come back to life — a tombstone that expires before every replica has seen it leaves nothing to suppress the old value.</p>
+        <h4>Repair mechanisms</h4>
+        <table><tr><th>Mechanism</th><th>Trigger</th><th>Covers</th></tr>
+        <tr><td>Read repair</td><td>on a read</td><td>hot data only</td></tr>
+        <tr><td>Hinted handoff</td><td>node returns</td><td>short outages</td></tr>
+        <tr><td>Full / incremental repair</td><td>scheduled</td><td>everything</td></tr></table>
+        <pre class="language-bash"><code class="language-bash">nodetool repair -pr keyspace_name    # primary ranges, run on every node</code></pre><h4>How it relates</h4>
+        <ul>
+        <li><b>Read repair</b> fixes what gets read; anti-entropy fixes what does not, which is most of the data.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Read repair</b><span>Noticing a disagreement while serving a read and fixing the stale replica on the spot.</span><template class="term-detail" data-see="Anti-entropy, Quorum, Convergence">
+        <p>When a coordinator reads from several replicas and their versions differ, it returns the newest to the client and writes it back to the laggards. Convergence happens as a side effect of traffic, at no extra scheduled cost.</p>
+        <p>Its limitation is also its mechanism: it only repairs data that someone reads. Cold data — the 95% of rows nobody has touched this month — diverges silently until a full repair runs, which is why read repair never replaces anti-entropy.</p>
+        <h4>Variants</h4>
+        <table><tr><th>Variant</th><th>Behaviour</th></tr>
+        <tr><td>Blocking</td><td>fix before answering; slower, stronger</td></tr>
+        <tr><td>Background</td><td>answer first, repair after</td></tr>
+        <tr><td>Probabilistic</td><td>repair a sampled fraction of reads</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the opportunistic half of <b>anti-entropy</b>, and it is what makes <code>QUORUM</code> reads self-healing.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Hinted handoff</b><span>The coordinator stores writes meant for a down replica and delivers them when it returns.</span><template class="term-detail" data-see="Anti-entropy, Convergence, Replication lag">
+        <p>A replica is down for two minutes during a deploy. Rather than failing those writes or leaving a gap, the coordinator keeps a hint — the write plus its intended destination — and replays it when the node comes back. Short outages heal with no repair run at all.</p>
+        <p>Hints have a window (three hours in Cassandra by default). Beyond it they are discarded, because the hint backlog would otherwise grow without bound, and the returning node must be repaired instead. A node down for longer than the window and brought back without repair is a node serving stale data.</p>
+        <h4>Limits</h4>
+        <table><tr><th>Setting</th><th>Typical</th></tr>
+        <tr><td>Hint window</td><td>3 h</td></tr>
+        <tr><td>Hint storage</td><td>local disk on the coordinator</td></tr>
+        <tr><td>Beyond the window</td><td>full repair required</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It covers brief gaps; <b>anti-entropy</b> covers the ones it could not.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Conflict resolution</b><span>The rule that picks a single value when two replicas accepted different writes to the same key.</span><template class="term-detail" data-see="Last-write-wins, CRDT, Vector clock">
+        <p>Any system that accepts writes in more than one place must have this rule, and if you did not choose one, you have last-write-wins by default. The question is never whether to resolve conflicts, only whether the resolution is something you decided or something that happened to you.</p>
+        <p>Four options, roughly in order of cost: discard by timestamp (LWW), keep all versions and let the application merge (siblings), merge automatically with a data type designed for it (CRDT), or avoid conflicts entirely by routing every key's writes to one place.</p>
+        <h4>Options</h4>
+        <table><tr><th>Rule</th><th>Loses data?</th><th>Needs</th></tr>
+        <tr><td>Last-write-wins</td><td>yes, silently</td><td>synced clocks</td></tr>
+        <tr><td>Siblings plus an app merge</td><td>no</td><td>merge code per type</td></tr>
+        <tr><td>CRDT</td><td>no</td><td>a mergeable data shape</td></tr>
+        <tr><td>Single writer per key</td><td>no conflicts</td><td>routing, and a leader</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The second animation compares <b>last-write-wins</b> against a <b>CRDT</b> on the same conflict.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Last-write-wins</b><span>Keep the value with the highest timestamp and discard the rest — simple, convergent, and lossy.</span><template class="term-detail" data-see="Conflict resolution, Clock skew, CRDT">
+        <p>LWW always converges, needs no extra metadata beyond a timestamp, and is the default in Cassandra and in most caches. It is also the only resolution rule that resolves a conflict by deleting an acknowledged write without telling anyone.</p>
+        <p>It rests on comparing clocks from different machines. With NTP skew of a few milliseconds and GC pauses of a few hundred, "last" frequently means "written on the node whose clock was ahead". A replica with a fast clock wins every conflict it participates in.</p>
+        <h4>Where it is fine, and where it is not</h4>
+        <table><tr><th>Data</th><th>LWW?</th></tr>
+        <tr><td>Cache entries, presence, last-seen</td><td>fine</td></tr>
+        <tr><td>A user's current theme setting</td><td>fine</td></tr>
+        <tr><td>Shopping carts, collaborative text</td><td>no</td></tr>
+        <tr><td>Counters, balances, inventory</td><td>no</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li><b>Clock skew</b> decides its outcomes; a <b>CRDT</b> removes the need to decide at all.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>CRDT</b><span>A data type whose merge is commutative, associative and idempotent, so replicas converge with no arbitration.</span><template class="term-detail" data-see="Conflict resolution, Last-write-wins, Vector clock">
+        <p>Conflict-free Replicated Data Types turn conflict resolution into a property of the type rather than a policy applied afterwards. Because merge is order-independent and repeat-safe, replicas can apply updates in any order, any number of times, and still arrive at the same state.</p>
+        <p>The catch is that only some shapes qualify, and each carries metadata: a G-Counter keeps a value per replica, an OR-Set tags every element with a unique id, and deletes need tombstones that must eventually be collected. Redis CRDTs, Riak, Automerge and Yjs are the usual implementations; collaborative editors are the showcase use.</p>
+        <h4>Common types</h4>
+        <table><tr><th>Type</th><th>Merge</th><th>Use</th></tr>
+        <tr><td>G-Counter</td><td>per-replica max, then sum</td><td>increments only</td></tr>
+        <tr><td>PN-Counter</td><td>two G-Counters</td><td>increment and decrement</td></tr>
+        <tr><td>LWW-Register</td><td>timestamp</td><td>a single scalar value</td></tr>
+        <tr><td>OR-Set</td><td>union with unique tags</td><td>sets, carts, tags</td></tr>
+        <tr><td>RGA / sequence</td><td>ordered merge</td><td>collaborative text</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the alternative to <b>last-write-wins</b> when losing a write is unacceptable.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Vector clock</b><span>A per-replica version vector that distinguishes "this update came after that one" from "these were concurrent".</span><template class="term-detail" data-see="Conflict resolution, Clock skew, CRDT">
+        <p>A map from replica id to counter, incremented on each write. Comparing two vectors answers a question wall-clock timestamps cannot: if every entry of A is at least B's, A descends from B and simply wins; if each has an entry larger than the other's, the writes are genuinely concurrent and must be resolved rather than ordered.</p>
+        <p>That is the real value — it detects conflicts instead of hiding them. Dynamo and Riak return concurrent versions as siblings for the application to merge, which is more work than LWW and loses nothing.</p>
+        <h4>Reading a comparison</h4>
+        <table><tr><th>A</th><th>B</th><th>Meaning</th></tr>
+        <tr><td><code>{a:2,b:1}</code></td><td><code>{a:1,b:1}</code></td><td>A descends from B — keep A</td></tr>
+        <tr><td><code>{a:1,b:1}</code></td><td><code>{a:2,b:1}</code></td><td>B descends from A — keep B</td></tr>
+        <tr><td><code>{a:2,b:1}</code></td><td><code>{a:1,b:2}</code></td><td>concurrent — a conflict</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It tells you a conflict exists; a <b>CRDT</b> or an application merge decides what to do about it.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Clock skew</b><span>The difference between machines' clocks, which quietly decides every last-write-wins conflict.</span><template class="term-detail" data-see="Last-write-wins, Vector clock, Conflict resolution">
+        <p>NTP typically holds servers within a few milliseconds of each other in a datacentre, and tens of milliseconds across the internet — but the tail is what matters. A VM resuming from a pause, a virtualised clock drifting, a misconfigured NTP source, or a leap-second smear can leave a node seconds ahead.</p>
+        <p>Spanner's answer is to stop pretending clocks are exact: TrueTime returns an interval, and commits wait out the uncertainty so that ordering is real. Everyone else either uses logical clocks or accepts that LWW is approximate.</p>
+        <h4>Magnitudes</h4>
+        <table><tr><th>Source</th><th>Typical</th></tr>
+        <tr><td>NTP, same datacentre</td><td>0.1–5 ms</td></tr>
+        <tr><td>NTP, over the internet</td><td>10–100 ms</td></tr>
+        <tr><td>A misconfigured or drifting VM</td><td>seconds</td></tr>
+        <tr><td>Spanner TrueTime uncertainty</td><td>~1–7 ms, explicit</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is why <b>last-write-wins</b> is unsafe for user data and why <b>vector clocks</b> exist.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>CAP and PACELC</b><span>During a partition, choose availability or consistency; and even without one, choose latency or consistency.</span><template class="term-detail" data-see="Strong consistency, Quorum, Tunable consistency">
+        <p>CAP is narrower than its popular form. It says that when the network partitions, a system must choose between answering with possibly stale data and refusing to answer. It does not say you must give up consistency in general, and "CA" is not a deployment option — partitions are not optional.</p>
+        <p>PACELC is the more useful statement, because partitions are rare and the second half applies always: if <b>P</b>artitioned, choose <b>A</b>vailability or <b>C</b>onsistency; <b>E</b>lse, choose <b>L</b>atency or <b>C</b>onsistency. Most of the cost of strong consistency is paid on ordinary days, not during outages.</p>
+        <h4>Where systems land</h4>
+        <table><tr><th>System</th><th>PACELC</th></tr>
+        <tr><td>Cassandra, Dynamo</td><td>PA / EL</td></tr>
+        <tr><td>Cosmos DB (session)</td><td>PA / EL</td></tr>
+        <tr><td>MongoDB (majority)</td><td>PC / EC</td></tr>
+        <tr><td>Spanner</td><td>PC / EC</td></tr>
+        <tr><td>PostgreSQL with async replicas</td><td>PA / EL on replicas</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The "else" branch is why <b>tunable consistency</b> exists: you pay for recency per request, not per system.</li>
+        </ul>
+        </template></div>
+      </div>
+    </section>
+
+    <section id="commands">
+      <h2>Essential code patterns</h2>
+      <p style="margin:0 0 16px"><span class="note">consistency is a per-request decision — write it next to the query, not in a config file</span></p>
+      <div class="cmd-group">
+        <h3>Choosing a level per request</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// Cosmos DB: the account default is Session; strengthen only where it matters
+var account = await container.ReadItemAsync&lt;Account&gt;(
+    id, new PartitionKey(tenantId),
+    new ItemRequestOptions { ConsistencyLevel = ConsistencyLevel.Strong });
+
+// everything else keeps the default and the single-digit-ms latency
+var profile = await container.ReadItemAsync&lt;Profile&gt;(id, new PartitionKey(tenantId));</code></pre><div class="what">One strong read on the balance check, eventual everywhere else. Strengthening globally throws away the reason you chose the store.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python"># DynamoDB: eventual by default; strong is a per-call flag that costs 2x RCU
+table.get_item(Key={"pk": f"acct#{acct}"}, ConsistentRead=True)     # balance
+table.get_item(Key={"pk": f"prof#{user}"})                          # profile
+
+# NOTE: global secondary indexes are ALWAYS eventually consistent.
+# ConsistentRead is rejected on a GSI query - no exceptions.</code></pre><div class="what">The GSI restriction catches people out: you cannot buy strong consistency on a secondary index at any price.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Quorums in a Dynamo-style store</h3>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">-- Cassandra, per statement. N = replication factor = 3.
+CONSISTENCY QUORUM;                      -- R=2: overlaps any W=2 write
+SELECT balance FROM accounts WHERE id = 7;
+
+CONSISTENCY ONE;                         -- fastest; may be stale
+SELECT views FROM article_stats WHERE id = 42;
+
+CONSISTENCY LOCAL_QUORUM;                -- majority within THIS datacentre only
+SELECT * FROM orders WHERE id = 991;     -- no cross-region round trip</code></pre><div class="what"><code>LOCAL_QUORUM</code> is the usual multi-region default: strong enough locally, without paying 150 ms to reach another continent.</div></div>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">var stmt = new SimpleStatement("SELECT balance FROM accounts WHERE id = ?", id)
+    .SetConsistencyLevel(ConsistencyLevel.Quorum);
+
+// lightweight transaction: linearizable, via Paxos - roughly 4x the cost
+var claim = new SimpleStatement(
+    "INSERT INTO usernames (name, user_id) VALUES (?, ?) IF NOT EXISTS", name, id)
+    .SetSerialConsistencyLevel(ConsistencyLevel.Serial);</code></pre><div class="what"><code>IF NOT EXISTS</code> is the escape hatch for the few operations that genuinely need linearizability. Use it for uniqueness claims, never in a loop.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Read-your-writes, three ways</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// 1. Route this user's reads to the leader for a window longer than p99 lag
+var recentlyWrote = await cache.KeyExistsAsync($"wrote:{userId}");
+var conn = recentlyWrote ? _primary : _replicaPool.Next();
+
+var profile = await conn.QuerySingleAsync&lt;Profile&gt;(
+    "SELECT * FROM profiles WHERE user_id = @userId", new { userId });
+
+// set on every write:  SET wrote:{userId} 1 EX 5</code></pre><div class="what">Five seconds of leader reads per writing user costs almost nothing. Pinning every read to the leader costs you the replicas.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python"># 2. Carry the version the write returned, and make the replica catch up
+res = await container.upsert_item(doc)
+token = res.session_token              # Cosmos DB session token
+
+# any replica, but it will not answer until it has applied &gt;= token
+await container.read_item(doc["id"], partition_key=pk, session_token=token)</code></pre><div class="what">The precise version of the same idea — no stickiness, no leader load, and correct even across a failover.</div></div>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// 3. PostgreSQL: wait for the replica to reach the LSN of your own commit
+var lsn = await primary.ExecuteScalarAsync&lt;string&gt;("SELECT pg_current_wal_lsn()");
+
+// on the replica, before reading
+await replica.ExecuteAsync("SELECT pg_wal_replay_wait(@lsn)", new { lsn });  // PG 18+</code></pre><div class="what">Explicit and portable in spirit. On older servers, poll <code>pg_last_wal_replay_lsn()</code> and fall back to the primary after a short timeout.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Measuring the window</h3>
+        <div class="cmd"><pre class="language-none"><code class="language-none">-- PostgreSQL, on each replica: lag in seconds, not bytes
+SELECT client_addr,
+       now() - pg_last_xact_replay_timestamp() AS lag
+  FROM pg_stat_replication;</code></pre><div class="what">Alert on p99 and max. The mean is near zero even while a replica is minutes behind during a backlog.</div></div>
+        <div class="cmd"><pre class="language-promql line-numbers"><code class="language-promql"># the number your session window must exceed
+histogram_quantile(0.99, sum(rate(replication_lag_seconds_bucket[5m])) by (le))
+
+# Cosmos DB exposes it per region; DynamoDB global tables report
+# ReplicationLatency per source-destination pair</code></pre><div class="what">Pick your sticky-read window from this, with margin: a 5 s window and a 7 s p99 lag is a bug that only appears under load.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Conflict resolution</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// Redis Enterprise Active-Active: a PN-Counter, not a GET-then-SET
+await db.StringIncrementAsync($"views:{articleId}");     // merges by summing
+
+// the lossy version, which LWW resolves by discarding one of the increments:
+// var v = await db.StringGetAsync(key);
+// await db.StringSetAsync(key, (long)v + 1);</code></pre><div class="what"><code>INCR</code> is commutative, so concurrent increments merge. Read-modify-write is not, so one of them disappears.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python"># Application-level merge over sibling versions (Riak-style)
+def merge_cart(siblings: list[Cart]) -&gt; Cart:
+    added   = set().union(*(s.added   for s in siblings))
+    removed = set().union(*(s.removed for s in siblings))
+    return Cart(items=added - removed, added=added, removed=removed)
+
+# adds and removes are both grow-only sets, so the merge is a union:
+# commutative, associative, idempotent - an OR-Set by hand</code></pre><div class="what">Amazon's original lesson: keeping an item that was removed annoys a customer, losing one they added costs a sale.</div></div>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">-- Cassandra: LWW is not optional, so make the write commutative instead
+CREATE TABLE cart (
+  user_id uuid,
+  item_id uuid,
+  PRIMARY KEY (user_id, item_id)        -- one row per item
+);
+-- INSERT is an idempotent add; DELETE is a tombstone. No cell overwrites,
+-- so two concurrent adds of different items cannot clobber each other.
+
+-- The lossy shape, for contrast:
+--   cart (user_id PRIMARY KEY, items set&lt;uuid&gt;)   -- whole-set overwrite</code></pre><div class="what">Modelling each element as its own row turns a conflicting overwrite into two independent, non-conflicting writes.</div></div>
+      </div>
+    </section>
+
+    <section id="pros-cons">
+      <h2>Pros &amp; cons</h2>
+      <div class="cols">
+        <div class="col good"><h3>Pros</h3><ul>
+          <li>Writes are acknowledged after one replica, so latency does not include a cross-region round trip.</li>
+          <li>Reads scale horizontally — any replica can answer, including the nearest one.</li>
+          <li>Stays available during a partition, a replica failure or a rolling upgrade.</li>
+          <li>Consistency becomes a per-request cost rather than a fixed tax on everything.</li>
+          <li>Multi-region active-active is possible at all, which strong consistency makes very expensive.</li>
+          <li>Session guarantees recover most of the perceived correctness for a fraction of the cost.</li>
+        </ul></div>
+        <div class="col bad"><h3>Cons</h3><ul>
+          <li>Reads can return stale data, and the staleness window is usually unmeasured.</li>
+          <li>Concurrent writes conflict, and the default resolution silently discards one.</li>
+          <li>Invariants like "balance is never negative" or "usernames are unique" need a stronger mode.</li>
+          <li>Bugs are timing-dependent, reproduce rarely, and never on a single-node dev machine.</li>
+          <li>Anti-entropy is real operational work; skip it and replicas diverge permanently.</li>
+          <li>Application code must now carry merge logic, version tokens or retry semantics.</li>
+        </ul></div>
+      </div>
+    </section>
+
+    <section id="use-cases">
+      <h2>Concrete use cases</h2>
+      <div class="cards">
+        <div class="card"><h3>A social feed</h3><p>Timelines, follower counts and view counts are read enormously and tolerate seconds of staleness. Serving them from the nearest replica at <code>ONE</code> keeps reads in single-digit milliseconds, and nobody can tell whether a like count is 40 or 41.</p></div>
+        <div class="card"><h3>A product catalogue across regions</h3><p>Descriptions and images are written rarely and read everywhere. Each region reads its local replica; a price change propagates in a second or two, and only checkout — where a wrong price costs money — reads at quorum.</p></div>
+        <div class="card"><h3>A shopping cart that must not lose items</h3><p>Carts are written from several devices and must survive a partition. Modelling each line item as its own row, or using an OR-Set, means two concurrent adds merge instead of one overwriting the other — exactly the problem Dynamo was built for.</p></div>
+        <div class="card"><h3>A read model behind CQRS</h3><p>Projections built from an event stream are eventually consistent by construction. The UI shows the command's own result optimistically while the projection catches up, so the lag never surfaces to the person who caused it.</p></div>
+        <div class="card"><h3>Telemetry and metrics ingestion</h3><p>Millions of writes a second, no reader who cares about the last 30 seconds, and counters whose merge is a sum. Eventual consistency costs nothing here, and strong consistency would cap throughput for no benefit at all.</p></div>
+      </div>
+    </section>
+
+    <section id="when">
+      <h2>When to use / when not to</h2>
+      <span class="note" style="margin:-6px 0 14px">start eventual, add session guarantees where a human looks, add quorum where money moves</span>
+      <div class="cols">
+        <div class="col good"><h3>Use it when…</h3><ul>
+          <li>Reads vastly outnumber writes and seconds of staleness are invisible.</li>
+          <li>You need to serve several regions with low latency from each.</li>
+          <li>Availability during a partition matters more than reading the newest value.</li>
+          <li>Conflicting updates are rare, or the data merges naturally (sets, counters, logs).</li>
+          <li>The data is derived — a projection, a cache, a search index — and can be rebuilt.</li>
+        </ul></div>
+        <div class="col bad"><h3>Avoid it when…</h3><ul>
+          <li>An invariant must hold across replicas, such as uniqueness or a non-negative balance. Use <b>a quorum or a lightweight transaction</b>.</li>
+          <li>The operation is compare-and-set — a lock, a seat reservation, a leader election. Use <b>linearizable reads and writes</b>.</li>
+          <li>Money moves and a stale read authorises it. Use <b>strong consistency on that path only</b>.</li>
+          <li>You cannot define what should happen when two writes conflict. Use <b>a single writer per key</b> until you can.</li>
+          <li>It is one database on one machine with a read replica for reporting. Use <b>the primary</b>; the complexity buys nothing.</li>
+        </ul></div>
+      </div>
+    </section>
+
+    <section id="gotchas">
+      <h2>Common mistakes &amp; gotchas</h2>
+      <div class="gotcha"><b>Testing on a single node</b><span>Lag is zero, conflicts never happen, and every session guarantee appears to hold. The whole class of bugs this page describes is invisible until production has replicas and a slow link.</span><div class="fix">Fix: run integration tests against a multi-node cluster with injected lag, and add a chaos test that partitions it. Jepsen-style reports exist for most stores; read the one for yours.</div></div>
+      <div class="gotcha"><b>Assuming "eventually" means milliseconds</b><span>It usually is — until a bulk import, a GC pause or a region failover makes it minutes. A sticky-read window sized for the happy path breaks precisely when the system is already under stress.</span><div class="fix">Fix: measure p99 and maximum replication lag, alert on both, and size every staleness window from the maximum rather than the mean.</div></div>
+      <div class="gotcha"><b>Leaving last-write-wins as the conflict rule for user data</b><span>It converges by discarding an acknowledged write, with no error and no log line. The user sees an item they added simply not there, and no trace of it exists anywhere.</span><div class="fix">Fix: decide the rule per data type. Model as CRDTs or per-element rows where adds must survive, and reserve LWW for caches, presence and single scalars nobody merges.</div></div>
+      <div class="gotcha"><b>Read-modify-write on an eventually consistent store</b><span><code>GET</code>, add one, <code>PUT</code> is not atomic across replicas. Two concurrent increments both read 40 and both write 41, and one increment disappears — the classic lost update.</span><div class="fix">Fix: use a commutative operation (<code>INCR</code>, a counter column, a PN-Counter) or a conditional write with a version check and a retry.</div></div>
+      <div class="gotcha"><b>Expecting strong reads from a secondary index</b><span>Global secondary indexes in DynamoDB and materialized views in Cassandra are maintained asynchronously. A row can exist in the table and not yet in the index, and no consistency flag changes that.</span><div class="fix">Fix: query the base table by primary key when you need recency, and treat index reads as eventually consistent by definition.</div></div>
+      <div class="gotcha"><b>Never running repair</b><span>Read repair only fixes rows someone reads, and hints expire after a few hours. Cold data diverges permanently, and in Cassandra a tombstone that expires before every replica saw it resurrects deleted rows.</span><div class="fix">Fix: schedule full or incremental repair to complete within <code>gc_grace_seconds</code> on every node, and alert when a run is missed.</div></div>
+      <div class="gotcha"><b>Round-robining reads across replicas</b><span>Consecutive reads from one client land on replicas with different lag, so items flicker in and out and pagination repeats rows. Monotonic reads are broken by the load balancer, not by the database.</span><div class="fix">Fix: hash the session id to a replica, or carry a version token. Both are a few lines and remove an entire category of ghost bug reports.</div></div>
+      <div class="gotcha"><b>Making everything strongly consistent because one thing needed it</b><span>You pay a cross-region round trip on every request to protect the 1% that mattered, and lose availability during partitions for data that would have been fine stale.</span><div class="fix">Fix: set the default weak and strengthen per request. Write the consistency level next to the query so the choice is visible in review.</div></div>
+    </section>
+
+    <section id="alternatives">
+      <h2>Alternatives</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Model</th><th>Best for</th><th>Complexity</th><th>Cost / latency</th><th>Key difference vs eventual consistency</th></tr></thead>
+          <tbody>
+            <tr class="self"><td><b>Eventual consistency</b></td><td>read-heavy, multi-region, tolerant data</td><td>Low to set up, high to reason about</td><td>cheapest reads and writes</td><td>—</td></tr>
+            <tr><td><b>Session consistency</b></td><td>anything with a logged-in user</td><td>Low</td><td>a token or sticky routing</td><td>Same cost, but a user never sees their own write vanish</td></tr>
+            <tr><td><b>Bounded staleness</b></td><td>dashboards, catalogues, replicas with an SLA</td><td>Medium</td><td>writes throttle if replication falls behind</td><td>Staleness is capped by contract instead of being unbounded</td></tr>
+            <tr><td><b>Quorum reads and writes</b></td><td>per-request recency in a replicated store</td><td>Medium</td><td>one extra replica round trip</td><td>Reads see the newest write; still no cross-key transactions</td></tr>
+            <tr><td><b>Strong / linearizable</b></td><td>locks, uniqueness, balances</td><td>Medium</td><td>a majority round trip per operation</td><td>Correct by default, unavailable during a partition</td></tr>
+            <tr><td><b>Serializable transactions</b></td><td>multi-row invariants</td><td>High</td><td>contention and aborts</td><td>Governs transactions, not replicas — a different axis entirely</td></tr>
+            <tr><td><b>Single writer per key</b></td><td>entity ownership, actor systems</td><td>Medium</td><td>routing plus failover</td><td>Removes conflicts instead of resolving them</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ul style="margin-top:12px">
+        <li><b>Pick session consistency</b> as your default for user-facing systems — it is nearly free and removes the complaint everybody actually gets.</li>
+        <li><b>Pick bounded staleness</b> when you need to write a number in a spec and have the store enforce it.</li>
+        <li><b>Pick quorum reads</b> when recency is needed on some reads but not most, and you want the dial per statement.</li>
+        <li><b>Pick strong consistency</b> for the handful of operations that are compare-and-set in disguise, and nowhere else.</li>
+        <li><b>Pick a single writer per key</b> when conflicts are frequent and no merge rule is defensible — an actor per entity makes the problem go away.</li>
+      </ul>
+    </section>
+
+    <section id="resources">
+      <h2>Resources</h2>
+      <ul>
+        <li><a href="https://jepsen.io/consistency" target="_blank" rel="noopener">Jepsen — Consistency models</a>: the map of every model and what implies what, with the definitions actually used in the literature.</li>
+        <li><a href="https://www.allthingsdistributed.com/2008/12/eventually_consistent.html" target="_blank" rel="noopener">Werner Vogels — Eventually Consistent</a>: the article that put the term into general use, written by the person who had to operate it.</li>
+        <li><a href="https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels" target="_blank" rel="noopener">Azure Cosmos DB — Consistency levels</a>: the clearest vendor treatment of five named levels, with the guarantees and costs of each spelled out.</li>
+        <li><a href="https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf" target="_blank" rel="noopener">Dynamo — Amazon's Highly Available Key-value Store</a>: where quorums, vector clocks, hinted handoff and the shopping-cart merge all come from.</li>
+        <li><a href="https://crdt.tech/" target="_blank" rel="noopener">crdt.tech — CRDT resources</a>: the catalogue of conflict-free types, with the papers and the implementations.</li>
+        <li><a href="https://www.cs.umd.edu/~abadi/papers/abadi-pacelc.pdf" target="_blank" rel="noopener">Abadi — Consistency tradeoffs in modern distributed database design</a>: the PACELC paper, and the correction to how CAP is usually quoted.</li>
+      </ul>
+    </section>
+    <!-- RELATED:START (generated by scripts/build-index.mjs, do not edit) -->
+    <section id="related">
+      <h2>Related pages</h2>
+      <div class="related-list">
+          <a class="related-card" href="key-value-document-database.html">
+            <b>Key-value &amp; document databases</b>
+            <span>Both store a value under a key. The question is how much the engine is allowed to know about the value.</span>
+            <small>Mentioned here in Overview, Key concepts, Common mistakes &amp; gotchas and Resources · Key-value &amp; document databases mentions Eventual consistency in Key concepts and Pros &amp; cons · Shared tags: NoSQL</small>
+          </a>
+          <a class="related-card" href="wide-column-database.html">
+            <b>Wide-column database</b>
+            <span>A distributed hash map whose values are sorted maps. Everything else follows from that.</span>
+            <small>Mentioned here in Overview, Key concepts and Common mistakes &amp; gotchas · Wide-column database mentions Eventual consistency in Key concepts and Common mistakes &amp; gotchas · Shared tags: NoSQL</small>
+          </a>
+          <a class="related-card" href="cqrs.html">
+            <b>CQRS</b>
+            <span>Writes and reads want opposite things from a schema. Stop making one model do both jobs badly.</span>
+            <small>Mentioned here in Concrete use cases and When to use / when not to · CQRS mentions Eventual consistency in Key concepts, Pros &amp; cons and Common mistakes &amp; gotchas · Shared tags: eventual consistency</small>
+          </a>
+          <a class="related-card" href="database-performance.html">
+            <b>Database performance</b>
+            <span>Index, then query, then schema, then cache, then replicate, then partition — and only then shard.</span>
+            <small>Mentioned here in Key concepts, Essential code patterns, When to use / when not to and Common mistakes &amp; gotchas · Database performance mentions Eventual consistency in Key concepts and Alternatives · Shared tags: replication</small>
+          </a>
+          <a class="related-card" href="hot-partitions.html">
+            <b>Hot partitions</b>
+            <span>The cluster is at 15%. One partition is on fire. Both statements are true.</span>
+            <small>Mentioned here in Key concepts · Shared tags: distributed systems</small>
+          </a>
+          <a class="related-card" href="optimistic-locking.html">
+            <b>Optimistic locking</b>
+            <span>Don't hold a lock. State what you assumed, and let the write fail if it stopped being true.</span>
+            <small>Mentioned here in Key concepts, When to use / when not to, Common mistakes &amp; gotchas and Alternatives · Optimistic locking mentions Eventual consistency in Alternatives</small>
+          </a>
+      </div>
+    </section>
+    <!-- RELATED:END -->
+  </main>
+</div>
+
+<script src="../assets/player.js?v=e9bf1ea3"></script>
+<script>
+createAnimation('anim-stale', [
+  { say: "Ada changes her display name from Grace to Ada. The write goes to the leader, the only node that accepts writes for this key.", show: ["es-w"], hl: ["es-cli"], text: {"es-clit":"PUT /me  name = Ada","es-t1":"t = 0 ms — the write leaves the browser"} },
+  { say: "The leader applies it and makes it durable locally. Version 2 exists, on exactly one machine.", hide: ["es-w"], hl: ["es-leader"], unhl: ["es-cli"], text: {"es-lv":"name = Ada  (v2)","es-lt":"committed locally","es-t1":"t = 4 ms — the leader has v2, nobody else does"}, fill: {"es-lv":"#2f6b3f"} },
+  { say: "And it acknowledges immediately, without waiting for either replica. That one decision is what makes the system eventually consistent rather than strongly consistent: the write is <em>visible</em> before it is <em>replicated</em>.", unhl: ["es-leader"], text: {"es-clit":"200 OK — saved","es-clit2":"Ada believes it is done","es-t2":"the convergence window opens here"}, fill: {"es-clit":"#2f6b3f"} },
+  { say: "Replication runs in the background. Replica A is in the same datacentre and catches up almost at once.", show: ["es-rep1"], hl: ["es-f1"], text: {"es-f1v":"name = Ada  (v2)","es-f1t":"caught up at t = 24 ms","es-t1":"t = 24 ms — leader and replica A agree"}, fill: {"es-f1v":"#2f6b3f"} },
+  { say: "Replica B is in another region, behind a saturated link and a stop-the-world GC pause. It is still serving version 1.", show: ["es-rep2"], hl: ["es-f2"], unhl: ["es-f1"], text: {"es-f2t":"still applying the backlog","es-t2":"replicas disagree: v2 here, v1 there, and both answer reads"}, fill: {"es-f2v":"#c53b3b","es-f2t":"#c53b3b"} },
+  { say: "Ada reloads the page. The load balancer, knowing nothing about her write, routes the read to the nearest healthy replica — B.", hl: ["es-cli"], unhl: ["es-f2"], text: {"es-clit":"GET /me","es-clit2":"routed to replica B","es-t3":"nothing in the read path knows that this user just wrote"} },
+  { say: "She sees Grace. Her own edit, which the server confirmed four hundred milliseconds ago, has vanished — the single most reported bug in eventually consistent systems.", text: {"es-clit":"shows: name = Grace","es-clit2":"\"it didn't save\"","es-v":"read-your-writes violated — the user does not see their own change"}, fill: {"es-clit":"#c53b3b","es-v":"#c53b3b","es-verd":"#f9e3df"} },
+  { say: "Nine hundred milliseconds in, replica B applies the backlog. Now every copy holds version 2 and any read returns Ada.", hl: ["es-f2"], unhl: ["es-cli"], text: {"es-f2v":"name = Ada  (v2)","es-f2t":"caught up at t = 920 ms","es-t1":"t = 920 ms — all three replicas agree","es-t2":"the convergence window closes here","es-t3":"total window: 920 ms, during which one user saw the wrong answer"}, fill: {"es-f2v":"#2f6b3f","es-f2t":"#5f6f66"} },
+  { say: "So the system was correct by its own definition the whole time. Eventual consistency promised convergence, and it converged — it simply never promised that Ada would not see the gap.", unhl: ["es-f2"], text: {"es-phase":"the system behaved exactly as specified, and the user still filed a bug","es-v":"measure the window, then decide whether a user may be inside it"}, fill: {"es-v":"#23362e","es-verd":"#e8ece2"} },
+  { say: "The cheap fix is a session guarantee, not stronger consistency everywhere: pin this user's reads to the leader for a few seconds after they write, or pass the version they wrote and let the replica wait for it.", text: {"es-phase":"the fix is per-session, not per-system","es-t1":"sticky reads after a write, or read-at-version","es-t2":"cost: a little read capacity on the leader","es-t3":"cost of the alternative: every read pays cross-region latency, forever","es-v":"pay for consistency where a human will notice, and nowhere else"}, fill: {"es-v":"#2f6b3f","es-verd":"#e3eedc"} },
+]);
+
+createAnimation('anim-conflict', [
+  { say: "Two replicas of the same shopping cart, one in Dublin and one in Sydney, kept in sync over a link that usually works.", hl: ["ex-split"] },
+  { say: "The link fails. Both replicas keep accepting writes, because refusing them would mean going offline on two continents to protect one cart.", text: {"ex-st":"partitioned ✗","ex-st2":"no replication for 40 s","ex-v":"this is the CAP choice: stay available and allow divergence"}, fill: {"ex-st":"#c53b3b","ex-split":"#f9e3df"} },
+  { say: "In Dublin, Ada adds a book. The write succeeds and is acknowledged.", hl: ["ex-a"], unhl: ["ex-split"], text: {"ex-av":"cart:9 = { book }","ex-at":"add(book) at 10:04:02.100"}, fill: {"ex-av":"#2f6b3f"} },
+  { say: "In Sydney, the same account on a phone adds a lamp. Also acknowledged — and neither replica has any idea the other write exists.", hl: ["ex-b"], unhl: ["ex-a"], text: {"ex-bv":"cart:9 = { lamp }","ex-bt":"add(lamp) at 10:04:02.140","ex-v":"two acknowledged writes to one key, concurrent by definition"}, fill: {"ex-bv":"#2f6b3f","ex-v":"#c53b3b","ex-verd":"#f9e3df"} },
+  { say: "The link heals. Replication resumes and the two values meet — and they are not the same value.", hl: ["ex-split"], unhl: ["ex-b"], text: {"ex-st":"healed","ex-st2":"now reconcile","ex-rest":"two versions of cart:9, neither derived from the other"}, fill: {"ex-st":"#2f6b3f","ex-split":"#fbfcf8"} },
+  { say: "Default rule, last-write-wins: compare wall-clock timestamps, keep the larger, discard the rest. Sydney is 40 ms later, so Sydney wins.", hl: ["ex-lww"], unhl: ["ex-split"], text: {"ex-lwwv":"{ lamp }  — the book is gone","ex-v":"LWW always converges, and converges by deleting an acknowledged write"}, fill: {"ex-lwwv":"#c53b3b"} },
+  { say: "Worse, it depends on clocks the system does not control. A replica whose clock runs 200 ms fast wins every conflict it takes part in, including ones it should lose.", text: {"ex-lwwv":"and clock skew decides who wins","ex-v":"no error, no log line, no way for the user to tell — the book simply is not there"} },
+  { say: "A CRDT resolves the same conflict by construction. An OR-Set treats <code>add</code> as the operation rather than the resulting value, so merging is a union: both items survive.", hl: ["ex-crdt"], unhl: ["ex-lww"], text: {"ex-crdtv":"{ book, lamp }  — both adds kept","ex-v":"the merge function is defined up front, so there is nothing to arbitrate"}, fill: {"ex-crdtv":"#2f6b3f","ex-v":"#2f6b3f","ex-verd":"#e3eedc"} },
+  { say: "The same shape applies to counters. Two <code>+1</code> operations under LWW leave the counter at 1; a G-Counter keeps a per-replica tally and sums them, giving 2.", text: {"ex-lwwv":"counter: +1 and +1 → 1","ex-crdtv":"counter: +1 and +1 → 2","ex-at":"Dublin tally: 1","ex-bt":"Sydney tally: 1","ex-av":"merged: sum of per-replica counts","ex-bv":"merged: sum of per-replica counts"}, fill: {"ex-lwwv":"#c53b3b","ex-av":"#5f6f66","ex-bv":"#5f6f66"} },
+  { say: "CRDTs are not free: they only exist for data shapes whose merge is commutative, they carry per-replica metadata, and deletes need tombstones. But they beat LWW wherever losing a write is worse than carrying the overhead.", unhl: ["ex-crdt"], text: {"ex-rest":"choose the rule before the conflict, because the default is silent data loss","ex-v":"LWW for caches and presence; CRDTs or sibling versions for anything a user typed"}, fill: {"ex-v":"#23362e","ex-verd":"#e8ece2"} },
+]);
+</script>
+</body>
+</html>

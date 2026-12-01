@@ -1,0 +1,920 @@
+title: Fan-out on write vs fan-out on read
+slug: fan-out
+tagline: Do the work once for every reader, or once per read. There is no third option — only a mix.
+asof: Dec 2026 · the patterns behind Twitter, Instagram and every activity feed since
+description: "Fan-out cheatsheet: push versus pull timelines, write and read amplification, the celebrity threshold, hybrid fan-out, backfill, deletes and how to pick using the read-to-write ratio."
+aliases:
+  - Fan-out
+  - fan-out on write
+  - fan-out on read
+  - push model
+  - pull model
+  - hybrid fan-out
+  - materialized timeline
+  - write amplification
+  - read amplification
+  - timeline
+  - activity feed
+  - inbox pattern
+keywords:
+  - fan-out
+  - feed
+  - timeline
+  - push vs pull
+  - write amplification
+  - system design
+  - social network
+  - materialized view
+  - celebrity problem
+  - scalability
+related: [ hot-partitions, eventual-consistency, caching-strategies, cqrs, kafka ]
+overview:
+  - "Any system where one event must appear for many people faces the same question: do you compute each person's view when the event happens, or when they ask for it? Timelines, notification inboxes, activity feeds, shared dashboards and chat all have this shape."
+  - "**Fan-out on write** (push) does the work once per recipient at write time, inserting a row into every follower's timeline. Reads become a single ordered lookup — fast, cheap, and the same cost for everyone. **Fan-out on read** (pull) stores the event once and assembles each timeline at request time by gathering from everyone the reader follows."
+  - "The choice is an arithmetic one — compare the read rate to the write rate and the fan-out factor — right up until a celebrity arrives. One account with 200 million followers makes push impossible and pull trivial, which is why every real system is a **hybrid**: push for ordinary accounts, pull for the few that would break it, merged at read time."
+architecture:
+  svg: fan-out/architecture.svg
+  alt: Fan-out on write pushing a post into every follower timeline, fan-out on read gathering posts at request time, and the hybrid that combines them
+  caption: The same timeline, built at write time or at read time — and in practice, both at once.
+howItWorks:
+  - md: The first animation follows a post through write-time fan-out, including what happens when the author has a very large following. The second builds the same timeline at read time, then combines the two.
+  - note: reads outnumber writes ~100:1 in a feed. that is the whole argument for push.
+  - anim:
+      id: anim-write
+      title: 1 · Fan-out on write, and the account that breaks it
+      svg: fan-out/anim-write.svg
+      alt: A post fanned out into every follower timeline at write time, then the same process attempted for an account with two hundred million followers
+      steps:
+        - say: Ada posts. The post itself is one row, written immediately, and the response returns.
+          hl: [ fw-post ]
+          text:
+            fw-postt: "INSERT INTO posts — 1 row"
+            fw-postt2: "the user's request ends here"
+        - say: The real work is handed to a queue. Doing it inline would make posting as slow as the author's follower count.
+          unhl: [ fw-post ]
+          hl: [ fw-q ]
+          text:
+            fw-qt: "job: fan_out(post 8821, author ada)"
+            fw-qt2: "asynchronous — the author is not waiting"
+        - say: A worker reads her follower list and inserts one timeline row per follower. Three hundred small writes, spread over a few hundred milliseconds.
+          unhl: [ fw-q ]
+          hl: [ fw-tl ]
+          text:
+            fw-tlt: "300 inserts, one per follower"
+            fw-tlt2: "timeline:ben, timeline:cleo, timeline:dai, …"
+            fw-tlt3: "each row: (follower_id, created_at, post_id)"
+          fill:
+            fw-tlt2: "#2f6b3f"
+        - say: "Now the payoff. Ben opens the app and his timeline is already assembled, sorted and paginated — one range query against one partition."
+          unhl: [ fw-tl ]
+          hl: [ fw-read ]
+          text:
+            fw-readt: "SELECT … FROM timeline WHERE user_id = 'ben' ORDER BY created_at DESC LIMIT 20"
+            fw-readt2: "one partition, one sequential read, no merge, no ranking at request time"
+          fill:
+            fw-readt2: "#2f6b3f"
+        - say: "The arithmetic is why this wins. A feed is read far more often than it is written, so paying 300 writes once to make a million reads cheap is an excellent trade."
+          unhl: [ fw-read ]
+          hl: [ fw-cost ]
+          text:
+            fw-costt: "1 post × 300 followers = 300 writes · every read is 1 query"
+            fw-costt2: "at a 100:1 read-to-write ratio, the writes are rounding error"
+            fw-v: "push wins whenever reads dominate and fan-out is bounded"
+          fill:
+            fw-v: "#2f6b3f"
+            fw-verd: "#e3eedc"
+        - say: "Then the same code runs for an account with 200 million followers. The formula has not changed; only one number in it has."
+          unhl: [ fw-cost ]
+          hl: [ fw-post ]
+          text:
+            fw-phase: "the same code path, for an account with 200,000,000 followers"
+            fw-postt: "INSERT INTO posts — 1 row"
+            fw-postt2: "still instant for the author"
+            fw-costt: "1 post × 200,000,000 followers = 200,000,000 writes"
+            fw-costt2: "at 50,000 writes/s of fan-out capacity, that is over an hour"
+          fill:
+            fw-costt: "#c53b3b"
+            fw-costt2: "#c53b3b"
+        - say: "So the post appears for the first followers in seconds and for the last ones an hour later. People reply to something half the audience has not seen."
+          unhl: [ fw-post ]
+          hl: [ fw-tl ]
+          text:
+            fw-tlt: "2,000,000 of 200,000,000 timelines updated"
+            fw-tlt2: "estimated completion: 68 minutes"
+            fw-tlt3: "replies are already arriving from the users who got it first"
+            fw-v: "fan-out lag becomes visible as conversations out of order"
+          fill:
+            fw-tlt: "#c53b3b"
+            fw-tlt2: "#c53b3b"
+            fw-v: "#c53b3b"
+            fw-verd: "#f9e3df"
+        - say: "And the queue is now full of this one job. Everyone else's posts wait behind it, so one celebrity delays the entire platform's feed."
+          unhl: [ fw-tl ]
+          hl: [ fw-q ]
+          text:
+            fw-qt: "queue depth: 340,000,000 pending inserts"
+            fw-qt2: "every other author's fan-out is stuck behind this one"
+            fw-v: "head-of-line blocking: one account degrades the feed for everybody"
+          fill:
+            fw-qt: "#c53b3b"
+        - say: "A delete is worse. Removing the post means finding and deleting 200 million rows, and an edit means updating them — the materialised copies all have to be chased."
+          unhl: [ fw-q ]
+          text:
+            fw-readn: "what deletion costs"
+            fw-readt: "DELETE FROM timeline WHERE post_id = 8821   — across 200,000,000 rows"
+            fw-readt2: "most systems instead filter deleted posts at read time and clean up lazily"
+            fw-v: "every materialised copy is a copy you must maintain forever"
+          fill:
+            fw-readt: "#c53b3b"
+        - say: "None of which is a bug in push. It is push meeting a fan-out factor it was never suited to, which is exactly the boundary the hybrid draws."
+          text:
+            fw-phase: "push is right for the 99.99% — and catastrophic for the rest"
+            fw-costt: "cost of push = followers per post. Bounded → fine. Unbounded → impossible."
+            fw-costt2: "so bound it: push below a threshold, pull above it"
+            fw-v: "the next animation builds the other half"
+          fill:
+            fw-costt: "#5f6f66"
+            fw-costt2: "#5f6f66"
+            fw-v: "#23362e"
+            fw-verd: "#e8ece2"
+  - anim:
+      id: anim-read
+      title: 2 · Fan-out on read, and the hybrid everyone ships
+      svg: fan-out/anim-read.svg
+      alt: A timeline assembled at read time from each followed account, and the hybrid that merges a pushed timeline with pulled celebrity posts
+      steps:
+        - say: Pure pull. Nothing was prepared when anyone posted, so Ben's timeline does not exist until he asks for it.
+          hl: [ fr-req ]
+          text:
+            fr-reqt: "Ben follows 400 accounts"
+            fr-reqt2: "no stored timeline for him"
+        - say: The service reads his follow list and fetches the most recent posts from each account he follows.
+          unhl: [ fr-req ]
+          hl: [ fr-src ]
+          text:
+            fr-srct: "400 lookups: recent posts per followed account"
+            fr-srct2: "issued in parallel, latency set by the slowest"
+            fr-srct3: "most will contribute nothing to the first page"
+        - say: Then it merges them by time, ranks them, and returns the first twenty.
+          unhl: [ fr-src ]
+          hl: [ fr-merge ]
+          text:
+            fr-merget: "merge-sort 400 streams → rank → take 20"
+            fr-merget2: "every request, for every user"
+            fr-costt: "cost: 400 reads + a merge, per request"
+            fr-costt2: "a write was 1 insert — whoever posted it"
+          fill:
+            fr-costt: "#c53b3b"
+        - say: "What pull buys is real. Writes are O(1) for any author, the result is always current, there is nothing to backfill when someone follows, and a delete takes effect immediately everywhere."
+          unhl: [ fr-merge ]
+          text:
+            fr-merget: "always fresh — no stored copies to maintain"
+            fr-merget2: "new follow: effective instantly, with no backfill"
+            fr-v: "pull is correct and simple; it is just expensive per read"
+          fill:
+            fr-v: "#2f6b3f"
+            fr-verd: "#e3eedc"
+        - say: "What it costs is also real, and it lands on the operation that happens a hundred times more often. Pure pull is only viable when readers are few or follow lists are short."
+          text:
+            fr-costt: "400 reads per timeline view × every view × every user"
+            fr-costt2: "the expensive path is the one on the user's critical path"
+            fr-v: "pull puts the work where the traffic is"
+          fill:
+            fr-v: "#c53b3b"
+            fr-verd: "#f9e3df"
+        - say: "So split the problem by follower count. Ordinary accounts — almost everyone — are pushed into Ben's timeline when they post, exactly as in the first animation."
+          hl: [ fr-push ]
+          text:
+            fr-hyn: "the hybrid: split by follower count"
+            fr-pusht: "396 ordinary accounts → pushed at write time"
+            fr-pusht2: "already in timeline:ben, sorted, one read"
+            fr-v: "bounded fan-out stays on the cheap path"
+          fill:
+            fr-push: "#e3eedc"
+            fr-pusht: "#23362e"
+            fr-v: "#2f6b3f"
+            fr-verd: "#e3eedc"
+        - say: "The four celebrities Ben follows are not pushed to anyone. Their posts are fetched at read time — four lookups, not four hundred."
+          unhl: [ fr-push ]
+          hl: [ fr-pull ]
+          text:
+            fr-pullt: "4 celebrity accounts → pulled at read time"
+            fr-pullt2: "4 lookups, cached hard: everyone reads the same rows"
+            fr-costt: "cost per timeline view: 1 read + 4 cached reads + a small merge"
+            fr-costt2: "cost per celebrity post: 1 insert, for 200,000,000 followers"
+          fill:
+            fr-pull: "#e3eedc"
+            fr-pullt: "#23362e"
+            fr-costt: "#2f6b3f"
+            fr-costt2: "#2f6b3f"
+        - say: "Merging the two at read time gives one timeline. Both halves are cheap, and the expensive case has been removed rather than optimised."
+          unhl: [ fr-pull ]
+          hl: [ fr-merge ]
+          text:
+            fr-merget: "merge: pushed timeline + 4 pulled streams"
+            fr-merget2: "5 streams, not 400 — and 4 of them are cache hits"
+            fr-v: "push the bounded, pull the unbounded, merge at read"
+          fill:
+            fr-v: "#2f6b3f"
+            fr-verd: "#e3eedc"
+        - say: "The threshold is a parameter, usually in the tens of thousands of followers. Set it from fan-out capacity: the point where one post's push would take longer than your acceptable lag."
+          unhl: [ fr-merge ]
+          text:
+            fr-hyn: "where to put the threshold"
+            fr-pusht: "threshold ≈ (acceptable lag) × (fan-out writes per second)"
+            fr-pusht2: "30 s × 50,000/s ≈ 1,500,000 — then round down for headroom"
+            fr-pullt: "celebrity reads are shared by millions, so they cache almost perfectly"
+            fr-pullt2: "which is why the pulled half costs almost nothing"
+        - say: "Two details make or break it. Crossing the threshold must not duplicate or drop posts, and the read path must deduplicate — because a post pushed before promotion will also be pulled afterwards."
+          text:
+            fr-costt: "on promotion: stop pushing, start pulling — and dedupe by post id at read"
+            fr-costt2: "on demotion: backfill recent posts into timelines, or accept a gap"
+            fr-v: "the threshold crossing is where the subtle bugs live"
+          fill:
+            fr-v: "#23362e"
+            fr-verd: "#e8ece2"
+        - say: "The general rule generalises beyond feeds. Precompute per recipient when fan-out is bounded and reads dominate; compute on demand when fan-out is unbounded or reads are rare; and never apply one answer to a non-uniform population."
+          text:
+            fr-phase: "notifications, shared dashboards, chat, search indexes — the same decision"
+            fr-v: "bounded fan-out + read-heavy → push. Otherwise → pull. Both, in practice."
+          fill:
+            fr-v: "#2f6b3f"
+            fr-verd: "#e3eedc"
+concepts:
+  - term: Fan-out on write
+    short: Computing each recipient's view when the event happens, so reads are a single lookup.
+    see: [ Fan-out on read, Materialized timeline, Write amplification ]
+    detail: |-
+      Also called push, or the inbox model. When something is published, the system writes one row into every recipient's timeline. Reads then become a single ordered range query over one partition, which is as cheap as a feed read can be.
+
+      It is the right default for feeds because reads dominate writes by roughly two orders of magnitude, and because the write-side work is asynchronous — it can be queued, retried and throttled without the author waiting.
+
+      #### Cost shape
+
+      | Operation | Cost |
+      | --- | --- |
+      | Write | O(followers) |
+      | Read | O(page size) |
+      | Storage | one row per recipient per item |
+      | New follow | a backfill, or a gap |
+
+      #### How it relates
+
+      - It is the opposite trade from **fan-out on read**, and its failure case is exactly the **celebrity threshold**.
+  - term: Fan-out on read
+    short: Storing the event once and assembling each view at request time from its sources.
+    see: [ Fan-out on write, Read amplification, Hybrid fan-out ]
+    detail: |-
+      Also called pull. A post is one row. When a reader asks for their timeline, the service looks up who they follow, fetches recent items from each, merges by time or rank, and returns a page.
+
+      Writes are O(1) regardless of audience size, results are always current, following someone takes effect immediately, and a delete is genuinely a delete. The cost is that every read does the work, and it does it on the user's critical path.
+
+      #### Cost shape
+
+      | Operation | Cost |
+      | --- | --- |
+      | Write | O(1) |
+      | Read | O(followees) plus a merge |
+      | Storage | one row per item |
+      | New follow | instant, nothing to do |
+
+      #### How it relates
+
+      - It is what **hybrid fan-out** uses for the accounts that **fan-out on write** cannot serve.
+  - term: Materialized timeline
+    short: The stored, per-recipient list that push maintains — a materialised view with a user as its key.
+    see: [ Fan-out on write, Storage cost, Trimming ]
+    detail: |-
+      Physically it is a table partitioned by recipient and clustered by time descending, holding post ids rather than post bodies. Keeping it to ids means an edit to a post is visible everywhere without touching any timeline, and the rows stay small.
+
+      It is a derived structure, which has a useful implication: it can always be rebuilt from posts and follows. That makes it safe to trim aggressively, to store in a cheaper or faster store than the source of truth, and to lose without data loss.
+
+      #### Row layout
+
+      | Column | Why |
+      | --- | --- |
+      | `user_id` | partition key |
+      | `created_at DESC` | clustering, for paging |
+      | `post_id` | the reference, not the body |
+      | `author_id` | filter blocks and mutes cheaply |
+
+      #### How it relates
+
+      - **Trimming** keeps it bounded, and its derived nature is why that is safe.
+  - term: Write amplification
+    short: How many physical writes one logical event causes — the number that decides whether push is viable.
+    see: [ Fan-out on write, Celebrity threshold, Fan-out worker ]
+    detail: |-
+      In push, amplification equals the author's follower count. The median is tiny and the tail is enormous: most accounts have a few hundred followers, and a handful have hundreds of millions. Planning from the mean, or worse from your own test account, gets the capacity wrong by four orders of magnitude.
+
+      Total fan-out load is the sum of followers over all posts, not posts times average followers, because posting rate and follower count are correlated.
+
+      #### A rough sizing
+
+      | Metric | Example |
+      | --- | --- |
+      | Posts per second | 5,000 |
+      | Median followers | ~200 |
+      | Mean followers | ~700 (tail-dragged) |
+      | Fan-out writes per second | ~3.5 M |
+      | Of which from the top 0.01% | the majority |
+
+      #### How it relates
+
+      - The **celebrity threshold** is where this number stops being payable.
+  - term: Read amplification
+    short: How many reads one timeline request causes — the cost pull pays on every view.
+    see: [ Fan-out on read, Timeline cache, Hybrid fan-out ]
+    detail: |-
+      In pull, it is the number of accounts a reader follows, each contributing a lookup and a merge input. Four hundred parallel reads per timeline view is both expensive and a tail-latency amplifier: p99 on any one source becomes close to p50 for the request.
+
+      Two things make it tolerable. Most sources contribute nothing to the first page, so a cheap recency filter prunes them, and the popular sources are shared across millions of readers and cache almost perfectly.
+
+      #### Reducing it
+
+      | Technique | Effect |
+      | --- | --- |
+      | Cache popular authors' recent posts | most of the win |
+      | Prune sources with no recent activity | cuts the fan-out hard |
+      | Cap at the top N sources by affinity | bounded, slightly lossy |
+      | Cache the merged result briefly | one merge serves many requests |
+
+      #### How it relates
+
+      - It is why pure **fan-out on read** rarely survives alone at scale.
+  - term: Hybrid fan-out
+    short: Push for ordinary accounts, pull for accounts above a follower threshold, merged at read time.
+    see: [ Celebrity threshold, Fan-out on write, Fan-out on read ]
+    detail: |-
+      What every production feed actually does. Each half is used where it is cheap: push handles bounded fan-out and makes the common read trivial; pull handles unbounded fan-out and makes the celebrity write trivial.
+
+      The read path becomes a merge of two sources — the materialised timeline plus a small number of pulled streams — and because celebrity posts are read by everyone, that pulled half is almost entirely cache hits.
+
+      #### Which path, by account
+
+      | Account | Path |
+      | --- | --- |
+      | Under the threshold | pushed at write time |
+      | Over the threshold | pulled at read time |
+      | Reader's own posts | usually pushed |
+      | A muted or blocked author | filtered at read, either way |
+
+      #### How it relates
+
+      - It is the **celebrity problem** solved by splitting the population rather than compromising on one mechanism.
+  - term: Celebrity threshold
+    short: The follower count above which an account stops being pushed — a tuning parameter, not a constant.
+    see: [ Hybrid fan-out, Write amplification, Promotion and demotion ]
+    detail: |-
+      Derive it rather than guessing: multiply your fan-out throughput by the longest acceptable delivery lag. If workers sustain 50,000 inserts per second and 30 seconds of lag is acceptable, a post costing 1.5 million writes is the boundary — then round down for headroom and for the fact that several large accounts may post at once.
+
+      Published thresholds vary enormously because the inputs do. The number matters less than having one, applying it consistently, and handling the crossing correctly.
+
+      #### Inputs
+
+      | Input | Effect |
+      | --- | --- |
+      | Fan-out writes per second | raises the threshold |
+      | Acceptable lag | raises the threshold |
+      | Concurrent large posters | lowers it |
+      | Read-path merge budget | lowers it (fewer pulled sources) |
+
+      #### How it relates
+
+      - Crossing it in either direction is **promotion and demotion**, which is where the subtle bugs are.
+  - term: Promotion and demotion
+    short: Moving an account across the threshold without duplicating or losing posts in anyone's timeline.
+    see: [ Celebrity threshold, Deduplication, Backfill ]
+    detail: |-
+      On promotion, posts already pushed stay in timelines while new ones are pulled — so the same post can arrive by both routes and must be deduplicated by id at read time. On demotion, posts made while the account was pulled were never pushed, so a reader who was relying on the pulled path loses them unless you backfill.
+
+      The usual approach is to record the timestamp of the transition with the account, so the read path knows to pull only posts after it, and to add hysteresis so an account near the boundary does not oscillate.
+
+      #### Handling
+
+      | Event | Required |
+      | --- | --- |
+      | Promotion | record the timestamp; dedupe at read |
+      | Demotion | backfill recent posts, or keep pulling older ones |
+      | Oscillation | hysteresis — separate up and down thresholds |
+
+      #### How it relates
+
+      - It is the operational edge of the **celebrity threshold**, and the reason **deduplication** is mandatory.
+  - term: Deduplication
+    short: Filtering repeated post ids at read time, because the hybrid can deliver the same post twice.
+    see: [ Promotion and demotion, Hybrid fan-out, Idempotent fan-out ]
+    detail: |-
+      Two sources mean two chances to deliver the same item: a post pushed before an author's promotion and pulled after it, a fan-out job retried after a partial failure, or a reader who follows an account through two different paths.
+
+      The fix is cheap — keep a set of ids seen while assembling a page and skip repeats — but it must exist, because users notice duplicates immediately and they look like data corruption.
+
+      #### Sources of duplicates
+
+      | Cause | Fix |
+      | --- | --- |
+      | Promotion overlap | dedupe by post id at read |
+      | Retried fan-out job | idempotent inserts on (user, post) |
+      | Several delivery paths | one dedupe set per page |
+
+      #### How it relates
+
+      - **Idempotent fan-out** removes the write-side duplicates; read-side dedupe handles the rest.
+  - term: Idempotent fan-out
+    short: Making the delivery write safe to repeat, because the worker queue will deliver some jobs twice.
+    see: [ Fan-out worker, Deduplication, Backfill ]
+    detail: |-
+      A fan-out job that fails halfway must be retried, and a queue that guarantees at-least-once delivery will replay jobs. If inserting into a timeline is not idempotent, every retry produces duplicates for the followers already processed.
+
+      The fix is in the schema: make `(user_id, post_id)` the primary key, or insert with `ON CONFLICT DO NOTHING`. Then a retry is free and workers can be aggressive about retrying.
+
+      ```sql
+      INSERT INTO timeline (user_id, created_at, post_id)
+      VALUES (…) ON CONFLICT (user_id, post_id) DO NOTHING;
+      ```
+
+      #### Also needed
+
+      | Concern | Approach |
+      | --- | --- |
+      | Partial completion | checkpoint the follower cursor |
+      | Job replay | idempotent insert |
+      | Ordering | timeline is sorted by `created_at`, not arrival |
+
+      #### How it relates
+
+      - Idempotency is the general treatment; this is its most common application in a feed.
+  - term: Fan-out worker
+    short: The asynchronous process that performs the pushes, and the queue that must not be blocked by one job.
+    see: [ Write amplification, Idempotent fan-out, Backpressure ]
+    detail: |-
+      Fan-out never runs inline: the author would wait for their follower count. A queue, a pool of workers and a checkpoint per job are the standard shape.
+
+      The design detail that matters is chunking. One job per post means a large account's job blocks the queue for everyone — head-of-line blocking. Splitting into chunks of a few thousand followers each, on a separate queue for large accounts, keeps ordinary posts flowing.
+
+      #### Queue design
+
+      | Choice | Why |
+      | --- | --- |
+      | Chunk per ~1,000 followers | avoids head-of-line blocking |
+      | Separate queue for large accounts | ordinary posts stay fast |
+      | Checkpoint the follower cursor | a retry resumes, not restarts |
+      | Rate-limit per author | one account cannot starve the rest |
+
+      #### How it relates
+
+      - Backpressure and load shedding describe what the queue should do when it cannot keep up.
+  - term: Backfill
+    short: Populating a timeline with existing posts — needed when someone follows, or when the model changes.
+    see: [ Materialized timeline, Promotion and demotion, Trimming ]
+    detail: |-
+      Push stores a per-recipient copy, so a new follow has no effect on history unless you go and insert it. Three options: backfill the last N posts from the new followee, show nothing from them until they next post, or merge their recent posts at read time for a while.
+
+      The same problem appears on a larger scale when the fan-out logic changes or a timeline store is lost. Because the timeline is derived, a full rebuild is always possible — but it must be rate-limited, or the rebuild becomes its own outage.
+
+      #### Options on a new follow
+
+      | Option | Cost |
+      | --- | --- |
+      | Backfill last 20 posts | a few writes, instant effect |
+      | Nothing until the next post | free, feels broken |
+      | Merge at read for 24 h | a little read cost, no writes |
+
+      #### How it relates
+
+      - It is the maintenance cost of a **materialized timeline** that pull never pays.
+  - term: Trimming
+    short: Capping each timeline at a fixed length, because nobody scrolls past the first few hundred items.
+    see: [ Materialized timeline, Storage cost, Pagination ]
+    detail: |-
+      A stored timeline grows forever unless someone stops it. Capping at 500 to 1,000 entries bounds storage at a predictable number and keeps partitions small — and it costs almost nothing, because deep scrolling is rare.
+
+      When a reader does page past the cap, fall back to assembling older pages by pull. That path is slow and almost never taken, which is exactly the right place to put slow code.
+
+      #### Sizing
+
+      | Cap | Covers |
+      | --- | --- |
+      | 200 | a few screens |
+      | 800 | typical; days of a busy feed |
+      | Unbounded | storage grows without limit |
+
+      #### How it relates
+
+      - It bounds **storage cost**, and the overflow path is ordinary **fan-out on read**.
+  - term: Storage cost
+    short: Push stores one row per recipient per item; the multiplier is the follower graph.
+    see: [ Materialized timeline, Trimming, Write amplification ]
+    detail: |-
+      A timeline row of roughly 30 bytes seems negligible until multiplied by every follower of every post. Trimming is what makes it predictable: with a cap of 800 entries, total storage is users × 800 × row size, independent of how much anyone posts.
+
+      That is the key property — a capped push model has storage proportional to users, not to activity, which makes capacity planning straightforward.
+
+      #### A sizing example
+
+      | Quantity | Value |
+      | --- | --- |
+      | Active users | 300 M |
+      | Cap per timeline | 800 entries |
+      | Row size | ~30 B |
+      | Total | ~7 TB, flat |
+
+      #### How it relates
+
+      - **Trimming** is what converts an unbounded number into this one.
+  - term: Timeline cache
+    short: Keeping hot timelines and popular authors' recent posts in memory, which is where most of the win is.
+    see: [ Read amplification, Hybrid fan-out, Pagination ]
+    detail: |-
+      Active users read their timeline many times a day, so caching the first page per user removes most read traffic from the database. On the pull side, caching each celebrity's recent posts is even more effective — millions of readers share the same few rows.
+
+      Redis lists or sorted sets are the usual home, with the database as the durable copy. Because the timeline is derived, a cold cache is a latency problem and never a correctness one.
+
+      #### What to cache
+
+      | Item | Hit rate |
+      | --- | --- |
+      | First page per active user | very high |
+      | Celebrity recent posts | extremely high, shared |
+      | Post bodies by id | high |
+      | Deep pages | low — do not bother |
+
+      #### How it relates
+
+      - It is what makes the pulled half of **hybrid fan-out** nearly free.
+  - term: Pagination
+    short: Cursor-based paging over a timeline, because offsets break the moment anything is inserted.
+    see: [ Trimming, Timeline cache, Deduplication ]
+    detail: |-
+      A timeline has items inserted at the head constantly, so `OFFSET 20` returns items the reader already saw and skips others. The only correct approach is a cursor — the sort key of the last item returned — and paging strictly after it.
+
+      In a hybrid the cursor must cover both sources, so it is usually an encoded composite: the timestamp plus a tiebreaker id, interpreted identically by the pushed read and the pulled merge.
+
+      #### Approaches
+
+      | Approach | Verdict |
+      | --- | --- |
+      | `OFFSET` / `LIMIT` | broken on an active feed |
+      | Cursor on `(created_at, post_id)` | correct and cheap |
+      | Opaque encoded cursor | correct, and hides the schema |
+
+      #### How it relates
+
+      - It must behave identically across both halves of **hybrid fan-out**, or pages overlap.
+  - term: Deletes and edits
+    short: Push copies references into millions of places; removing something means finding them all, or filtering at read.
+    see: [ Materialized timeline, Hybrid fan-out, Trimming ]
+    detail: |-
+      Storing post ids rather than bodies means an edit needs no timeline work at all — the body is fetched by id at render time. Deletes are harder: the reference remains in every timeline it reached.
+
+      Nearly every system filters at read time instead of chasing the rows. Mark the post deleted, have the render path skip it, and let trimming remove the dangling references over time. The same mechanism handles blocks, mutes and moderation, which must take effect immediately in timelines written long ago.
+
+      #### Strategy
+
+      | Change | Approach |
+      | --- | --- |
+      | Edit a post | nothing — bodies live by id |
+      | Delete a post | mark deleted, filter at read |
+      | Block or mute an author | filter at read, by `author_id` |
+      | Account deletion | filter at read, clean up in the background |
+
+      #### How it relates
+
+      - Keeping only ids in the **materialized timeline** is what makes all of this cheap.
+  - term: Ranking
+    short: Whether the timeline is chronological or scored — and how much that changes the fan-out design.
+    see: [ Fan-out on read, Hybrid fan-out, Timeline cache ]
+    detail: |-
+      A chronological timeline is a merge by time, so push works perfectly: the stored order is the final order. A ranked timeline scores items using signals that change after the post was written — engagement, recency decay, the reader's own behaviour — so the final order cannot be fixed at write time.
+
+      The usual compromise keeps push as a candidate generator and ranks the candidates at read time. You still get one cheap read, and ranking operates on a few hundred items rather than the whole corpus.
+
+      #### Where ranking happens
+
+      | Timeline | Fan-out | Ranking |
+      | --- | --- | --- |
+      | Chronological | push | none needed |
+      | Ranked | push for candidates | at read, over ~500 items |
+      | Ranked, recommendation-led | pull or retrieval | at read, over a candidate set |
+
+      #### How it relates
+
+      - It changes what the **materialized timeline** stores: a final order, or a candidate pool.
+  - term: Read-to-write ratio
+    short: The number that decides push versus pull, before any other consideration.
+    see: [ Fan-out on write, Fan-out on read, Write amplification ]
+    detail: |-
+      Push moves work from reads to writes, so it wins when reads are more frequent. Pull does the reverse. Compare total work: push costs `writes × fan-out`, pull costs `reads × followees`.
+
+      Feeds are overwhelmingly read-heavy, which is why push is the default. Invert the ratio — a notification inbox that is written constantly and read occasionally, or an audit log nobody opens — and pull is obviously right.
+
+      #### Worked comparison
+
+      | Workload | Push | Pull | Winner |
+      | --- | --- | --- | --- |
+      | Social feed, 100:1 reads | 300 writes/post | 400 reads/view | push |
+      | Rarely-read inbox, 1:100 | 300 writes/event | few reads | pull |
+      | Group chat, 50 members | 50 writes/message | 50 reads/open | either |
+      | Celebrity post | 200 M writes | 1 cached read | pull |
+
+      #### How it relates
+
+      - Apply it per population, not globally — that observation is exactly **hybrid fan-out**.
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: store post ids in timelines, never post bodies — it makes edits, deletes and moderation cheap
+  groups:
+    - group: Schema
+      items:
+        - code: |-
+            -- the materialised timeline: references only, capped, partitioned by reader
+            CREATE TABLE timeline (
+              user_id    bigint    NOT NULL,       -- partition key: the READER
+              created_at timestamptz NOT NULL,     -- the POST's time, not the insert time
+              post_id    bigint    NOT NULL,
+              author_id  bigint    NOT NULL,       -- so blocks and mutes filter cheaply
+              PRIMARY KEY (user_id, created_at DESC, post_id)
+            );
+
+            -- authors above the threshold are never pushed; the read path pulls them
+            ALTER TABLE accounts
+              ADD COLUMN fanout_mode text NOT NULL DEFAULT 'push',   -- push | pull
+              ADD COLUMN promoted_at timestamptz;                    -- dedupe boundary
+          what: "`promoted_at` is what lets the read path pull only posts made after promotion, so the pushed ones are not fetched twice."
+        - code: |-
+            -- Cassandra shape: identical idea, with the cap enforced by TTL or by trimming
+            CREATE TABLE timeline (
+              user_id    uuid,
+              created_at timestamp,
+              post_id    uuid,
+              author_id  uuid,
+              PRIMARY KEY ((user_id), created_at, post_id)
+            ) WITH CLUSTERING ORDER BY (created_at DESC);
+          what: One partition per reader, sorted the way the screen wants it. The whole point of push is that this read needs no work at all.
+    - group: The fan-out worker
+      items:
+        - lang: csharp
+          code: |-
+            // chunked so one enormous author cannot block everyone else's posts
+            public async Task FanOutAsync(long postId, long authorId, DateTimeOffset at, CancellationToken ct)
+            {
+                var author = await _accounts.GetAsync(authorId, ct);
+                if (author.FanoutMode == "pull") return;          // celebrity: readers pull instead
+
+                await foreach (var chunk in _follows.StreamFollowersAsync(authorId, chunkSize: 1_000, ct))
+                {
+                    await _db.ExecuteAsync("""
+                        INSERT INTO timeline (user_id, created_at, post_id, author_id)
+                        SELECT unnest(@users), @at, @post, @author
+                        ON CONFLICT (user_id, post_id) DO NOTHING
+                        """, new { users = chunk, at, post = postId, author = authorId });
+
+                    await _checkpoint.SaveAsync(postId, chunk[^1], ct);   // a retry resumes here
+                }
+            }
+          what: "Three things make this safe: skip pull-mode authors, insert idempotently, and checkpoint so a retry resumes instead of starting over."
+        - lang: python
+          code: |-
+            # put large accounts on their own queue, or ordinary posts wait behind them
+            async def enqueue_fanout(post_id: int, author_id: int) -> None:
+                followers = await follows.count(author_id)
+                queue = "fanout.bulk" if followers > 100_000 else "fanout.fast"
+                await broker.publish(queue, {"post_id": post_id, "author_id": author_id})
+
+            # fast queue: many workers, small jobs, low latency
+            # bulk queue: few workers, rate-limited, latency is allowed to be minutes
+          what: Head-of-line blocking is the failure people hit first. Two queues is the cheapest possible fix and it works.
+    - group: Reading a hybrid timeline
+      items:
+        - lang: csharp
+          code: |-
+            public async Task<Page> GetTimelineAsync(long userId, Cursor? cursor, int limit, CancellationToken ct)
+            {
+                var pushed  = _timeline.ReadAsync(userId, cursor, limit, ct);         // 1 query
+                var pullIds = await _follows.GetPullModeFolloweesAsync(userId, ct);   // usually < 10
+                var pulled  = Task.WhenAll(pullIds.Select(a => _posts.RecentAsync(a, cursor, limit, ct)));
+
+                await Task.WhenAll(pushed, pulled);
+
+                return MergeByTime(pushed.Result, pulled.Result)
+                    .DistinctBy(p => p.PostId)              // promotion overlap: dedupe is mandatory
+                    .Where(p => !blocked.Contains(p.AuthorId) && !p.IsDeleted)
+                    .Take(limit)
+                    .ToPage();
+            }
+          what: Both halves run in parallel, and the pulled half is nearly all cache hits because every reader wants the same celebrity rows.
+        - lang: python
+          code: |-
+            # cursor pagination: OFFSET is wrong on a feed that is constantly prepended to
+            async def page(user_id: int, after: tuple[datetime, int] | None, limit: int = 20):
+                ts, pid = after or (datetime.max, 0)
+                return await db.fetch(
+                    """
+                    SELECT post_id, created_at, author_id FROM timeline
+                     WHERE user_id = $1 AND (created_at, post_id) < ($2, $3)
+                     ORDER BY created_at DESC, post_id DESC
+                     LIMIT $4
+                    """, user_id, ts, pid, limit)
+            # the tiebreaker on post_id is what stops items repeating across pages
+          what: The composite cursor must be interpreted identically by the pushed read and the pulled merge, or pages overlap at the seam.
+    - group: Caching
+      items:
+        - lang: csharp
+          code: |-
+            // the pulled half is shared by everyone, so cache it hard
+            var recent = await _cache.GetOrCreateAsync($"author:{authorId}:recent",
+                async e =>
+                {
+                    e.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(10);
+                    return await _posts.RecentAsync(authorId, limit: 50);
+                });
+
+            // 10 seconds of staleness; millions of readers share one database read
+          what: A ten-second TTL on a celebrity's recent posts removes essentially all read load from the pull path. Add single-flight to avoid the stampede.
+        - code: |-
+            # Redis: the first page of a timeline as a sorted set, score = timestamp
+            ZADD timeline:ben 1764590642 "post:8821"
+            ZREMRANGEBYRANK timeline:ben 0 -801      # trim to the newest 800
+            ZREVRANGEBYSCORE timeline:ben "(1764590000" -inf LIMIT 0 20
+          what: "`ZADD` plus a trim is the whole push path in a cache. The database copy exists so a cache loss is a latency event, not data loss."
+    - group: Trimming and backfill
+      items:
+        - code: |-
+            -- bound every timeline; deep scrolling falls back to the pull path
+            DELETE FROM timeline t
+             WHERE t.user_id = $1
+               AND t.created_at < (
+                 SELECT created_at FROM timeline
+                  WHERE user_id = $1
+                  ORDER BY created_at DESC
+                  OFFSET 800 LIMIT 1);
+          what: Storage then scales with users rather than with activity — a flat, predictable number you can put in a capacity plan.
+        - lang: python
+          code: |-
+            # a new follow has no history in the timeline unless you put it there
+            async def on_follow(follower: int, followee: int) -> None:
+                if await accounts.fanout_mode(followee) == "pull":
+                    return                      # read path will pull them anyway
+                recent = await posts.recent(followee, limit=20)
+                await timeline.insert_many(follower, recent)     # idempotent insert
+          what: Twenty rows makes the follow feel instant. Skipping it means the new followee appears not to exist until their next post.
+    - group: Sizing the threshold
+      items:
+        - code: |-
+            threshold ≈ fan_out_writes_per_second × acceptable_lag_seconds
+
+            # 50,000 writes/s × 30 s = 1,500,000 followers
+            # then divide by the number of large accounts that may post at once
+            # 1,500,000 / 10 ≈ 150,000 followers  ->  round down to 100,000
+
+            # and check the read side: pulled sources per reader must stay small
+            # median followees in pull mode should be < 10, or the merge gets expensive
+          what: Both constraints bind. Too low a threshold and readers merge dozens of streams; too high and one post stalls the fan-out queue.
+prosCons:
+  good:
+    heading: Fan-out on write — pros
+    items:
+      - A timeline read is one ordered query against one partition.
+      - Read latency is flat and predictable regardless of how many accounts a user follows.
+      - The expensive work is asynchronous, so it can be queued, retried and rate-limited.
+      - Storage is bounded and predictable once timelines are trimmed.
+      - It degrades gracefully — fan-out lag delays posts, it does not fail reads.
+      - The timeline is derived, so it can be rebuilt, cached or trimmed without risk.
+  bad:
+    heading: Fan-out on write — cons
+    items:
+      - Write cost is O(followers), which is unbounded for the accounts that matter most.
+      - One row per recipient per item multiplies storage by the follower graph.
+      - A new follow needs a backfill, and a delete leaves references in millions of timelines.
+      - Ranking signals that change after publication cannot be baked into the stored order.
+      - A large job blocks the fan-out queue for everyone unless it is chunked.
+      - Followers near the end of a large fan-out see the post much later than the first ones.
+useCases:
+  - title: A social timeline
+    body: Hybrid, always. Ordinary accounts push into follower timelines so the common read is one query; the few thousand accounts above the threshold are pulled at read time and cached, so posting is instant for them and cheap for everyone.
+  - title: A notification inbox
+    body: Notifications are per-recipient by nature and usually have a small, bounded audience — the people on a thread. Push into each inbox at write time, cap the inbox, and let unread counts come from the same structure.
+  - title: Group chat
+    body: With a membership cap in the hundreds, push gives every member an ordered inbox and a read is one query. Above the cap — a broadcast channel with a hundred thousand members — switch that channel to pull, exactly as with celebrities.
+  - title: A shared dashboard
+    body: "Written rarely, read by a handful of people, and expected to be current. Pull is obviously right: there is nothing to gain from materialising a view that changes between every pair of reads."
+  - title: Search and discovery feeds
+    body: Candidates come from retrieval rather than from a follow graph, so there is no fan-out to do at write time. The pull path generates candidates and ranks them per request, with aggressive caching of the candidate set.
+when:
+  note: compare total work — writes × fan-out against reads × followees — then special-case the tail
+  good:
+    heading: Use fan-out on write when…
+    items:
+      - Reads outnumber writes by a wide margin, as in almost any feed.
+      - The fan-out factor is bounded and roughly uniform across publishers.
+      - Read latency must be flat and predictable at the p99.
+      - A few seconds of delivery lag is acceptable.
+      - The ordering is chronological, or push is used only to generate candidates.
+  bad:
+    heading: Use fan-out on read instead when…
+    items:
+      - The publisher's audience is unbounded. Use **pull for those accounts**, pushed for the rest.
+      - Writes are frequent and reads are rare, such as an inbox nobody opens. Use **pull**.
+      - Absolute freshness matters and no delivery lag is tolerable. Use **pull**.
+      - The ordering is recomputed per reader from signals that change after publication. Use **pull, or push candidates and rank at read**.
+      - Membership changes constantly, so backfills would dominate. Use **pull**.
+gotchas:
+  items:
+    - mistake: One fan-out job per post
+      why: A post from a large account occupies a worker for minutes or hours, and every other author's fan-out waits behind it. One popular account delays the feed for the whole platform.
+      fix: chunk the follower list into jobs of about a thousand, and route large accounts to a separate rate-limited queue so ordinary posts keep flowing.
+    - mistake: Non-idempotent timeline inserts
+      why: Fan-out queues deliver at least once, and a job that fails halfway will be retried. Without idempotency, every retry duplicates the post for the followers already processed.
+      fix: make `(user_id, post_id)` the primary key and insert with `ON CONFLICT DO NOTHING`, then checkpoint the follower cursor so retries resume rather than restart.
+    - mistake: No deduplication on the read path
+      why: In a hybrid, a post pushed before an author's promotion is also pulled afterwards. Users see the same item twice, which looks exactly like corruption.
+      fix: dedupe by post id while assembling each page, and record `promoted_at` so the pull path only fetches posts made after the transition.
+    - mistake: Storing post bodies in timelines
+      why: An edit then has to update millions of copies, moderation cannot take effect retroactively, and timeline storage grows by the size of the content rather than by a reference.
+      fix: store ids only and fetch bodies by id at render time, from a cache. Edits, deletes, blocks and mutes all become read-time filters.
+    - mistake: Offset pagination
+      why: A feed has items prepended constantly, so `OFFSET 20` on the second page returns items the reader already saw and skips others. It is wrong on a live feed by construction.
+      fix: use a cursor on `(created_at, post_id)` and page strictly after it. The tiebreaker is what stops items repeating when timestamps collide.
+    - mistake: Unbounded timelines
+      why: Every timeline grows forever, storage scales with total activity rather than with users, and partitions become large enough to hurt reads and repairs.
+      fix: trim to a few hundred entries and serve deeper pages by pull. Almost nobody scrolls that far, which makes it the right place for the slow path.
+    - mistake: Picking push or pull globally
+      why: Any single answer is wrong for part of the population. Pure push cannot serve a celebrity; pure pull makes every ordinary read expensive for no reason.
+      fix: implement both paths and a threshold from day one, even if the threshold starts absurdly high. Retrofitting the second path is far harder than including it.
+    - mistake: Forgetting the new-follow backfill
+      why: With push, following someone has no effect until their next post, so a new user following fifty accounts sees an empty feed and concludes the product is broken.
+      fix: backfill the last twenty posts per new followee, or merge their recent posts at read time for the first day. Both are cheap and the difference is first-impression-sized.
+alternatives:
+  columns:
+    - Approach
+    - Best for
+    - Complexity
+    - Cost
+    - Key difference
+  rows:
+    - self: true
+      cells:
+        - "**Hybrid fan-out**"
+        - any real feed
+        - High
+        - both paths, plus a threshold
+        - —
+    - cells:
+        - "**Pure fan-out on write**"
+        - bounded audiences, read-heavy
+        - Medium
+        - O(followers) per write
+        - Simplest reads; impossible above a follower ceiling
+    - cells:
+        - "**Pure fan-out on read**"
+        - write-heavy or rarely read
+        - Low
+        - O(followees) per read
+        - Simplest writes; the cost lands on the user's critical path
+    - cells:
+        - "**Push candidates, rank at read**"
+        - ranked feeds
+        - High
+        - one read plus scoring
+        - Keeps cheap reads while allowing post-publication signals
+    - cells:
+        - "**Materialized view in the database**"
+        - small, query-shaped aggregates
+        - Low
+        - refresh cost
+        - The engine maintains it; no control over timing or partial updates
+    - cells:
+        - "**Stream processing (Kafka, Flink)**"
+        - very high volume fan-out
+        - High
+        - a streaming platform
+        - Fan-out as a pipeline with ordering, replay and backpressure built in
+    - cells:
+        - "**Cache the assembled timeline**"
+        - read-heavy pull
+        - Low
+        - staleness
+        - Makes pull affordable without materialising per recipient
+  notes:
+    - "**Pick pure push** only while every audience is genuinely bounded — and plan the pull path before that stops being true."
+    - "**Pick pure pull** for inboxes that are written far more often than they are read."
+    - "**Pick the hybrid** for anything with a follow graph; it is the only design that survives a popular user."
+    - "**Pick push-candidates-rank-at-read** when the order depends on signals that change after publication."
+    - "**Pick a stream processor** when fan-out volume is high enough that you want replay, ordering and backpressure as platform features."
+resources:
+  - url: https://www.infoq.com/presentations/Twitter-Timeline-Scalability/
+    title: Twitter — Timelines at scale
+    why: the original public account of hybrid fan-out, including why pure push failed for celebrity accounts.
+  - url: https://instagram-engineering.com/
+    title: Instagram Engineering
+    why: feed and fan-out posts from a team that solved the same problem with different constraints.
+  - url: https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf
+    title: Dynamo — Amazon's Highly Available Key-value Store
+    why: background on the storage properties that make per-recipient timelines practical.
+  - url: https://redis.io/docs/latest/develop/data-types/sorted-sets/
+    title: Redis — Sorted sets
+    why: the data structure most push implementations use for the cached first page of a timeline.
+  - url: https://martinfowler.com/bliki/CQRS.html
+    title: Martin Fowler — CQRS
+    why: fan-out on write is a read model maintained on the write path; this is the general pattern it belongs to.

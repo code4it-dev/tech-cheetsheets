@@ -1,0 +1,845 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Hot partitions · Tech cheatsheets</title>
+<meta name="description" content="Hot partitions cheatsheet: the celebrity problem, Zipf traffic, per-partition throughput ceilings, write sharding and scatter-gather, request coalescing, and how to detect skew before it pages you.">
+<meta name="aliases" content="Hot partition, hot partitions, hot key, hot shard, celebrity problem, key skew, partition skew, write sharding, key salting, scatter-gather, request coalescing, single-flight, Zipf">
+<meta name="related" content="wide-column-database, key-value-document-database, fan-out, caching-strategies, load-balancing">
+<meta name="keywords" content="hot partition, hot key, celebrity problem, skew, sharding, throttling, scalability, partitioning, caching, distributed systems">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&family=Kalam:wght@400;700&family=Work+Sans:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="../assets/notebook.css?v=94ab1103">
+<script src="../assets/site.js?v=ebce4bd2" defer></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.js" defer></script>
+</head>
+<body data-root="..">
+<div class="layout">
+  <nav class="toc" aria-label="Sections">
+    <a href="#overview">Overview</a>
+    <a href="#architecture">Architecture</a>
+    <a href="#how-it-works">How it works</a>
+    <a href="#concepts">Key concepts</a>
+    <a href="#commands">Patterns</a>
+    <a href="#pros-cons">Pros &amp; cons</a>
+    <a href="#use-cases">Use cases</a>
+    <a href="#when">When to use</a>
+    <a href="#gotchas">Gotchas</a>
+    <a href="#alternatives">Alternatives</a>
+    <a href="#resources">Resources</a>
+    <a href="#related">Related</a>
+  </nav>
+
+  <main>
+    <header class="hero" id="overview">
+      <h1>Hot partitions</h1>
+      <p class="tagline">The cluster is at 15%. One partition is on fire. Both statements are true.</p>
+      <span class="meta">As of Dec 2026 · limits from DynamoDB, Cosmos DB, Kafka and Cassandra</span>
+      <p>Partitioning assumes traffic spreads evenly across keys. It never does. Human attention follows a Zipf distribution, so the most popular item gets more traffic than the next thousand combined — one celebrity account, one viral product, one tenant that is ten times everyone else.</p>
+      <p>The damage comes from where capacity lives. Throughput is allocated <b>per partition</b>, not pooled across the cluster, so a single popular key is capped at whatever one partition can serve: about 3,000 reads and 1,000 writes per second in DynamoDB, 10,000 request units in Cosmos DB, one consumer's worth of throughput in a Kafka partition. Exceed it and those requests are throttled while every other partition sits idle.</p>
+      <p>The trap is that scaling out does nothing. The hot key hashes to exactly one partition however many you add, so the fix is never more nodes. It is one of three things: stop the requests reaching the key (cache, coalesce), split the key into several physical keys (write sharding with a scatter-gather read), or treat the celebrity differently from everyone else.</p>
+      <p class="meta">"Partition", "shard" and "physical partition" are the same idea under different vendor names. The same problem appears as a hot Kafka partition, a hot Redis key, an imbalanced consistent-hashing ring and a noisy tenant — the fixes on this page apply to all of them.</p>
+    </header>
+
+    <section id="architecture">
+      <h2>Architecture / mental model</h2>
+      <div class="diagram">
+        <svg viewBox="0 0 800 368" role="img" aria-label="Traffic following a Zipf distribution landing on hash partitions, with one partition far above its ceiling while the cluster average is low">
+          <defs>
+            <marker id="hp-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+          </defs>
+          <text x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">capacity is per partition, and traffic has never once been uniform</text>
+
+          <rect x="20" y="36" width="300" height="180" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="170" y="58" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">how traffic is actually distributed</text>
+          <text x="170" y="76" font-size="9.5" text-anchor="middle" fill="#5f6f66">requests per key, ranked &mdash; a Zipf curve</text>
+
+          <line x1="46" y1="196" x2="300" y2="196" stroke="#a9b5a6" stroke-width="1.2"/>
+          <line x1="46" y1="92" x2="46" y2="196" stroke="#a9b5a6" stroke-width="1.2"/>
+          <rect x="54" y="98" width="20" height="98" fill="#c53b3b"/>
+          <rect x="80" y="150" width="20" height="46" fill="#e6b3ad"/>
+          <rect x="106" y="166" width="20" height="30" fill="#e6b3ad"/>
+          <rect x="132" y="176" width="20" height="20" fill="#a9b5a6"/>
+          <rect x="158" y="182" width="20" height="14" fill="#a9b5a6"/>
+          <rect x="184" y="185" width="20" height="11" fill="#a9b5a6"/>
+          <rect x="210" y="187" width="20" height="9" fill="#a9b5a6"/>
+          <rect x="236" y="188" width="20" height="8" fill="#a9b5a6"/>
+          <rect x="262" y="189" width="20" height="7" fill="#a9b5a6"/>
+          <text x="64" y="94" font-size="9" text-anchor="middle" fill="#c53b3b" font-weight="700">1 key</text>
+          <text x="176" y="210" font-size="9" text-anchor="middle" fill="#5f6f66">the other million keys</text>
+
+          <rect x="336" y="36" width="444" height="180" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="558" y="58" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">and how capacity is allocated</text>
+          <text x="558" y="76" font-size="9.5" text-anchor="middle" fill="#5f6f66">each partition has its own ceiling, and they do not pool</text>
+
+          <line x1="360" y1="110" x2="764" y2="110" stroke="#c53b3b" stroke-width="1.5" stroke-dasharray="5 3"/>
+          <text x="764" y="104" font-size="9" text-anchor="end" fill="#c53b3b">per-partition ceiling</text>
+
+          <rect x="368" y="118" width="60" height="58" rx="4" fill="#e3eedc" stroke="#2f6b3f"/>
+          <text x="398" y="152" font-size="9" text-anchor="middle" fill="#2f6b3f">18%</text>
+          <text x="398" y="190" font-size="9" text-anchor="middle" fill="#5f6f66">P0</text>
+
+          <rect x="444" y="124" width="60" height="52" rx="4" fill="#e3eedc" stroke="#2f6b3f"/>
+          <text x="474" y="154" font-size="9" text-anchor="middle" fill="#2f6b3f">14%</text>
+          <text x="474" y="190" font-size="9" text-anchor="middle" fill="#5f6f66">P1</text>
+
+          <rect x="520" y="120" width="60" height="56" rx="4" fill="#e3eedc" stroke="#2f6b3f"/>
+          <text x="550" y="152" font-size="9" text-anchor="middle" fill="#2f6b3f">16%</text>
+          <text x="550" y="190" font-size="9" text-anchor="middle" fill="#5f6f66">P2</text>
+
+          <rect x="596" y="88" width="60" height="88" rx="4" fill="#f9e3df" stroke="#c53b3b" stroke-width="2"/>
+          <text x="626" y="138" font-size="9.5" text-anchor="middle" fill="#c53b3b" font-weight="700">310%</text>
+          <text x="626" y="190" font-size="9" text-anchor="middle" fill="#c53b3b" font-weight="700">P3</text>
+          <text x="626" y="80" font-size="9" text-anchor="middle" fill="#c53b3b">throttling</text>
+
+          <rect x="672" y="126" width="60" height="50" rx="4" fill="#e3eedc" stroke="#2f6b3f"/>
+          <text x="702" y="155" font-size="9" text-anchor="middle" fill="#2f6b3f">12%</text>
+          <text x="702" y="190" font-size="9" text-anchor="middle" fill="#5f6f66">P4</text>
+
+          <text x="558" y="208" font-size="9" text-anchor="middle" fill="#5f6f66">cluster average: 15% &middot; dashboard: healthy &middot; a slice of users: entirely broken</text>
+
+          <rect x="20" y="230" width="760" height="78" rx="8" fill="#fbf3c4" stroke="#d9c25a" stroke-width="2"/>
+          <text x="400" y="252" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">why adding nodes does not fix it</text>
+          <text x="400" y="272" font-size="10" text-anchor="middle" fill="#5f6f66">the hot key hashes to exactly one partition, so a bigger cluster gives that key exactly the same capacity it had before</text>
+          <text x="400" y="292" font-size="10" text-anchor="middle" fill="#5f6f66">the only fixes change the key, put something in front of it, or stop making the request &mdash; never the node count</text>
+
+          <text class="hand" x="20" y="332" font-size="16" fill="#c53b3b">average utilisation is the metric that hides this &mdash; look at the max</text>
+          <text x="20" y="356" font-size="10.5" fill="#5f6f66">A celebrity, a bot, a retry storm and a badly chosen key all produce the same picture: one partition saturated while the cluster looks idle.</text>
+        </svg>
+      </div>
+      <p class="caption">Uniform over keys is not uniform over requests, and the ceiling that matters is the one on a single partition.</p>
+    </section>
+
+    <section id="how-it-works">
+      <h2>How it works</h2>
+      <p>The first animation is the failure, including why the dashboard says everything is fine. The second is the three fixes, in the order you should reach for them.</p>
+      <span class="note" style="margin:-6px 0 14px">scaling out gives a hot key exactly 0% more capacity. every time.</span>
+      <div class="anim" id="anim-hot">
+        <h3>1 · One account, one partition, one outage</h3>
+        <div class="stage">
+          <svg viewBox="0 0 800 336" role="img" aria-label="Requests for one celebrity key saturating a single partition while the rest of the cluster stays idle, and scaling out failing to help">
+            <defs>
+              <marker id="hh-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+            </defs>
+            <text id="hh-phase" x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">a normal Tuesday on a social app with 40 million accounts</text>
+
+            <rect id="hh-src" x="20" y="44" width="150" height="92" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="95" y="66" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">incoming reads</text>
+            <text id="hh-srct" x="95" y="88" font-size="9.5" text-anchor="middle" fill="#5f6f66">40,000 req/s</text>
+            <text id="hh-srct2" x="95" y="106" font-size="9.5" text-anchor="middle" fill="#5f6f66">spread over 40M keys</text>
+            <text id="hh-srct3" x="95" y="124" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="hh-hash" x="196" y="44" width="140" height="92" rx="8" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+            <text x="266" y="66" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">hash(key) % 5</text>
+            <text id="hh-ht" x="266" y="90" font-size="9.5" text-anchor="middle" fill="#5f6f66">deterministic</text>
+            <text id="hh-ht2" x="266" y="110" font-size="9.5" text-anchor="middle" fill="#5f6f66">uniform over KEYS</text>
+            <text id="hh-ht3" x="266" y="128" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="hh-p0" x="366" y="40" width="414" height="20" rx="4" fill="#e3eedc" stroke="#2f6b3f"/>
+            <text x="376" y="54" font-size="9" fill="#23362e" font-weight="600">P0</text>
+            <text id="hh-p0t" x="770" y="54" font-size="9" text-anchor="end" fill="#5f6f66">idle</text>
+
+            <rect id="hh-p1" x="366" y="66" width="414" height="20" rx="4" fill="#e3eedc" stroke="#2f6b3f"/>
+            <text x="376" y="80" font-size="9" fill="#23362e" font-weight="600">P1</text>
+            <text id="hh-p1t" x="770" y="80" font-size="9" text-anchor="end" fill="#5f6f66">idle</text>
+
+            <rect id="hh-p2" x="366" y="92" width="414" height="20" rx="4" fill="#e3eedc" stroke="#2f6b3f"/>
+            <text x="376" y="106" font-size="9" fill="#23362e" font-weight="600">P2</text>
+            <text id="hh-p2t" x="770" y="106" font-size="9" text-anchor="end" fill="#5f6f66">idle</text>
+
+            <rect id="hh-p3" x="366" y="118" width="414" height="20" rx="4" fill="#e3eedc" stroke="#2f6b3f"/>
+            <text x="376" y="132" font-size="9" fill="#23362e" font-weight="600">P3</text>
+            <text id="hh-p3t" x="770" y="132" font-size="9" text-anchor="end" fill="#5f6f66">idle</text>
+
+            <rect id="hh-p4" x="366" y="144" width="414" height="20" rx="4" fill="#e3eedc" stroke="#2f6b3f"/>
+            <text x="376" y="158" font-size="9" fill="#23362e" font-weight="600">P4</text>
+            <text id="hh-p4t" x="770" y="158" font-size="9" text-anchor="end" fill="#5f6f66">idle</text>
+
+            <g id="hh-key" class="hidden">
+              <rect x="196" y="156" width="140" height="30" rx="5" fill="#fbf3c4" stroke="#d9c25a" stroke-width="1.5"/>
+              <text id="hh-keyt" x="266" y="176" font-size="9.5" text-anchor="middle" fill="#23362e" font-family="Fira Code, monospace">user#ariana</text>
+            </g>
+
+            <rect id="hh-dash" x="20" y="196" width="760" height="56" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="hh-dasht" x="400" y="216" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="600">what the dashboard says</text>
+            <text id="hh-dasht2" x="400" y="234" font-size="9.5" text-anchor="middle" fill="#5f6f66">average partition utilisation: 0%</text>
+            <text id="hh-dasht3" x="400" y="248" font-size="9" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="hh-verd" x="20" y="262" width="760" height="40" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="hh-v" x="400" y="287" font-size="12.5" text-anchor="middle" fill="#23362e" font-weight="700">nothing is wrong yet</text>
+
+            <text id="hh-foot" x="400" y="324" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+          </svg>
+        </div>
+        <div class="controls"></div>
+        <div class="narration"></div>
+      </div>
+      <div class="anim" id="anim-fix">
+        <h3>2 · Three fixes, cheapest first</h3>
+        <div class="stage">
+          <svg viewBox="0 0 800 344" role="img" aria-label="Three fixes for a hot key: a cache in front, write sharding with a scatter-gather read, and request coalescing">
+            <defs>
+              <marker id="hf-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+            </defs>
+            <text id="hf-phase" x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">38,000 requests a second for one key. Three ways to stop them reaching it.</text>
+
+            <rect id="hf-cli" x="20" y="44" width="130" height="80" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="85" y="68" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">callers</text>
+            <text id="hf-clit" x="85" y="92" font-size="9.5" text-anchor="middle" fill="#5f6f66">38,000 req/s</text>
+            <text id="hf-clit2" x="85" y="110" font-size="9.5" text-anchor="middle" fill="#5f6f66">one key</text>
+
+            <rect id="hf-mid" x="186" y="44" width="250" height="80" rx="8" fill="#fbfcf8" stroke="#d5dccf" stroke-width="1.5" stroke-dasharray="5 3"/>
+            <text id="hf-midn" x="311" y="68" font-size="11" text-anchor="middle" fill="#5f6f66" font-weight="700">nothing in between</text>
+            <text id="hf-midt" x="311" y="92" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#8212;</text>
+            <text id="hf-midt2" x="311" y="110" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="hf-part" x="472" y="44" width="308" height="80" rx="8" fill="#f9e3df" stroke="#c53b3b" stroke-width="2"/>
+            <text id="hf-partn" x="626" y="68" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">partition P3</text>
+            <text id="hf-partt" x="626" y="92" font-size="9.5" text-anchor="middle" fill="#c53b3b">38,000 req/s arriving &#183; ceiling 3,000</text>
+            <text id="hf-partt2" x="626" y="110" font-size="9.5" text-anchor="middle" fill="#c53b3b">throttling 92% of requests</text>
+
+            <line id="hf-a1" x1="154" y1="84" x2="182" y2="84" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#hf-arr)"/>
+            <line id="hf-a2" x1="440" y1="84" x2="468" y2="84" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#hf-arr)"/>
+
+            <rect id="hf-shard" x="20" y="142" width="760" height="94" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="hf-shardn" x="400" y="162" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="600">write sharding: one logical key, N physical keys</text>
+
+            <rect id="hf-s0" x="44" y="174" width="132" height="34" rx="5" fill="#fbfcf8" stroke="#d5dccf"/>
+            <text id="hf-s0t" x="110" y="195" font-size="9" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&#8212;</text>
+            <rect id="hf-s1" x="192" y="174" width="132" height="34" rx="5" fill="#fbfcf8" stroke="#d5dccf"/>
+            <text id="hf-s1t" x="258" y="195" font-size="9" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&#8212;</text>
+            <rect id="hf-s2" x="340" y="174" width="132" height="34" rx="5" fill="#fbfcf8" stroke="#d5dccf"/>
+            <text id="hf-s2t" x="406" y="195" font-size="9" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&#8212;</text>
+            <rect id="hf-s3" x="488" y="174" width="132" height="34" rx="5" fill="#fbfcf8" stroke="#d5dccf"/>
+            <text id="hf-s3t" x="554" y="195" font-size="9" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&#8212;</text>
+            <rect id="hf-s4" x="636" y="174" width="132" height="34" rx="5" fill="#fbfcf8" stroke="#d5dccf"/>
+            <text id="hf-s4t" x="702" y="195" font-size="9" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&#8212;</text>
+
+            <text id="hf-shardt" x="400" y="226" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="hf-verd" x="20" y="250" width="760" height="42" rx="8" fill="#f9e3df" stroke="#e6b3ad" stroke-width="1.5"/>
+            <text id="hf-v" x="400" y="276" font-size="12.5" text-anchor="middle" fill="#c53b3b" font-weight="700">every caller goes straight at the one partition that cannot take it</text>
+
+            <text id="hf-foot" x="400" y="316" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+            <text id="hf-foot2" x="400" y="334" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+          </svg>
+        </div>
+        <div class="controls"></div>
+        <div class="narration"></div>
+      </div>
+    </section>
+
+    <section id="concepts">
+      <h2>Key concepts</h2>
+      <div class="terms">
+        <div class="term"><b>Hot partition</b><span>One partition receiving far more traffic than the others, throttling while the cluster looks idle.</span><template class="term-detail" data-see="Hot key, Per-partition ceiling, Skew ratio">
+        <p>The failure this page is about. Because throughput is allocated per partition and does not pool, a partition at its ceiling rejects requests regardless of how much unused capacity the cluster has. Every user whose data lives in that partition is affected, not just the one causing it.</p>
+        <p>It comes from four sources, and they look identical in the metrics: one extremely popular key, a low-cardinality partition key, a key with a monotonic prefix so all new writes land at one end, and a tenant far larger than the rest.</p>
+        <h4>Causes and fixes</h4>
+        <table><tr><th>Cause</th><th>Fix</th></tr>
+        <tr><td>One celebrity key</td><td>cache, coalesce, shard that key</td></tr>
+        <tr><td>Low-cardinality key (<code>status</code>, <code>country</code>)</td><td>choose a higher-cardinality key</td></tr>
+        <tr><td>Monotonic key (date, auto-increment)</td><td>add a prefix or bucket</td></tr>
+        <tr><td>An oversized tenant</td><td>isolate it on its own partition</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>A <b>hot key</b> is the most common cause; the <b>per-partition ceiling</b> is why it is fatal.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Hot key</b><span>A single key whose traffic exceeds what one partition can serve.</span><template class="term-detail" data-see="Hot partition, Celebrity problem, Write sharding">
+        <p>The irreducible case. A hot partition caused by a bad key design can be fixed by choosing a better key; a hot key cannot, because the key is the identity of the thing people want. There is one Ariana, one front-page product, one global configuration row.</p>
+        <p>This is why the fixes are different in kind: you cannot spread one key by partitioning harder, only by not reading it (cache, coalesce) or by making it secretly several keys (write sharding).</p>
+        <h4>Typical hot keys</h4>
+        <table><tr><th>Key</th><th>Why it gets hot</th></tr>
+        <tr><td>A celebrity account</td><td>Zipf attention</td></tr>
+        <tr><td>A viral product</td><td>a flash sale, a link from a big site</td></tr>
+        <tr><td>A global config row</td><td>read by every request</td></tr>
+        <tr><td>A single-row counter</td><td>every write touches it</td></tr>
+        <tr><td><code>status = 'pending'</code></td><td>low cardinality by nature</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Caching handles hot reads; <b>write sharding</b> handles hot writes; nothing handles both for free.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Celebrity problem</b><span>The named version of the hot key — a small number of entities attracting a disproportionate share of all traffic.</span><template class="term-detail" data-see="Hot key, Zipf distribution, Hybrid fan-out">
+        <p>The term comes from social platforms, where an account with 200 million followers breaks the same fan-out that works perfectly for an account with 200. It generalises to any system where popularity is heavy-tailed: marketplaces, news, streaming, gaming.</p>
+        <p>The important consequence is architectural. A design that works for the median entity can be catastrophically wrong for the top 0.001%, and the correct response is usually two code paths rather than one compromise that serves neither well.</p>
+        <h4>Two paths, by design</h4>
+        <table><tr><th></th><th>Ordinary entity</th><th>Celebrity</th></tr>
+        <tr><td>Feed delivery</td><td>fan-out on write</td><td>fan-out on read</td></tr>
+        <tr><td>Counters</td><td>one row</td><td>sharded counters</td></tr>
+        <tr><td>Caching</td><td>normal TTL</td><td>long TTL, pre-warmed</td></tr>
+        <tr><td>Storage</td><td>shared partition</td><td>often a dedicated one</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>In feeds the standard answer is <b>hybrid fan-out</b>, which is this split applied to timelines.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Zipf distribution</b><span>Popularity ranked by frequency falls off roughly as 1/rank — the shape human attention almost always takes.</span><template class="term-detail" data-see="Celebrity problem, Skew ratio, Hot key">
+        <p>Under Zipf, the most popular item gets roughly twice the traffic of the second, three times the third, and so on. The top 1% of keys commonly account for half of all requests, which is why "spread evenly over keys" and "spread evenly over requests" are completely different statements.</p>
+        <p>Two useful consequences. Caching is extremely effective, because a small cache covering the head of the distribution catches most requests. And skew is permanent, so designing for uniform traffic is designing for a world that does not exist.</p>
+        <h4>Rough shape</h4>
+        <table><tr><th>Share of keys</th><th>Share of requests</th></tr>
+        <tr><td>Top 0.01%</td><td>15–30%</td></tr>
+        <tr><td>Top 1%</td><td>~50%</td></tr>
+        <tr><td>Top 20%</td><td>~80%</td></tr>
+        <tr><td>The long tail</td><td>the remainder, individually negligible</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is why the <b>celebrity problem</b> is the normal case rather than an edge case.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Per-partition ceiling</b><span>The throughput limit of a single partition, which does not pool with the rest of the cluster.</span><template class="term-detail" data-see="Hot partition, Adaptive capacity, Skew ratio">
+        <p>Every partitioned system has one, whether or not it is documented. It exists because a partition is served by one set of replicas on specific machines, and no amount of cluster-wide capacity helps a request that must go to those machines.</p>
+        <p>Knowing your ceiling turns a vague worry into arithmetic: divide the peak rate for the hottest key by the ceiling, and that is how many shards you need.</p>
+        <h4>Published ceilings</h4>
+        <table><tr><th>System</th><th>Per-partition limit</th></tr>
+        <tr><td>DynamoDB</td><td>3,000 RCU / 1,000 WCU per partition</td></tr>
+        <tr><td>Cosmos DB</td><td>10,000 RU/s per physical partition</td></tr>
+        <tr><td>Cosmos DB logical partition</td><td>20 GB</td></tr>
+        <tr><td>Kafka</td><td>one consumer per partition per group</td></tr>
+        <tr><td>Cassandra</td><td>one replica set, ~100 MB per partition</td></tr>
+        <tr><td>Redis</td><td>one key is served by one shard, single-threaded</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li><b>Write sharding</b> exists to divide a key's load until each piece fits under this number.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Skew ratio</b><span>The hottest partition divided by the average — the one number that reveals the problem.</span><template class="term-detail" data-see="Hot partition, Per-partition ceiling, Detection">
+        <p>Averages hide skew by construction. A cluster where four partitions are idle and one is on fire reports comfortable average utilisation, which is why the dashboard is green during the incident.</p>
+        <p>Track <code>max / mean</code> across partitions instead. A ratio near 1 is healthy, 2 to 3 deserves attention, and above 5 means some keys are already being throttled or soon will be.</p>
+        <h4>Reading the ratio</h4>
+        <table><tr><th>max / mean</th><th>Meaning</th></tr>
+        <tr><td>~1.0–1.5</td><td>healthy</td></tr>
+        <tr><td>2–3</td><td>watch it; one key is pulling ahead</td></tr>
+        <tr><td>5+</td><td>throttling now or imminent</td></tr>
+        <tr><td>20+</td><td>a single key is the workload</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the primary signal in any <b>detection</b> setup, and it ramps over minutes before failure.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Detection</b><span>Per-partition and per-key counters, with alerts on the maximum rather than the mean.</span><template class="term-detail" data-see="Skew ratio, Throttling, Hot key">
+        <p>A hot key almost always ramps over minutes, so it is detectable before it is fatal — but only if someone records the right counters. Three are enough: throttled requests per partition, the skew ratio, and a top-N heavy-hitter sketch of request counts per key.</p>
+        <p>Count-Min Sketch or Space-Saving give you the top-N in a few kilobytes with no per-key memory, which matters when there are forty million keys. Many clients ship this already: Redis has <code>--hotkeys</code>, DynamoDB has CloudWatch Contributor Insights, Kafka exposes per-partition lag.</p>
+        <h4>What to record</h4>
+        <table><tr><th>Metric</th><th>Alert on</th></tr>
+        <tr><td>Throttled requests per partition</td><td>any, sustained</td></tr>
+        <tr><td>max / mean partition utilisation</td><td>over 3</td></tr>
+        <tr><td>Top-N keys by request count</td><td>a new entrant in the top 10</td></tr>
+        <tr><td>Consumer lag per partition</td><td>one partition diverging</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is what turns a <b>hot partition</b> from a page at 3 a.m. into a ticket at 3 p.m.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Write sharding</b><span>Splitting one logical key into N physical keys with a suffix, so writes spread across partitions.</span><template class="term-detail" data-see="Scatter-gather read, Per-partition ceiling, Sharded counter">
+        <p>Also called salting. Write to <code>likes#ariana#&lt;random 0..N-1&gt;</code> instead of <code>likes#ariana</code>, and N different hashes mean N different partitions. It is the only general fix for a hot <em>write</em> key, because writes cannot be cached away.</p>
+        <p>Size N by arithmetic: peak write rate divided by the per-partition ceiling, rounded up with headroom. And apply it only to the keys that need it — sharding all forty million keys would make every ordinary read N times more expensive.</p>
+        <h4>Suffix strategies</h4>
+        <table><tr><th>Strategy</th><th>Read cost</th><th>Note</th></tr>
+        <tr><td>Random <code>0..N-1</code></td><td>read all N</td><td>best spread</td></tr>
+        <tr><td><code>hash(writer) % N</code></td><td>read all N</td><td>one writer, one shard</td></tr>
+        <tr><td>Per-key N, from observed rate</td><td>varies</td><td>adaptive, more code</td></tr>
+        <tr><td>Sharded only for hot keys</td><td>1 or N</td><td>the production answer</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It moves cost to the read path as a <b>scatter-gather read</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Scatter-gather read</b><span>Reading all N shards of a split key in parallel and merging the results.</span><template class="term-detail" data-see="Write sharding, Sharded counter, Request coalescing">
+        <p>The other half of write sharding. The logical value no longer exists anywhere, so a read must fetch every shard and combine them — a sum for counters, a merge-sort for lists.</p>
+        <p>Latency is governed by the slowest shard, so this is a tail-latency amplifier: with 64 parallel reads, a p99 on any one of them becomes close to a p50 for the whole operation. Where read volume is high, aggregate periodically into a single cached value instead of scattering on every request.</p>
+        <h4>Cost</h4>
+        <table><tr><th>Shards</th><th>Reads per logical read</th><th>p99 exposure</th></tr>
+        <tr><td>1</td><td>1</td><td>the key's own p99</td></tr>
+        <tr><td>8</td><td>8</td><td>noticeably worse</td></tr>
+        <tr><td>64</td><td>64</td><td>dominated by the slowest shard</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>A periodic rollup plus a cache is how most systems avoid paying this on every read.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Sharded counter</b><span>A counter split over N rows, incremented at random and summed on read.</span><template class="term-detail" data-see="Write sharding, Scatter-gather read, Request coalescing">
+        <p>The canonical application of write sharding, and the one almost everyone needs eventually: view counts, likes, inventory decrements, rate-limit tallies.</p>
+        <p>Two variants are worth distinguishing. Pure sharding gives an exact total at the cost of reading N rows. A rollup — summing the shards into one cached value on a timer — makes reads cheap and the total slightly stale, which is nearly always the right trade for a display counter.</p>
+        <pre class="language-sql line-numbers"><code class="language-sql">-- write: pick a shard at random
+UPDATE counters SET n = n + 1
+ WHERE key = 'views:a-7' AND shard = floor(random() * 64);
+
+-- read: sum them
+SELECT sum(n) FROM counters WHERE key = 'views:a-7';</code></pre><h4>Variants</h4>
+        <table><tr><th>Variant</th><th>Read cost</th><th>Accuracy</th></tr>
+        <tr><td>Shard and sum</td><td>N reads</td><td>exact</td></tr>
+        <tr><td>Shard with a periodic rollup</td><td>1 read</td><td>seconds stale</td></tr>
+        <tr><td>In-memory batching, flushed</td><td>1 read</td><td>seconds stale, fewer writes</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is <b>write sharding</b> plus a <b>scatter-gather read</b>, applied to the most common hot-write shape.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Request coalescing</b><span>One in-flight fetch per key per process; concurrent callers wait on its result.</span><template class="term-detail" data-see="Cache stampede, Scatter-gather read, Hot key">
+        <p>Also called single-flight or request collapsing. When a cached entry expires under heavy concurrency, thousands of requests miss simultaneously and all go to the origin. Coalescing lets the first one through and has the rest await the same task.</p>
+        <p>It is ten lines of code, costs nothing in the common case, and converts a periodic stampede into a flat trickle. Combined with a short TTL it is usually the complete fix for a hot read key.</p>
+        <pre class="language-csharp"><code class="language-csharp">// one fetch per key, however many callers arrive
+var task = _inflight.GetOrAdd(key, k =&gt; FetchAsync(k));
+try     { return await task; }
+finally { _inflight.TryRemove(key, out _); }</code></pre><h4>Effect</h4>
+        <table><tr><th>Concurrency at expiry</th><th>Without</th><th>With</th></tr>
+        <tr><td>4,000 requests</td><td>4,000 origin reads</td><td>1 per instance</td></tr>
+        <tr><td>20 instances</td><td>80,000</td><td>20</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the direct remedy for a <b>cache stampede</b>, which is a hot partition with a timer.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Cache stampede</b><span>A popular cached entry expiring and sending every concurrent request to the origin at once.</span><template class="term-detail" data-see="Request coalescing, Hot key, Probabilistic early expiry">
+        <p>The failure mode of naive caching for exactly the keys caching helps most. A single TTL expiry on a key serving 38,000 requests a second produces an instantaneous spike of thousands of origin reads — enough to throttle the partition, which then slows every miss, which keeps the queue full.</p>
+        <p>Three remedies, usually combined: coalesce requests, refresh the entry before it expires rather than after, and never let many keys share an expiry instant.</p>
+        <h4>Remedies</h4>
+        <table><tr><th>Technique</th><th>What it does</th></tr>
+        <tr><td>Request coalescing</td><td>one origin read per key per process</td></tr>
+        <tr><td>Probabilistic early expiry</td><td>refresh slightly early, spread over callers</td></tr>
+        <tr><td>Background refresh</td><td>serve stale while refreshing</td></tr>
+        <tr><td>TTL jitter</td><td>stops many keys expiring together</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Caching strategies covers the general treatment; here it matters because the keys it hits are exactly the hot ones.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Probabilistic early expiry</b><span>Refreshing a cache entry a little before it expires, with a probability that rises as expiry approaches.</span><template class="term-detail" data-see="Cache stampede, Request coalescing, Hot key">
+        <p>Also called XFetch. Each reader computes whether to refresh early using the time remaining and how long the last fetch took, so exactly one caller tends to refresh while the others keep serving the still-valid value. No lock, no coordination, and no sharp edge at expiry.</p>
+        <p>It composes well with coalescing: early expiry spreads the refresh in time, and coalescing collapses whatever concurrency remains.</p>
+        <pre class="language-python"><code class="language-python"># refresh early with rising probability as expiry approaches
+if now - delta * beta * math.log(random.random()) &gt;= expiry:
+    refresh()</code></pre><h4>Compared</h4>
+        <table><tr><th>Approach</th><th>Spike at expiry</th></tr>
+        <tr><td>Plain TTL</td><td>full stampede</td></tr>
+        <tr><td>TTL plus coalescing</td><td>one read per instance</td></tr>
+        <tr><td>Probabilistic early expiry</td><td>effectively none</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It removes the instant that causes a <b>cache stampede</b>, rather than absorbing it.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Adaptive capacity</b><span>The platform quietly rebalancing partitions to follow sustained skew — real, helpful, and not a plan.</span><template class="term-detail" data-see="Per-partition ceiling, Hot partition, Isolation">
+        <p>DynamoDB reallocates capacity toward hot partitions and can split a partition whose traffic concentrates on part of its key range. Cosmos DB does similar work. In practice it absorbs mild, sustained skew without anyone noticing.</p>
+        <p>Its limits are specific and worth knowing. It reacts over minutes, so it does nothing for a sudden spike. It cannot split a single key, because a key is indivisible. And on-demand mode removes capacity planning, not the per-partition ceiling.</p>
+        <h4>What it does and does not cover</h4>
+        <table><tr><th>Situation</th><th>Helped?</th></tr>
+        <tr><td>Sustained mild skew</td><td>yes</td></tr>
+        <tr><td>A sudden viral spike</td><td>no — too slow</td></tr>
+        <tr><td>One key above the ceiling</td><td>no — a key cannot be split</td></tr>
+        <tr><td>An oversized tenant</td><td>partly</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It raises the floor; it never removes the need for <b>write sharding</b> on a genuine <b>hot key</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Throttling</b><span>Rejecting requests above the ceiling — and the point at which retries can turn a spike into an outage.</span><template class="term-detail" data-see="Per-partition ceiling, Detection, Hot partition">
+        <p>Throttling is the correct behaviour: the alternative is unbounded queueing and latency growing without limit. The danger is what clients do next. Naive retries increase the arrival rate exactly when capacity has dropped, and the system can stay down after the original spike has passed — a metastable failure.</p>
+        <p>So throttled requests need exponential backoff with jitter, and a circuit breaker on the hot path so a caller stops hammering a partition it cannot reach.</p>
+        <h4>Client behaviour</h4>
+        <table><tr><th>Behaviour</th><th>Effect</th></tr>
+        <tr><td>Immediate retry</td><td>amplifies the overload</td></tr>
+        <tr><td>Fixed-interval retry</td><td>synchronises clients</td></tr>
+        <tr><td>Exponential backoff with jitter</td><td>sheds load, spreads it</td></tr>
+        <tr><td>Circuit breaker</td><td>stops the hammering entirely</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Retry, backoff and jitter is the full treatment; here it is what stops a hot partition becoming self-sustaining.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Low-cardinality key</b><span>A partition key with few distinct values, which cannot spread load no matter how many partitions exist.</span><template class="term-detail" data-see="Hot partition, Monotonic key, Composite key">
+        <p><code>status</code>, <code>country</code>, <code>tenant_type</code>, <code>is_active</code> — any key whose value set is small concentrates all rows into as many partitions as it has values. With three statuses you have three partitions, forever.</p>
+        <p>It is the easiest hot partition to prevent and the hardest to fix afterwards, because changing a partition key usually means rewriting every row into a new table.</p>
+        <h4>Cardinality check</h4>
+        <table><tr><th>Key</th><th>Distinct values</th><th>Verdict</th></tr>
+        <tr><td><code>user_id</code></td><td>millions</td><td>good</td></tr>
+        <tr><td><code>(tenant_id, user_id)</code></td><td>millions</td><td>good, isolates tenants</td></tr>
+        <tr><td><code>country</code></td><td>~200</td><td>poor</td></tr>
+        <tr><td><code>status</code></td><td>3–5</td><td>unusable</td></tr>
+        <tr><td><code>is_active</code></td><td>2</td><td>pathological</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Combining a low-cardinality field with a high-cardinality one gives a <b>composite key</b> that works.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Monotonic key</b><span>A key that increases with time, so every new write lands on the same partition.</span><template class="term-detail" data-see="Low-cardinality key, Composite key, Hot partition">
+        <p>Timestamps, auto-increment ids, ULIDs and dates as partition keys all share one property: today's writes all go to one place. Reads of recent data concentrate there too, so the newest partition is both the write hotspot and the read hotspot.</p>
+        <p>In range-partitioned stores like HBase and Bigtable the same problem appears as the last region taking every write, and the fix there is to reverse or hash a prefix of the key.</p>
+        <h4>Fixes</h4>
+        <table><tr><th>Original</th><th>Better</th></tr>
+        <tr><td><code>pk = date</code></td><td><code>pk = (date, shard 0..N)</code></td></tr>
+        <tr><td><code>pk = timestamp</code></td><td><code>pk = device_id</code>, <code>sk = timestamp</code></td></tr>
+        <tr><td><code>pk = auto_increment</code></td><td>hash or reverse the prefix</td></tr>
+        <tr><td><code>pk = ULID</code></td><td>prefix with a tenant or entity id</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is a <b>low-cardinality key</b> in time rather than in value space.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Composite key</b><span>Combining a grouping field with a high-cardinality one, to spread load while keeping queries cheap.</span><template class="term-detail" data-see="Low-cardinality key, Monotonic key, Write sharding">
+        <p>The standard fix for structural skew. <code>((tenant_id, user_id))</code> spreads a tenant's data across partitions while keeping tenants separate; <code>((sensor_id, day))</code> bounds a time series without losing the ability to read a day in one query.</p>
+        <p>The constraint is that every read must supply the whole partition key. If the query cannot know <code>day</code>, that component cannot be in the key — which is exactly why the key must be designed from the queries.</p>
+        <h4>Patterns</h4>
+        <table><tr><th>Problem</th><th>Composite key</th></tr>
+        <tr><td>Unbounded time series</td><td><code>((sensor_id, day), ts)</code></td></tr>
+        <tr><td>Multi-tenant skew</td><td><code>((tenant_id, entity_id))</code></td></tr>
+        <tr><td>Hot aggregate</td><td><code>((entity_id, shard), ts)</code></td></tr>
+        <tr><td>Low-cardinality status</td><td><code>((status, bucket), ts)</code></td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It prevents structural hot partitions; it cannot help a genuine <b>hot key</b>, which needs <b>write sharding</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Isolation</b><span>Giving an outsized tenant or key its own partition, cluster or capacity so it cannot affect anyone else.</span><template class="term-detail" data-see="Celebrity problem, Adaptive capacity, Hot partition">
+        <p>When a single tenant is ten times the next largest, no key design hides it. Moving it to its own partition, its own table or its own cluster bounds the blast radius and lets you size its capacity independently.</p>
+        <p>This is the multi-tenancy answer applied to skew: pooled infrastructure for the long tail, dedicated infrastructure for the few that distort it. The cost is a routing layer that knows which tenants are special.</p>
+        <h4>Levels</h4>
+        <table><tr><th>Level</th><th>Isolation</th><th>Cost</th></tr>
+        <tr><td>Shared partition</td><td>none</td><td>lowest</td></tr>
+        <tr><td>Dedicated partition key prefix</td><td>partial</td><td>low</td></tr>
+        <tr><td>Dedicated table or container</td><td>strong</td><td>medium</td></tr>
+        <tr><td>Dedicated cluster</td><td>complete</td><td>high</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the <b>celebrity problem</b> solved by separation rather than by splitting.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Hybrid fan-out</b><span>Push updates to most subscribers and pull for the few with enormous followings.</span><template class="term-detail" data-see="Celebrity problem, Hot key, Isolation">
+        <p>The feed-shaped version of the celebrity fix. Fanning a post out to 200 million timelines at write time is impossible; fanning out to 200 is trivial. So ordinary accounts are pushed, celebrity accounts are pulled at read time and merged into the timeline.</p>
+        <p>The threshold is a tuning parameter — typically tens of thousands of followers — and crossing it in either direction needs care so a user does not see duplicates or gaps.</p>
+        <h4>The split</h4>
+        <table><tr><th>Account size</th><th>Strategy</th></tr>
+        <tr><td>Under ~10k followers</td><td>fan-out on write</td></tr>
+        <tr><td>Over the threshold</td><td>fan-out on read</td></tr>
+        <tr><td>Mixed timeline</td><td>merge both at read time</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Fan-out on write versus read is the full treatment; this is the celebrity case within it.</li>
+        </ul>
+        </template></div>
+      </div>
+    </section>
+
+    <section id="commands">
+      <h2>Essential code patterns</h2>
+      <p style="margin:0 0 16px"><span class="note">shard the keys that need it, not all of them — uniform fixes for non-uniform traffic cost everyone</span></p>
+      <div class="cmd-group">
+        <h3>Detecting it</h3>
+        <div class="cmd"><pre class="language-promql line-numbers"><code class="language-promql"># the ratio that reveals skew; the average never will
+max(partition_utilization) / avg(partition_utilization)
+
+# throttling is per partition, so sum by it and alert on any
+sum by (partition) (rate(throttled_requests_total[1m])) &gt; 0
+
+# consumer lag diverging on one partition = that partition is hot
+max by (partition) (kafka_consumergroup_lag)</code></pre><div class="what">Alert on the max and on the ratio. A dashboard of averages is green throughout every incident on this page.</div></div>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">redis-cli --hotkeys                       # needs maxmemory-policy with LFU
+redis-cli --bigkeys                       # large values, the other half of the problem
+
+# DynamoDB: per-partition heavy hitters, without instrumenting your code
+aws cloudwatch get-metric-statistics --metric-name ThrottledRequests ...
+# CloudWatch Contributor Insights shows the top partition keys directly</code></pre><div class="what">Most platforms already know which key is hot. Turning the feature on before the incident is the whole trick.</div></div>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// heavy hitters in a few KB, with 40M keys and no per-key memory
+// Count-Min Sketch: an approximate count per key, bounded error
+_sketch.Add(key);
+if (_sketch.EstimateCount(key) &gt; _hotThreshold)
+    _hotKeys.Promote(key);          // longer TTL, dedicated cache tier
+
+// exact top-N over millions of keys costs more memory than the data</code></pre><div class="what">A sketch gives you the top-N cheaply enough to run in the request path, which is where the decision has to be made.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Request coalescing</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">private readonly ConcurrentDictionary&lt;string, Task&lt;Profile&gt;&gt; _inflight = new();
+
+public async Task&lt;Profile&gt; GetAsync(string key)
+{
+    if (_cache.TryGetValue(key, out Profile cached)) return cached;
+
+    var task = _inflight.GetOrAdd(key, async k =&gt;       // one fetch per key
+    {
+        var v = await _db.LoadAsync(k);
+        _cache.Set(k, v, TimeSpan.FromSeconds(10));
+        return v;
+    });
+
+    try     { return await task; }
+    finally { _inflight.TryRemove(key, out _); }
+}</code></pre><div class="what">Turns 4,000 simultaneous misses into one read per instance. Ten lines, and it removes the spike at every TTL expiry.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python">_inflight: dict[str, asyncio.Task] = {}
+
+async def get(key: str):
+    if (v := cache.get(key)) is not None:
+        return v
+    if key not in _inflight:
+        _inflight[key] = asyncio.create_task(_fetch(key))
+    try:
+        return await _inflight[key]
+    finally:
+        _inflight.pop(key, None)</code></pre><div class="what">The same idea in asyncio. The single-threaded event loop makes the check-and-create safe with no lock.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Probabilistic early expiry</h3>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python"># XFetch: refresh slightly early, with rising probability near expiry
+def should_refresh(delta: float, expiry: float, beta: float = 1.0) -&gt; bool:
+    # delta = how long the last fetch took; expiry = absolute expiry time
+    return time.time() - delta * beta * math.log(random.random()) &gt;= expiry
+
+if should_refresh(last_fetch_duration, expiry_at):
+    asyncio.create_task(refresh(key))      # refresh in the background
+return cached_value                        # still serve the valid value</code></pre><div class="what">Expensive entries refresh earlier than cheap ones, because <code>delta</code> scales the window. No lock, and no sharp edge at expiry.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Write sharding</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// N from arithmetic: peak write rate / per-partition ceiling, with headroom
+const int Shards = 64;                 // 38,000 wps / 1,000 ≈ 38 → round up
+
+// write: pick a shard at random
+var shard = Random.Shared.Next(Shards);
+await db.UpdateItemAsync(new UpdateItemRequest
+{
+    Key = new() { ["pk"] = new AttributeValue($"likes#{postId}#{shard}") },
+    UpdateExpression = "ADD n :one",
+    ExpressionAttributeValues = new() { [":one"] = new AttributeValue { N = "1" } },
+});</code></pre><div class="what">Only apply this to keys observed to be hot. Sharding all keys makes every ordinary read N times more expensive for no benefit.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python"># read: scatter-gather, then sum. Latency is the slowest of the N.
+async def total(post_id: str) -&gt; int:
+    keys = [f"likes#{post_id}#{i}" for i in range(SHARDS)]
+    parts = await asyncio.gather(*(get_item(k) for k in keys))
+    return sum(p.get("n", 0) for p in parts)
+
+# at high read volume, do this on a timer instead and cache the result:
+# one scatter-gather per second, every read served from the cached total</code></pre><div class="what">Scatter-gather on every read turns a write problem into a tail-latency problem. The periodic rollup is what production usually runs.</div></div>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">-- SQL version of the same idea
+CREATE TABLE counter_shards (
+  key   text   NOT NULL,
+  shard smallint NOT NULL,
+  n     bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (key, shard)
+);
+
+-- write: one row of 64, so lock contention drops by the same factor
+UPDATE counter_shards SET n = n + 1
+ WHERE key = 'views:a-7' AND shard = (random() * 64)::int;
+
+-- read: one aggregate, or a materialised rollup refreshed on a timer
+SELECT sum(n) FROM counter_shards WHERE key = 'views:a-7';</code></pre><div class="what">The same pattern solves row-lock contention in a relational database — a hot row is a hot partition in miniature.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Key design that avoids the problem</h3>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">-- hot: every write today lands in one partition
+PRIMARY KEY ((day), event_ts)
+
+-- spread: a shard number in the partition key, fanned out on read
+PRIMARY KEY ((day, shard), event_ts)         -- shard = hash(event_id) % 16
+
+-- better where the query allows it: a naturally high-cardinality key
+PRIMARY KEY ((device_id, day), event_ts)</code></pre><div class="what">The third version is best because reads usually know the device. A shard number must be fanned out over on every read.</div></div>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// multi-tenant: keep the tenant first for isolation, and add cardinality
+var pk = $"{tenantId}#{userId}";        // spreads within a tenant
+// NOT: var pk = tenantId;              // one partition per tenant = skew by size
+
+// and route the outsized tenants somewhere else entirely
+var container = _bigTenants.Contains(tenantId)
+    ? _dedicated[tenantId]
+    : _shared;</code></pre><div class="what">Pooled infrastructure for the long tail, dedicated for the few that distort it. Trying to serve both with one layout serves neither.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Surviving throttling</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// throttled requests MUST back off, or the retries become the outage
+var pipeline = new ResiliencePipelineBuilder()
+    .AddRetry(new RetryStrategyOptions
+    {
+        BackoffType     = DelayBackoffType.Exponential,
+        UseJitter       = true,               // not optional at this scale
+        MaxRetryAttempts = 4,
+        ShouldHandle = new PredicateBuilder()
+            .Handle&lt;ProvisionedThroughputExceededException&gt;(),
+    })
+    .AddCircuitBreaker(new CircuitBreakerStrategyOptions
+    {
+        FailureRatio = 0.5, MinimumThroughput = 20,
+        BreakDuration = TimeSpan.FromSeconds(5),
+    })
+    .Build();</code></pre><div class="what">Without jitter, every client retries at the same moment and reproduces the spike. The breaker stops hammering a partition that cannot answer.</div></div>
+      </div>
+    </section>
+
+    <section id="pros-cons">
+      <h2>Pros &amp; cons</h2>
+      <div class="cols">
+        <div class="col good"><h3>Signals you have one</h3><ul>
+          <li>Throttling or errors on a minority of requests while average utilisation looks fine.</li>
+          <li>One partition's latency, queue depth or consumer lag diverging from the others.</li>
+          <li>Complaints concentrated on one tenant, one product or one piece of content.</li>
+          <li>A metrics <code>max / mean</code> ratio across partitions above about 3.</li>
+          <li>Errors that started with a traffic event — a campaign, a link, a bot — rather than with a deploy.</li>
+          <li>Adding capacity changing nothing at all.</li>
+        </ul></div>
+        <div class="col bad"><h3>Things that will not fix it</h3><ul>
+          <li>Adding nodes or partitions — the hot key still hashes to exactly one.</li>
+          <li>Raising provisioned capacity, which does not raise the per-partition ceiling.</li>
+          <li>Retrying harder, which increases arrival rate exactly when capacity has dropped.</li>
+          <li>Switching database, unless you also change the key design.</li>
+          <li>Hoping adaptive capacity catches it; it reacts in minutes and cannot split one key.</li>
+          <li>Sharding every key, which taxes the 99.99% of traffic that was never the problem.</li>
+        </ul></div>
+      </div>
+    </section>
+
+    <section id="use-cases">
+      <h2>Concrete use cases</h2>
+      <div class="cards">
+        <div class="card"><h3>A celebrity post</h3><p>One account's post attracts most of the read traffic on the platform. A short TTL plus request coalescing cuts origin reads by three orders of magnitude, and the post is pre-warmed into a dedicated cache tier as soon as heavy-hitter detection flags it.</p></div>
+        <div class="card"><h3>A flash-sale counter</h3><p>Forty thousand decrements a second against one inventory row. Sixty-four sharded counters spread the writes; the displayed count comes from a rollup refreshed every second, and the final units use a conditional write so nothing oversells.</p></div>
+        <div class="card"><h3>A dominant tenant</h3><p>One customer is ten times the next largest and throttles the partition they share with others. They are moved to a dedicated container with their own capacity, and the routing layer learns which tenants are special.</p></div>
+        <div class="card"><h3>A time-partitioned event table</h3><p><code>pk = day</code> means every write today hits one partition and so does every recent read. Changing to <code>(device_id, day)</code> spreads writes by device while keeping a day's readings for a device in one query.</p></div>
+        <div class="card"><h3>A Kafka partition with a dominant key</h3><p>Ordering by <code>customer_id</code> is correct until one customer sends half the traffic, and that partition's consumer falls behind while the others idle. The fix is a composite key where ordering allows it, or a dedicated topic for the outsized producer.</p></div>
+      </div>
+    </section>
+
+    <section id="when">
+      <h2>When to use / when not to</h2>
+      <span class="note" style="margin:-6px 0 14px">measure the hottest partition. if you only measure the average, you will find out from users.</span>
+      <div class="cols">
+        <div class="col good"><h3>Apply these fixes when…</h3><ul>
+          <li>Throttling appears on a subset of partitions while the cluster has spare capacity.</li>
+          <li>Popularity in your domain is heavy-tailed — social, retail, media, gaming.</li>
+          <li>A single counter, row or key is written far more often than anything else.</li>
+          <li>One tenant is substantially larger than the rest and shares infrastructure with them.</li>
+          <li>The partition key is low-cardinality or monotonic, even if nothing has broken yet.</li>
+        </ul></div>
+        <div class="col bad"><h3>Do not reach for them when…</h3><ul>
+          <li>The whole cluster is saturated. That is a capacity problem — <b>add capacity</b>.</li>
+          <li>Traffic is genuinely uniform and verified so. Use <b>a simple key</b>; sharding costs reads for nothing.</li>
+          <li>The hot data is read-only and small. Use <b>a local in-process cache</b> and stop there.</li>
+          <li>It is one slow query rather than a distribution problem. Use <b>an index</b>.</li>
+          <li>The key is hot but well within its ceiling. Use <b>monitoring</b>, and revisit when the headroom shrinks.</li>
+        </ul></div>
+      </div>
+    </section>
+
+    <section id="gotchas">
+      <h2>Common mistakes &amp; gotchas</h2>
+      <div class="gotcha"><b>Watching average partition utilisation</b><span>Four idle partitions and one saturated one average out to a healthy number. The dashboard is green for the entire incident, which is why the first signal is usually a user.</span><div class="fix">Fix: alert on the maximum and on <code>max / mean</code>, and record throttled requests per partition. Both ramp over minutes before anything fails.</div></div>
+      <div class="gotcha"><b>Scaling out to fix a hot key</b><span>The key hashes to one partition regardless of how many exist. You double the cluster, double the bill, and give the hot key exactly the capacity it had before.</span><div class="fix">Fix: cache and coalesce for hot reads, shard for hot writes. Confirm it is one key and not general saturation before spending anything.</div></div>
+      <div class="gotcha"><b>Sharding every key uniformly</b><span>A 64-way split makes every read a 64-way scatter-gather, so the 99.99% of keys that were never hot now cost 64 times more and expose a much worse tail latency.</span><div class="fix">Fix: detect hot keys at runtime and shard only those. Keep a per-key shard count, defaulting to one.</div></div>
+      <div class="gotcha"><b>Caching without coalescing</b><span>The cache works until the entry expires, at which point thousands of concurrent requests miss together and hit the partition in one burst. You have converted a continuous overload into a periodic one.</span><div class="fix">Fix: add single-flight coalescing and probabilistic early expiry. Together they turn the expiry spike into a flat line.</div></div>
+      <div class="gotcha"><b>Retrying throttled requests immediately</b><span>Arrival rate rises exactly when capacity has fallen, and the overload sustains itself after the original spike has passed — a metastable failure that does not recover on its own.</span><div class="fix">Fix: exponential backoff with full jitter, plus a circuit breaker on the hot path. Treat a throttle as a signal to slow down, not to try harder.</div></div>
+      <div class="gotcha"><b>A low-cardinality or monotonic partition key</b><span><code>status</code>, <code>country</code> or <code>day</code> as a partition key caps you at as many partitions as there are values, and the newest one takes every write. No amount of scaling changes that.</span><div class="fix">Fix: combine with a high-cardinality field, or add an explicit shard number. Decide before launch — changing a partition key later means rewriting every row.</div></div>
+      <div class="gotcha"><b>Assuming adaptive capacity has it covered</b><span>It reacts over minutes, so a viral spike is already an outage before it engages, and it cannot split a single key because a key is indivisible.</span><div class="fix">Fix: treat it as headroom for mild sustained skew. Design explicit sharding and caching for the keys you can predict will be hot.</div></div>
+      <div class="gotcha"><b>Forgetting the blast radius</b><span>Everyone else sharing the hot partition fails too. A single celebrity account can take down a fifth of unrelated users, and nothing in their request mentions the cause.</span><div class="fix">Fix: isolate known-large entities on their own partitions or containers, and measure error rates per partition so you can see who is collateral damage.</div></div>
+    </section>
+
+    <section id="alternatives">
+      <h2>Alternatives</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Fix</th><th>Best for</th><th>Complexity</th><th>Cost</th><th>Key difference</th></tr></thead>
+          <tbody>
+            <tr class="self"><td><b>Write sharding + scatter-gather</b></td><td>hot write keys, counters</td><td>Medium</td><td>N× read cost</td><td>—</td></tr>
+            <tr><td><b>Cache + coalescing</b></td><td>hot read keys</td><td>Low</td><td>staleness, cache memory</td><td>Removes almost all load for reads; does nothing for writes</td></tr>
+            <tr><td><b>Probabilistic early expiry</b></td><td>popular cached entries</td><td>Low</td><td>a slightly earlier refresh</td><td>Removes the expiry spike rather than absorbing it</td></tr>
+            <tr><td><b>Periodic rollup</b></td><td>counters read far more than written</td><td>Medium</td><td>seconds of staleness</td><td>Collapses the scatter-gather into one cached value</td></tr>
+            <tr><td><b>Isolation (dedicated partition)</b></td><td>an outsized tenant</td><td>Medium</td><td>dedicated capacity</td><td>Bounds the blast radius instead of spreading the load</td></tr>
+            <tr><td><b>Hybrid fan-out</b></td><td>feeds with celebrity accounts</td><td>High</td><td>two code paths</td><td>Changes the delivery model rather than the storage key</td></tr>
+            <tr><td><b>Better partition key</b></td><td>structural skew, before launch</td><td>Low, if done early</td><td>free now, a migration later</td><td>Prevents the problem; cannot help a genuine hot key</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ul style="margin-top:12px">
+        <li><b>Pick a better partition key</b> first, and do it before data exists — it is the only free fix.</li>
+        <li><b>Pick caching plus coalescing</b> for hot reads; it is the highest-leverage change on this page.</li>
+        <li><b>Pick write sharding</b> only for keys you have measured to be hot, with N computed from the ceiling.</li>
+        <li><b>Pick a rollup</b> as soon as a sharded counter is read more than a few times a second.</li>
+        <li><b>Pick isolation</b> when the hot entity is a customer rather than a piece of content — they will stay hot.</li>
+      </ul>
+    </section>
+
+    <section id="resources">
+      <h2>Resources</h2>
+      <ul>
+        <li><a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html" target="_blank" rel="noopener">DynamoDB — Designing partition keys to distribute load</a>: write sharding and key design from the vendor whose per-partition limits made the technique famous.</li>
+        <li><a href="https://brooker.co.za/blog/2021/08/27/caches.html" target="_blank" rel="noopener">Marc Brooker — Caches, modes and metastability</a>: why a cache in front of a hot partition can make the failure worse, and what to do instead.</li>
+        <li><a href="https://cseweb.ucsd.edu/~avattani/papers/cache_stampede.pdf" target="_blank" rel="noopener">Optimal probabilistic cache stampede prevention</a>: the XFetch paper, which is short and gives you the one line of code.</li>
+        <li><a href="https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final197.pdf" target="_blank" rel="noopener">Scaling Memcache at Facebook</a>: leases, request coalescing and hot-key handling at a scale where all of this was discovered the hard way.</li>
+        <li><a href="https://ai.google/research/pubs/pub44824" target="_blank" rel="noopener">Consistent hashing with bounded loads</a>: the algorithmic approach — cap how much load any one node may take and spill the rest.</li>
+        <li><a href="https://learn.microsoft.com/en-us/azure/cosmos-db/partitioning-overview" target="_blank" rel="noopener">Azure Cosmos DB — Partitioning and horizontal scaling</a>: logical versus physical partitions, and the 20 GB and 10,000 RU/s limits stated plainly.</li>
+      </ul>
+    </section>
+    <!-- RELATED:START (generated by scripts/build-index.mjs, do not edit) -->
+    <section id="related">
+      <h2>Related pages</h2>
+      <div class="related-list">
+          <a class="related-card" href="key-value-document-database.html">
+            <b>Key-value &amp; document databases</b>
+            <span>Both store a value under a key. The question is how much the engine is allowed to know about the value.</span>
+            <small>Mentioned here in Overview, Key concepts, When to use / when not to, Common mistakes &amp; gotchas, Alternatives and Resources · Key-value &amp; document databases mentions Hot partitions in Key concepts and Resources</small>
+          </a>
+          <a class="related-card" href="database-performance.html">
+            <b>Database performance</b>
+            <span>Index, then query, then schema, then cache, then replicate, then partition — and only then shard.</span>
+            <small>Mentioned here in Overview, Key concepts, Essential code patterns, Pros &amp; cons, When to use / when not to, Common mistakes &amp; gotchas, Alternatives and Resources · Database performance mentions Hot partitions in Key concepts · Shared tags: sharding, partitioning</small>
+          </a>
+          <a class="related-card" href="wide-column-database.html">
+            <b>Wide-column database</b>
+            <span>A distributed hash map whose values are sorted maps. Everything else follows from that.</span>
+            <small>Mentioned here in Overview, Key concepts, When to use / when not to, Common mistakes &amp; gotchas and Alternatives · Wide-column database mentions Hot partitions in Key concepts</small>
+          </a>
+          <a class="related-card" href="caching-strategies.html">
+            <b>Caching strategies</b>
+            <span>Keep the answer near the question — and decide, up front, how wrong you are willing to be.</span>
+            <small>Mentioned here in Key concepts, Common mistakes &amp; gotchas and Alternatives · Caching strategies mentions Hot partitions in Key concepts, Essential commands &amp; syntax and Common mistakes &amp; gotchas · Shared tags: caching</small>
+          </a>
+          <a class="related-card" href="fan-out.html">
+            <b>Fan-out on write vs fan-out on read</b>
+            <span>Do the work once for every reader, or once per read. There is no third option — only a mix.</span>
+            <small>Mentioned here in Key concepts · Fan-out on write vs fan-out on read mentions Hot partitions in Key concepts and Essential code patterns · Shared tags: celebrity problem, scalability</small>
+          </a>
+          <a class="related-card" href="optimistic-locking.html">
+            <b>Optimistic locking</b>
+            <span>Don't hold a lock. State what you assumed, and let the write fail if it stopped being true.</span>
+            <small>Mentioned here in Concrete use cases · Optimistic locking mentions Hot partitions in When to use / when not to</small>
+          </a>
+      </div>
+    </section>
+    <!-- RELATED:END -->
+  </main>
+</div>
+
+<script src="../assets/player.js?v=e9bf1ea3"></script>
+<script>
+createAnimation('anim-hot', [
+  { say: "Forty thousand profile reads a second, spread across forty million accounts. The hash function distributes keys evenly over five partitions, exactly as designed.", hl: ["hh-hash"], text: {"hh-p0t":"~8,000 req/s · 44%","hh-p1t":"~8,000 req/s · 44%","hh-p2t":"~8,000 req/s · 44%","hh-p3t":"~8,000 req/s · 44%","hh-p4t":"~8,000 req/s · 44%","hh-dasht2":"average partition utilisation: 44% · all five equal","hh-v":"evenly loaded, comfortably inside the ceiling"}, fill: {"hh-v":"#2f6b3f","hh-verd":"#e3eedc"} },
+  { say: "Then one account posts something that gets picked up everywhere. Within ninety seconds it alone is taking most of the read traffic.", show: ["hh-key"], hl: ["hh-src"], unhl: ["hh-hash"], text: {"hh-srct":"78,000 req/s","hh-srct2":"38,000 of them for ONE key","hh-srct3":"the other 40 M keys share the rest"} },
+  { say: "The hash is working perfectly, and that is the problem. <code>hash('user#ariana')</code> is a fixed number, so every one of those 38,000 requests goes to the same partition.", hl: ["hh-hash","hh-key"], unhl: ["hh-src"], text: {"hh-ht2":"uniform over KEYS, not over REQUESTS","hh-ht3":"one key → one partition, always","hh-keyt":"user#ariana → P3"} },
+  { say: "P3 is now asked for 38,000 reads a second on top of its share. Its ceiling is 3,000. Everything above that is rejected.", hl: ["hh-p3"], unhl: ["hh-hash","hh-key"], text: {"hh-p3t":"46,000 req/s arriving · ceiling 3,000 · THROTTLED","hh-v":"92% of requests to P3 fail — and only to P3"}, fill: {"hh-p3":"#f9e3df","hh-p3t":"#c53b3b","hh-v":"#c53b3b","hh-verd":"#f9e3df"} },
+  { say: "The other four partitions are untouched. So the cluster-wide dashboard, which averages them, reports a system at 46% capacity — healthy by every metric on the page.", hl: ["hh-dash"], unhl: ["hh-p3"], text: {"hh-p0t":"~8,000 req/s · 44%","hh-dasht2":"average partition utilisation: 46% — green","hh-dasht3":"max partition utilisation: 1,533% — not on the dashboard","hh-v":"the average is the metric that hides this"}, fill: {"hh-dasht3":"#c53b3b"} },
+  { say: "Meanwhile the blast radius is not what you would guess. Every user whose data happens to live in P3 is also failing, and they have nothing to do with the popular account.", hl: ["hh-p3"], unhl: ["hh-dash"], text: {"hh-p3t":"throttled — and ~8 M unrelated accounts live here too","hh-v":"collateral damage: one fifth of all users, for an unrelated reason"}, fill: {"hh-p3t":"#c53b3b"} },
+  { say: "The reflex is to scale out. Ten partitions instead of five, double the capacity — and <code>hash('user#ariana')</code> still resolves to exactly one of them.", hl: ["hh-hash"], unhl: ["hh-p3"], text: {"hh-ht":"now % 10 instead of % 5","hh-ht3":"one key still maps to exactly one partition","hh-p3t":"still 38,000 req/s · still 3,000 ceiling · still throttled","hh-v":"doubling the cluster gave the hot key 0% more capacity"}, fill: {"hh-p3":"#f9e3df"} },
+  { say: "Retries make it worse. Throttled clients retry, the arrival rate at the saturated partition grows, and a metastable failure sets in that outlives the traffic that started it.", unhl: ["hh-hash"], text: {"hh-srct":"78,000 req/s + retries","hh-srct3":"throttled clients retry, so load grows as capacity falls","hh-v":"without backoff and jitter, the retries become the outage"} },
+  { say: "So the diagnosis is precise: this is not a capacity problem, it is a distribution problem. Capacity is fine in aggregate and unreachable where it is needed.", text: {"hh-phase":"capacity exists; it is just in the wrong four partitions","hh-v":"the fix must change the key, the traffic, or both — never the node count"}, fill: {"hh-v":"#23362e","hh-verd":"#e8ece2","hh-p3":"#f9e3df"} },
+  { say: "And it is detectable long before it pages anyone — if you record per-key and per-partition counters and alert on the maximum rather than the mean.", text: {"hh-dasht":"what to measure instead","hh-dasht2":"max partition utilisation · throttled requests per partition · top-N keys by request count","hh-dasht3":"alert when max/mean exceeds ~3, which is minutes of warning","hh-foot":"a hot key almost always ramps over minutes — it is visible before it is fatal","hh-v":"track the hottest partition, not the average one"}, fill: {"hh-v":"#2f6b3f","hh-verd":"#e3eedc"} },
+]);
+
+createAnimation('anim-fix', [
+  { say: "The starting position. Every caller goes directly to the partition, and the partition cannot take it.", hl: ["hf-part"] },
+  { say: "Fix one, and almost always the right first move: put a cache in front. The content is identical for every caller, so it should be fetched once and reused.", hl: ["hf-mid"], unhl: ["hf-part"], text: {"hf-midn":"1 · cache in front","hf-midt":"TTL 10 s, hit rate 99.9%","hf-midt2":"38,000 req/s → ~38 req/s reaching the partition","hf-partt":"38 req/s arriving · ceiling 3,000","hf-partt2":"comfortably inside","hf-v":"a 10-second TTL removes 99.9% of the load — ten seconds of staleness"}, fill: {"hf-mid":"#e3eedc","hf-midn":"#23362e","hf-part":"#e3eedc","hf-partt":"#2f6b3f","hf-partt2":"#2f6b3f","hf-v":"#2f6b3f","hf-verd":"#e3eedc"} },
+  { say: "With a caveat that bites exactly when it matters: when that entry expires, thousands of concurrent requests all miss at once and hit the partition together. A cache stampede is a hot partition with a timer.", text: {"hf-midt":"TTL expires at t = 10 s","hf-midt2":"4,000 concurrent misses, all at once","hf-partt":"4,000 req/s arriving · ceiling 3,000","hf-partt2":"throttled again, every 10 seconds","hf-v":"the cache moved the problem from continuous to periodic"}, fill: {"hf-part":"#f9e3df","hf-partt":"#c53b3b","hf-partt2":"#c53b3b","hf-v":"#c53b3b","hf-verd":"#f9e3df"} },
+  { say: "Fix two: coalesce. Let one request per process do the fetch and have the others wait on its result — single-flight. Thousands of misses become one read per instance.", text: {"hf-midn":"2 · cache + request coalescing (single-flight)","hf-midt":"one in-flight fetch per key per process","hf-midt2":"4,000 concurrent misses → 1 read per instance","hf-partt":"~20 req/s arriving across all instances","hf-partt2":"flat, with no stampede at expiry","hf-v":"coalescing is ten lines of code and removes the spike entirely"}, fill: {"hf-part":"#e3eedc","hf-partt":"#2f6b3f","hf-partt2":"#2f6b3f","hf-v":"#2f6b3f","hf-verd":"#e3eedc"} },
+  { say: "Both of those are read fixes. Writes cannot be cached — a counter being incremented 38,000 times a second still lands on one partition, and no TTL helps.", hl: ["hf-part"], unhl: ["hf-mid"], text: {"hf-phase":"now the harder half: 38,000 writes a second to one key","hf-midn":"a cache cannot absorb writes","hf-midt":"—","hf-midt2":" ","hf-partt":"38,000 writes/s arriving · ceiling 1,000","hf-partt2":"throttled","hf-v":"writes must be spread, not deduplicated"}, fill: {"hf-mid":"#fbfcf8","hf-part":"#f9e3df","hf-partt":"#c53b3b","hf-v":"#c53b3b","hf-verd":"#f9e3df"} },
+  { say: "Fix three: write sharding. Append a random suffix so one logical key becomes N physical keys, which hash to N different partitions.", hl: ["hf-shard"], unhl: ["hf-part"], text: {"hf-shardn":"3 · write sharding — key#rand(0..N-1)","hf-s0t":"likes#ariana#0 → P0","hf-s1t":"likes#ariana#1 → P4","hf-s2t":"likes#ariana#2 → P2","hf-s3t":"likes#ariana#3 → P1","hf-s4t":"likes#ariana#4 → P3","hf-shardt":"38,000 writes/s ÷ 5 = 7,600 per shard… still above a 1,000 ceiling"}, fill: {"hf-shardn":"#23362e"} },
+  { say: "So size N from the actual rate, not from intuition. At 38,000 writes a second against a 1,000 ceiling you need at least 38 shards, and in practice 64 for headroom.", text: {"hf-shardt":"N = peak rate ÷ per-partition ceiling, rounded up — here 64, not 5","hf-partt":"594 writes/s per shard · ceiling 1,000","hf-partt2":"inside, with headroom","hf-v":"the suffix count is a calculation, not a guess"}, fill: {"hf-part":"#e3eedc","hf-partt":"#2f6b3f","hf-partt2":"#2f6b3f","hf-v":"#2f6b3f","hf-verd":"#e3eedc"} },
+  { say: "The cost lands on reads. The true value is now spread over 64 keys, so every read is a scatter-gather: 64 lookups and a merge, instead of one.", unhl: ["hf-shard"], text: {"hf-shardt":"read = 64 parallel gets + a sum — one logical read, 64 physical ones","hf-v":"you traded a write bottleneck for read fan-out; make sure that is the better trade"}, fill: {"hf-v":"#23362e","hf-verd":"#e8ece2"} },
+  { say: "Which is why the usual production answer combines them: shard the writes, aggregate periodically into a single cached value, and serve reads from that.", hl: ["hf-mid","hf-shard"], text: {"hf-midn":"the combination that actually ships","hf-midt":"64 sharded counters, summed every second","hf-midt2":"reads served from one cached total","hf-shardt":"writes spread over 64 partitions · reads hit a cache · neither path is hot","hf-partt":"594 writes/s per shard, ~1 read/s for the rollup","hf-partt2":"both well inside","hf-v":"spread the writes, collapse the reads, and keep the celebrity path separate"}, fill: {"hf-mid":"#e3eedc","hf-v":"#2f6b3f","hf-verd":"#e3eedc"} },
+  { say: "The last fix is the one people forget: special-case the celebrity. If 0.001% of keys cause 50% of the load, a different code path for those keys is not a hack — it is the design.", unhl: ["hf-mid","hf-shard"], text: {"hf-phase":"detect hot keys at runtime and route them differently","hf-foot":"promote to a dedicated cache tier · longer TTL · pre-rendered · sharded only for the keys that need it","hf-foot2":"applying 64-way sharding to all 40 million keys would make every ordinary read 64x more expensive","hf-v":"uniform treatment of non-uniform traffic is the original mistake"}, fill: {"hf-v":"#2f6b3f","hf-verd":"#e3eedc"} },
+]);
+</script>
+</body>
+</html>
