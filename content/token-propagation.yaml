@@ -1,0 +1,1012 @@
+title: Token propagation & delegation
+slug: token-propagation
+tagline: A token is addressed to one audience. Forwarding it to a second one is not propagation — it is sharing a key.
+asof: Dec 2026 · RFC 8693 token exchange · RFC 7523 JWT bearer · Microsoft Entra ID On-Behalf-Of
+description: "Token propagation cheatsheet: audience and scope, delegation versus impersonation, the On-Behalf-Of flow, RFC 8693 token exchange, the confused deputy problem, token caching and when a service identity is the right answer."
+aliases:
+  - Token propagation
+  - token relay
+  - delegation
+  - On-Behalf-Of
+  - OBO
+  - OBO flow
+  - token exchange
+  - RFC 8693
+  - impersonation
+  - actor claim
+  - audience claim
+  - downstream API
+  - confused deputy
+  - identity chaining
+keywords:
+  - oauth2
+  - token exchange
+  - delegation
+  - on-behalf-of
+  - microservices security
+  - jwt
+  - audience
+  - zero trust
+  - api security
+  - identity
+related: [ oauth2, jwt, openid-connect, zero-trust, backend-for-frontend ]
+overview:
+  - "A user signs in, your API validates their token, and then that API has to call another API. The token it holds says `aud: api-a` — it was issued *for* api-a, and no other service should accept it. So what, exactly, does api-a send to api-b?"
+  - "Three answers exist. **Relay** the same token and hope api-b is lenient about the audience. **Exchange** it for a new token addressed to api-b that still names the user, which is delegation — the On-Behalf-Of flow, or RFC 8693 token exchange. Or call api-b with **the service's own identity**, which is simple and loses the user entirely."
+  - "The choice matters because authority travels with the token. Relaying hands every downstream hop the user's full scope and makes a stolen token universally useful. Exchanging narrows the scope at each hop and records both the user (`sub`) and the service acting for them (`act`), which is the difference between an audit log that says \"Ada did this\" and one that says \"Ada did this, through the orders service\"."
+footnote: "RFC 8693 defines the standard `urn:ietf:params:oauth:grant-type:token-exchange` grant. Microsoft Entra ID's On-Behalf-Of flow predates it and is built on the RFC 7523 JWT bearer grant with a Microsoft-specific `requested_token_use=on_behalf_of` parameter — the same idea, a different wire format. Check which one your provider implements before designing around either."
+architecture:
+  svg: token-propagation/architecture.svg
+  alt: "Three ways to call a downstream service: relaying the caller's token, exchanging it for a new one, and using the service's own identity"
+  caption: Every hop should get a token addressed to it, carrying the least scope it needs, naming who it is for and who is acting.
+howItWorks:
+  - md: The first animation contrasts relaying a token with exchanging it, and shows precisely what breaks. The second follows a chain four services deep and asks how much authority should travel down it.
+  - note: "if `aud` is not checked, you do not have authorization — you have a shared password"
+  - anim:
+      id: anim-obo
+      title: 1 · Relay versus exchange, claim by claim
+      svg: token-propagation/anim-obo.svg
+      alt: A user token exchanged at the identity provider for a token addressed to a downstream API, compared with relaying the original token
+      steps:
+        - say: Ada is signed in. Her browser holds an access token issued for the orders API and for nothing else.
+          hl: [ to-user ]
+          text:
+            to-usert: "holds an access token"
+            to-usert2: "issued for api-a"
+            to-k1: 'aud: "api-a"        ← the only service that may accept this'
+            to-k2: 'sub: "ada@acme.com" scp: "orders.write"'
+            to-k3: 'exp: +60 min'
+        - say: She calls the orders API. It validates the signature, the issuer, the expiry — and the audience, which is the check that makes the token mean anything.
+          unhl: [ to-user ]
+          hl: [ to-a ]
+          text:
+            to-at: "validating"
+            to-at2: "aud == api-a ✓  iss ✓  exp ✓  scp ✓"
+            to-c1: "aud must equal MY identifier — a token for someone else is not my business"
+            to-v: "so far this is ordinary API authentication"
+          fill:
+            to-at2: "#2f6b3f"
+            to-v: "#2f6b3f"
+            to-verd: "#e3eedc"
+        - say: "To reserve stock it must call the stock API — and the token it holds is addressed to itself. This is the moment every design has to answer."
+          text:
+            to-at: "needs to call api-b"
+            to-at2: "but holds a token for api-a"
+            to-c1: "what should be in the Authorization header on the next hop?"
+            to-v: "the question the rest of this animation answers"
+          fill:
+            to-v: "#23362e"
+            to-verd: "#e8ece2"
+        - say: "The tempting answer is to forward the header unchanged. It works — provided the stock API does not check the audience, which is exactly the check that should make it fail."
+          unhl: [ to-a ]
+          hl: [ to-b ]
+          text:
+            to-tokn: "option 1 — relay the same token"
+            to-k1: 'aud: "api-a"        ← still says api-a'
+            to-k2: 'sub: "ada@acme.com" scp: "orders.write"'
+            to-k3: 'act: (none)         ← nothing records who is calling'
+            to-bt: "accepting a token addressed elsewhere"
+            to-c1: "api-b must skip or relax its audience check for this to work"
+            to-v: "it only works because a security control was turned off"
+          fill:
+            to-k1: "#c53b3b"
+            to-v: "#c53b3b"
+            to-verd: "#f9e3df"
+        - say: "And it gives the stock API more than it needs. The token carries `orders.write`, so a compromised stock API can call the orders API as Ada, with her full authority."
+          text:
+            to-bt: "now holds a token usable against api-a"
+            to-bt2: "with Ada's full scope"
+            to-c1: "the confused deputy: a downstream service can replay the token upstream"
+            to-c2: "and the audit log on api-a will say it was Ada, because it was Ada's token"
+          fill:
+            to-bt2: "#c53b3b"
+        - say: "Now the exchange. Before calling, the orders API presents Ada's token to the identity provider and asks for one addressed to the stock API."
+          unhl: [ to-b ]
+          hl: [ to-idp ]
+          text:
+            to-phase: "option 2 — exchange the token for one addressed to the next hop"
+            to-tokn: "the exchange request"
+            to-k1: 'grant_type: urn:ietf:params:oauth:grant-type:token-exchange'
+            to-k2: 'subject_token: <Ada''s token>   scope: stock.read'
+            to-k3: 'client auth: api-a''s own credential or certificate'
+            to-idpt: "verifying api-a and Ada's token"
+            to-idpt2: "and that api-a is permitted to call api-b"
+        - say: "The provider checks three things, and the third is the one that makes this safe: api-a must be authorised to act for a user against api-b."
+          text:
+            to-c1: "1. is Ada's token valid?  2. is api-a who it claims?  3. may api-a delegate to api-b?"
+            to-c2: "the third check is configuration, not code — and it is what a relay has no equivalent of"
+            to-idpt: "all three checks pass"
+          fill:
+            to-idpt: "#2f6b3f"
+        - say: "Out comes a new token. Same user, new audience, narrower scope — and an `act` claim naming the service that asked."
+          unhl: [ to-idp ]
+          hl: [ to-a ]
+          text:
+            to-tokn: "the exchanged token"
+            to-k1: 'aud: "api-b"        ← addressed to the next hop'
+            to-k2: 'sub: "ada@acme.com" scp: "stock.read"   ← only what is needed'
+            to-k3: 'act: { sub: "api-a" }  ← who is acting for her'
+            to-v: "delegation: still Ada, but through api-a, and only for stock.read"
+          fill:
+            to-k1: "#2f6b3f"
+            to-k2: "#2f6b3f"
+            to-k3: "#2f6b3f"
+            to-v: "#2f6b3f"
+            to-verd: "#e3eedc"
+        - say: "The stock API can now check its audience strictly, apply Ada's own permissions, and log both identities. A stolen copy of this token is useless anywhere else."
+          unhl: [ to-a ]
+          hl: [ to-b ]
+          text:
+            to-bt: "aud == api-b ✓"
+            to-bt2: "authorises as Ada, records act = api-a"
+            to-c1: "the token is useless against api-a, api-c, or anything but api-b"
+            to-c2: "and the audit trail answers both 'who' and 'through what'"
+          fill:
+            to-bt: "#2f6b3f"
+            to-bt2: "#2f6b3f"
+        - say: "The cost is one round trip to the provider — which is why exchanged tokens are cached per user and per target, and reused until shortly before expiry."
+          unhl: [ to-b ]
+          text:
+            to-phase: "the cost, and how it is paid"
+            to-c1: "cache key: (user, target audience, scopes) · evict a little before exp"
+            to-c2: "without a cache you add an IdP round trip to every single request, and you will rate-limit yourself"
+            to-v: "a correct cache turns the exchange from per-request into per-session"
+        - say: "There is a third option worth naming. If the call has nothing to do with Ada — a nightly job, a cache warm — the service should use its own identity and not pretend a user is involved."
+          text:
+            to-phase: "option 3 — the service's own identity, when there is no user"
+            to-tokn: "a client-credentials token"
+            to-k1: 'aud: "api-b"        roles: "Stock.ReadAll"'
+            to-k2: 'sub: "api-a"        ← the service, not a person'
+            to-k3: 'act: (none)         ← nothing is acting for anyone'
+            to-c1: "right for background work; wrong for a user request, because api-b can no longer enforce Ada's permissions"
+            to-v: "pick by the question 'is a specific user's authority what should apply here?'"
+          fill:
+            to-k1: "#5f6f66"
+            to-k2: "#5f6f66"
+            to-k3: "#5f6f66"
+            to-v: "#23362e"
+            to-verd: "#e8ece2"
+  - anim:
+      id: anim-chain
+      title: 2 · How far down the chain should authority travel?
+      svg: token-propagation/anim-chain.svg
+      alt: A chain of exchanges across three services with scope narrowing at each hop, and the points where the chain legitimately ends
+      steps:
+        - say: "One click reaches four services. The gateway has Ada's token; each hop after it needs to decide what to pass on."
+          hl: [ tc-h0 ]
+          text:
+            tc-h0t: 'aud: gateway'
+            tc-h0t2: "scp: orders.write"
+            tc-s1: "gateway  · sub: ada · scp: orders.write"
+        - say: "The naive version relays one token the whole way. By the last hop, a service that only writes audit records holds a token that can place orders."
+          unhl: [ tc-h0 ]
+          hl: [ tc-h3 ]
+          text:
+            tc-h1t: 'aud: gateway (relayed)'
+            tc-h2t: 'aud: gateway (relayed)'
+            tc-h3t: 'aud: gateway (relayed)'
+            tc-s1: "gateway  · scp: orders.write"
+            tc-s2: "orders, pricing, audit · scp: orders.write — all of it, everywhere"
+            tc-s3: "blast radius of any one compromise: the user's full authority"
+            tc-v: "authority does not decay along the chain, so the weakest service holds the strongest token"
+          fill:
+            tc-h1t: "#c53b3b"
+            tc-h2t: "#c53b3b"
+            tc-h3t: "#c53b3b"
+            tc-s3: "#c53b3b"
+            tc-v: "#c53b3b"
+            tc-verd: "#f9e3df"
+        - say: "With an exchange at each hop, scope narrows as it goes. The orders service asks only for what pricing needs, and pricing only for what audit needs."
+          unhl: [ tc-h3 ]
+          hl: [ tc-h1, tc-h2 ]
+          text:
+            tc-h1t: 'aud: pricing'
+            tc-h1t2: "scp: price.read"
+            tc-h2t: 'aud: audit'
+            tc-h2t2: "scp: audit.append"
+            tc-h3t: 'aud: audit'
+            tc-h3t2: "scp: audit.append"
+            tc-s1: "gateway → orders   · scp: orders.write"
+            tc-s2: "orders  → pricing  · scp: price.read      ← narrowed"
+            tc-s3: "pricing → audit    · scp: audit.append    ← narrowed again"
+            tc-v: "each hop receives the least authority that lets it do its job"
+          fill:
+            tc-h1t: "#2f6b3f"
+            tc-h2t: "#2f6b3f"
+            tc-h3t: "#2f6b3f"
+            tc-s2: "#2f6b3f"
+            tc-s3: "#2f6b3f"
+            tc-v: "#2f6b3f"
+            tc-verd: "#e3eedc"
+        - say: "The `act` claim nests as it goes, so the audit record names the whole path rather than only the person at the start."
+          unhl: [ tc-h1, tc-h2 ]
+          text:
+            tc-noten: "what the audit service records"
+            tc-n1: 'sub: ada · act: { sub: pricing, act: { sub: orders } }'
+            tc-n2: "\"Ada, via orders, via pricing\" — not just \"Ada\", and not just \"pricing\""
+        - say: "But a chain of exchanges is not free. Four hops means up to three IdP calls per request, and the identity provider becomes a dependency of every path."
+          hl: [ tc-note ]
+          text:
+            tc-noten: "the cost of a long chain"
+            tc-n1: "3 exchanges per request · the IdP is now on the critical path of everything"
+            tc-n2: "a slow or rate-limited IdP becomes a slow or failing application"
+            tc-v: "cache per (user, target, scopes), and treat the IdP as a dependency to be measured"
+          fill:
+            tc-v: "#23362e"
+            tc-verd: "#e8ece2"
+        - say: "So the chain should end where the user stops being relevant. The audit writer appends a record it was given; it does not need Ada's authority to do that."
+          unhl: [ tc-note ]
+          hl: [ tc-h3 ]
+          text:
+            tc-h3t: 'aud: audit'
+            tc-h3t2: "sub: pricing (service identity)"
+            tc-noten: "where delegation legitimately stops"
+            tc-n1: "the user's identity is DATA in the record, not AUTHORITY for the call"
+            tc-n2: "so pricing calls audit as itself, and passes Ada's id in the payload"
+            tc-v: "delegate while the user's permissions decide the outcome; stop when they do not"
+          fill:
+            tc-v: "#2f6b3f"
+            tc-verd: "#e3eedc"
+        - say: "The test is a question about enforcement. If the downstream service would make a different decision for a different user, delegate. If it would not, it does not need the user's token."
+          unhl: [ tc-h3 ]
+          text:
+            tc-phase: "the rule, stated once"
+            tc-noten: "ask this at every hop"
+            tc-n1: "would this service behave differently for a different user?"
+            tc-n2: "yes → delegate (OBO / token exchange).   no → the service's own identity, user id in the payload."
+            tc-v: "most chains should be two hops of delegation, then service identity"
+        - say: "And one failure mode to design out. Where the IdP is unreachable, a cached exchanged token should keep working to its expiry rather than failing the request immediately."
+          text:
+            tc-noten: "when the identity provider is down"
+            tc-n1: "serve from the token cache until exp · fail closed only when nothing valid is cached"
+            tc-n2: "short IdP timeouts with retry and jitter, so a slow IdP does not become a queue of waiting requests"
+            tc-v: "an exchange on every hop makes the IdP a hard dependency — give it a cache and a timeout"
+          fill:
+            tc-v: "#23362e"
+            tc-verd: "#e8ece2"
+concepts:
+  - term: Audience
+    short: The `aud` claim naming who the token was issued for — and the check that makes a token mean anything.
+    see: [ Token relay, Confused deputy, Token validation ]
+    detail: |-
+      An access token is not a general-purpose credential. It is a statement addressed to one resource, and every other resource must reject it. A service that validates the signature and the issuer but skips the audience will happily accept a token minted for somewhere else entirely.
+
+      This is the single most consequential validation in the whole flow. Skipping it is what turns a token into a shared password, and it is a one-line configuration mistake in most frameworks.
+
+      #### What must be validated
+
+      | Claim | Check |
+      | --- | --- |
+      | `iss` | exactly your trusted issuer |
+      | `aud` | exactly your own identifier |
+      | `exp`, `nbf` | with a small clock skew allowance |
+      | signature | against the issuer's current JWKS |
+      | `scp` / `roles` | per endpoint, not once at the edge |
+
+      #### How it relates
+
+      - **Token relay** only works where this check is weakened, which is why it is the wrong default.
+  - term: Scope
+    short: What the token permits, and the dial you narrow at each hop.
+    see: [ Down-scoping, Audience, Delegation ]
+    detail: |-
+      Scopes are delegated permissions attached to a user token: `orders.write`, `stock.read`. They are the mechanism by which an exchanged token can carry less authority than the one it came from.
+
+      Two distinctions worth keeping straight. Scopes (`scp`) represent what an application may do on a user's behalf; app roles (`roles`) represent what an application may do by itself. And a scope present in the token is not authorisation — the receiving service still has to check it on the specific endpoint.
+
+      #### Scope and role
+
+      | Claim | Meaning |
+      | --- | --- |
+      | `scp` | delegated — the app, acting for a user |
+      | `roles` | application permission — the app itself |
+      | Both present | unusual; be explicit about which you check |
+
+      #### How it relates
+
+      - **Down-scoping** is requesting fewer scopes than you hold, and is the main security benefit of an exchange.
+  - term: Down-scoping
+    short: Asking for a narrower token than the one you hold, so each hop carries only what it needs.
+    see: [ Scope, Delegation, Least privilege ]
+    detail: |-
+      When exchanging, you name the scopes you want for the next hop. Because they are a subset of what the subject token carries, the new token is strictly less powerful — authority decays along the chain instead of travelling at full strength to the weakest service.
+
+      Doing it properly means knowing what each downstream call actually needs, which is useful discipline on its own. Requesting your whole scope set at every exchange gives you the mechanism without the benefit.
+
+      #### Example chain
+
+      | Hop | Scope requested |
+      | --- | --- |
+      | Browser → gateway | `orders.write` |
+      | Orders → pricing | `price.read` |
+      | Pricing → audit | `audit.append` |
+
+      #### How it relates
+
+      - It is the main reason to exchange rather than **relay**, and the practical form of **least privilege** here.
+  - term: Delegation
+    short: Acting on a user's behalf while remaining identifiable as yourself — `sub` is the user, `act` is you.
+    see: [ Impersonation, Actor claim, On-Behalf-Of ]
+    detail: |-
+      The honest model. The resulting token says "this is Ada's request, being made by the orders service". The downstream service applies Ada's permissions and records that the orders service was the one acting.
+
+      It is what RFC 8693 produces by default and what the OBO flow implements. Compared with impersonation, it costs nothing extra and preserves information that is invaluable during an incident.
+
+      #### Delegation versus impersonation
+
+      | | Delegation | Impersonation |
+      | --- | --- | --- |
+      | `sub` | the user | the user |
+      | `act` | the calling service | absent |
+      | Audit answers | who, and through what | who only |
+      | Default in RFC 8693 | yes | opt-in |
+
+      #### How it relates
+
+      - The **actor claim** is what distinguishes it from **impersonation**.
+  - term: Impersonation
+    short: Becoming the user with no trace of the service that acted — avoid unless something forces it.
+    see: [ Delegation, Actor claim, Auditability ]
+    detail: |-
+      An impersonation token is indistinguishable from one the user obtained directly. That is occasionally required by a legacy downstream that rejects unfamiliar claims, and it is otherwise a loss: the audit trail cannot tell a genuine user action from a service acting for them.
+
+      RFC 8693 supports it explicitly — you ask for it rather than getting it by accident — which is the right design. If you need it, record the acting service somewhere else, such as a correlation id propagated with the request.
+
+      #### When it is forced on you
+
+      | Situation | Alternative |
+      | --- | --- |
+      | Downstream rejects `act` | impersonate, log the actor yourself |
+      | Downstream parses tokens strictly by schema | impersonate, and plan to fix it |
+      | Anything else | delegate |
+
+      #### How it relates
+
+      - It is **delegation** with the **actor claim** removed, and should be a deliberate exception.
+  - term: Actor claim
+    short: The `act` claim naming the service currently acting, nested as the chain deepens.
+    see: [ Delegation, Auditability, Identity chaining ]
+    detail: |-
+      `act` is a JSON object with its own `sub`, and it nests: a token three hops down carries `act: { sub: pricing, act: { sub: orders } }`. Read outwards, it is the path the request took.
+
+      For audit and incident response this is the difference between "Ada's account did this" and "Ada's account did this, via orders, via pricing" — which tells you immediately whether a compromised service is involved.
+
+      ```json
+      {
+        "sub": "ada@acme.com",
+        "aud": "api-audit",
+        "act": { "sub": "api-pricing", "act": { "sub": "api-orders" } }
+      }
+      ```
+
+      #### How it relates
+
+      - It is what makes **delegation** auditable and what **impersonation** throws away.
+  - term: On-Behalf-Of
+    short: Microsoft Entra ID's delegation flow — the same idea as token exchange, with a different wire format.
+    see: [ Token exchange, Delegation, Token cache ]
+    detail: |-
+      OBO predates RFC 8693. Entra ID does not accept the standard token-exchange grant; it uses the RFC 7523 JWT bearer grant with the incoming user token as the assertion and a Microsoft-specific `requested_token_use=on_behalf_of` parameter.
+
+      Two constraints to know before designing around it. It works only for user principals — you cannot OBO from an app-only token — and only with delegated scopes, never app roles. MSAL implements the whole flow including caching, so you rarely issue the request by hand.
+
+      #### Request shape
+
+      | Parameter | Value |
+      | --- | --- |
+      | `grant_type` | `urn:ietf:params:oauth:grant-type:jwt-bearer` |
+      | `assertion` | the incoming user token |
+      | `requested_token_use` | `on_behalf_of` |
+      | `scope` | what the next hop needs |
+      | client auth | secret, or preferably a certificate |
+
+      #### How it relates
+
+      - It is the vendor-specific sibling of **token exchange**; check which one your provider implements.
+  - term: Token exchange
+    short: RFC 8693 — a standard grant for trading one token for another, with explicit delegation or impersonation.
+    see: [ On-Behalf-Of, Delegation, Down-scoping ]
+    detail: |-
+      The standardised version: present a `subject_token` (who the request is for), optionally an `actor_token` (who is acting), name the `audience` or `resource` you want a token for, and request scopes. The authorisation server decides whether that delegation is permitted.
+
+      Its advantage over a vendor flow is portability and explicitness — delegation versus impersonation is a parameter rather than an implementation detail. Keycloak, Auth0, Okta, Ping and others support it; Entra ID currently does not.
+
+      ```http
+      POST /token
+      grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+      &subject_token=<the user's token>
+      &subject_token_type=urn:ietf:params:oauth:token-type:access_token
+      &audience=api-b
+      &scope=stock.read
+      ```
+
+      #### How it relates
+
+      - **On-Behalf-Of** achieves the same result through the RFC 7523 JWT bearer grant instead.
+  - term: Token relay
+    short: Forwarding the caller's token unchanged — the default that quietly removes your audience check.
+    see: [ Audience, Confused deputy, Token exchange ]
+    detail: |-
+      Passing the `Authorization` header straight through is the path of least resistance, and it works only because the receiving service does not validate its audience strictly. That single relaxation is what makes a token usable anywhere in the estate.
+
+      There is one narrow case where it is defensible: a reverse proxy or gateway that is logically part of the same service as the destination, where the audience genuinely is the destination. Across trust boundaries it is not propagation, it is key sharing.
+
+      #### Relay or exchange
+
+      | Situation | Verdict |
+      | --- | --- |
+      | Gateway in front of its own API | relay is fine |
+      | Different team, different service | exchange |
+      | Third party or partner | exchange, always |
+      | Anything with a different risk profile | exchange |
+
+      #### How it relates
+
+      - It is what makes the **confused deputy** problem possible between your own services.
+  - term: Confused deputy
+    short: A downstream service holding a token it can replay upstream, with the user's full authority.
+    see: [ Token relay, Down-scoping, Least privilege ]
+    detail: |-
+      If the stock API receives Ada's `orders.write` token, nothing stops it calling the orders API and placing orders as Ada. It is not even an attack in the usual sense — any bug, any injected dependency, any compromised library in that service inherits the ability.
+
+      Worse, the upstream audit log will record Ada, because it genuinely was Ada's token. The incident looks like a compromised user account rather than a compromised service.
+
+      #### What removes it
+
+      | Control | Effect |
+      | --- | --- |
+      | Strict `aud` validation | a relayed token is simply rejected |
+      | Down-scoped exchange | the token cannot do anything upstream |
+      | `act` claim | the audit log names the real actor |
+      | Sender-constrained tokens | a stolen token is unusable elsewhere |
+
+      #### How it relates
+
+      - It is the concrete harm that **down-scoping** and audience validation prevent.
+  - term: Client credentials
+    short: A service calling as itself, with no user involved — correct for background work, wrong for user requests.
+    see: [ Service identity, Delegation, Least privilege ]
+    detail: |-
+      The simplest option: the service authenticates with its own credential and receives a token with `sub` set to itself and app roles rather than scopes. No user, no exchange, trivially cacheable.
+
+      Its weakness is precisely that. The downstream service cannot apply per-user rules, so its permission is typically something broad like `Stock.ReadAll` — and any bug upstream can read everything. Use it where the user genuinely is irrelevant, and pass the user's id as data when it needs to be recorded.
+
+      #### When it fits
+
+      | Call | Identity |
+      | --- | --- |
+      | Nightly reconciliation | client credentials |
+      | Cache warm, health check | client credentials |
+      | Writing an audit record | client credentials, user id in the payload |
+      | Reading a user's own orders | delegation |
+
+      #### How it relates
+
+      - It is where a delegation chain should stop, as the second animation shows.
+  - term: Service identity
+    short: What a service is credentialed as — a secret, a certificate, or a platform-issued workload identity.
+    see: [ Client credentials, Sender-constrained tokens, Trust boundary ]
+    detail: |-
+      Exchanging a token requires the calling service to authenticate, so it needs an identity of its own. A shared secret in configuration is the weakest form; a certificate is better; a platform-issued workload identity — Kubernetes projected tokens, managed identities, SPIFFE SVIDs — is best, because nothing long-lived is stored anywhere.
+
+      This is the point where token propagation meets workload identity: the same credential that proves "I am the orders service" to the identity provider usually also proves it to the service mesh.
+
+      #### Credential options
+
+      | Credential | Rotation | Risk |
+      | --- | --- | --- |
+      | Shared secret in config | manual | leaks, lives forever |
+      | Certificate | scheduled | better, still stored |
+      | Federated workload identity | automatic | nothing to steal |
+      | SPIFFE SVID | ~1 h, automatic | mesh-native |
+
+      #### How it relates
+
+      - mTLS covers the certificate side of the same identity question.
+  - term: Token cache
+    short: Caching exchanged tokens per user and target, so the identity provider is not on every request.
+    see: [ Token exchange, On-Behalf-Of, Identity provider dependency ]
+    detail: |-
+      Without a cache, every incoming request triggers an exchange, and the IdP becomes a per-request dependency that will rate-limit you. With one, the exchange happens roughly once per user per target per token lifetime.
+
+      The cache key must include every input that changes the resulting token: the user, the target audience and the exact scope set. Keying on the user alone silently returns a token for the wrong audience, which then fails validation downstream in a confusing way.
+
+      #### Cache design
+
+      | Aspect | Choice |
+      | --- | --- |
+      | Key | (user or assertion hash, audience, scopes) |
+      | Eviction | a few minutes before `exp` |
+      | Storage | distributed, if you have more than one instance |
+      | Encryption | yes — these are bearer credentials at rest |
+
+      #### How it relates
+
+      - It is what keeps the **identity provider dependency** from dominating your latency and availability.
+  - term: Identity provider dependency
+    short: An exchange on every hop makes the IdP a hard dependency of every request path.
+    see: [ Token cache, Token exchange, Graceful degradation ]
+    detail: |-
+      It is easy to add exchanges without noticing that the identity provider is now in the critical path of everything. A slow IdP becomes slow requests; a rate-limited one becomes failed requests; an unavailable one becomes an outage with no obvious cause in your own services.
+
+      Treat it as you would any dependency: a short timeout, retry with jitter, a circuit breaker, and a cache that keeps serving valid tokens while the provider is unreachable.
+
+      #### Protections
+
+      | Control | Why |
+      | --- | --- |
+      | Cache until `exp` | survives a short outage entirely |
+      | Short timeout | a slow IdP does not queue requests |
+      | Retry with jitter | avoids synchronised retry storms |
+      | Circuit breaker | stops hammering an IdP that is down |
+      | Alert on exchange latency | the first sign, before errors |
+
+      #### How it relates
+
+      - A **token cache** is the main mitigation; circuit breaker and retry patterns supply the rest.
+  - term: Token validation
+    short: What every receiving service must check, on every request, without exception.
+    see: [ Audience, Scope, Key rotation ]
+    detail: |-
+      Validation is not a gateway concern that inner services can skip. In a zero-trust design every service validates independently, because "it came from inside the cluster" is not an authorisation decision.
+
+      Use your platform's validated library rather than parsing JWTs by hand. The subtle failures — accepting `alg: none`, skipping audience, trusting an unverified `kid`, caching JWKS forever — are all things a good library has already solved.
+
+      #### Checklist
+
+      | Check | Note |
+      | --- | --- |
+      | Signature against current JWKS | cache keys, honour rotation |
+      | `iss` exact match | not a prefix match |
+      | `aud` exact match | your identifier only |
+      | `exp` / `nbf` | small skew allowance, e.g. 60 s |
+      | Algorithm allow-list | never accept `none` |
+      | Scope per endpoint | not once at the edge |
+
+      #### How it relates
+
+      - Skipping the **audience** check is what makes **token relay** appear to work.
+  - term: Sender-constrained tokens
+    short: Binding a token to the client that obtained it, so a stolen copy cannot be replayed.
+    see: [ Confused deputy, Service identity, Token validation ]
+    detail: |-
+      A bearer token is usable by anyone holding it. Sender-constrained tokens remove that property by binding the token to a key the holder must prove possession of — a client certificate (RFC 8705 mTLS binding) or a per-request signature (RFC 9449 DPoP).
+
+      The token carries a confirmation claim (`cnf`) with a thumbprint of the key, and the resource server checks that the connection or proof matches. For service-to-service calls where you already run mTLS, certificate binding is close to free.
+
+      #### Options
+
+      | Mechanism | Binding | Fits |
+      | --- | --- | --- |
+      | mTLS / RFC 8705 | client certificate | service-to-service, mesh |
+      | DPoP / RFC 9449 | per-request proof JWT | public clients, SPAs |
+      | Plain bearer | none | everything else today |
+
+      #### How it relates
+
+      - It makes a leaked token useless, which limits the damage from a **confused deputy**.
+  - term: Trust boundary
+    short: Where you stop assuming the caller is well behaved — and the line that decides when to exchange.
+    see: [ Token relay, Delegation, Zero trust ]
+    detail: |-
+      The practical test for whether a relay is acceptable. Inside one deployable, owned by one team, a token does not cross a boundary. Between teams, between tenants, or to a third party, it does.
+
+      Zero trust pushes this line inwards until it is around every service, which is why "we are all inside the VPC" stopped being a reason to skip validation. The cost of exchanging across a boundary is one cached round trip; the cost of not doing it is that every service shares one credential.
+
+      #### Where boundaries sit
+
+      | Boundary | Exchange? |
+      | --- | --- |
+      | Gateway → its own API | no |
+      | Service → service, same team | usually yes |
+      | Service → service, different team | yes |
+      | Anything leaving your organisation | always |
+
+      #### How it relates
+
+      - Zero trust is the general principle; this page is its token-level consequence.
+  - term: Least privilege
+    short: Each hop holds the smallest authority that lets it do its job, for the shortest time.
+    see: [ Down-scoping, Client credentials, Confused deputy ]
+    detail: |-
+      The principle that makes the extra round trip worth paying for. Relaying one token means every service has the user's full authority; exchanging means the audit writer can append audit records and nothing else.
+
+      It applies to lifetime too. Exchanged tokens should be short-lived — minutes, not hours — because the mitigation for a leaked token is mostly that it expires.
+
+      #### Applying it
+
+      | Dimension | Practice |
+      | --- | --- |
+      | Scope | request only what the next hop needs |
+      | Audience | one target per token |
+      | Lifetime | minutes for exchanged tokens |
+      | Identity | the user only where their rules apply |
+
+      #### How it relates
+
+      - **Down-scoping** is the mechanism; the **confused deputy** is what it prevents.
+  - term: Identity chaining
+    short: Delegating across organisational or trust-domain boundaries, where one provider does not know the other.
+    see: [ Token exchange, Trust boundary, Actor claim ]
+    detail: |-
+      Within one identity provider, exchange is straightforward. Across providers — your tenant calling a partner's API on a user's behalf — neither side's tokens are meaningful to the other, and the general answer is to exchange locally for an assertion the other domain's provider will accept.
+
+      This is an area with active IETF work (the identity-chaining and ID-JAG drafts) rather than a settled standard, so check the current state before building on it. The fallback today is usually a brokered trust relationship configured between the two providers.
+
+      #### Options
+
+      | Approach | Note |
+      | --- | --- |
+      | Federated trust between providers | the usual production answer |
+      | Exchange to a cross-domain assertion | the direction standards are heading |
+      | Shared service credential | simple, loses the user |
+
+      #### How it relates
+
+      - It is **token exchange** applied where the **trust boundary** is also an organisational one.
+  - term: Auditability
+    short: Being able to answer "who did this, through what" months later — a design output, not a logging afterthought.
+    see: [ Actor claim, Delegation, Impersonation ]
+    detail: |-
+      The claims you choose to propagate decide what questions you can answer during an incident. With relay, every log says the user. With impersonation, the same. With delegation, each log records the user and the chain of services that acted.
+
+      Log the trace id, the `sub` and the whole `act` chain at every hop, and make sure the correlation id survives the exchange — the new token is a different credential, but it is the same request.
+
+      #### What to log per hop
+
+      | Field | Why |
+      | --- | --- |
+      | `sub` | whose authority applied |
+      | `act` chain | which services acted |
+      | `aud` | that the token was for you |
+      | trace id | ties the hops together |
+      | scopes used | what was actually exercised |
+
+      #### How it relates
+
+      - Distributed tracing carries the correlation; the **actor claim** carries the identity.
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: cache exchanged tokens by (user, audience, scopes) — or the IdP becomes your bottleneck
+  groups:
+    - group: Validating what you receive
+      items:
+        - lang: csharp
+          code: |-
+            builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+                .AddJwtBearer(o =>
+                {
+                    o.Authority = "https://login.example.com/acme/v2.0";
+                    o.TokenValidationParameters = new TokenValidationParameters
+                    {
+                        ValidateAudience = true,                    // never turn this off
+                        ValidAudience    = "api://stock",           // exactly this service
+                        ValidateIssuer   = true,
+                        ValidIssuer      = "https://login.example.com/acme/v2.0",
+                        ValidAlgorithms  = [SecurityAlgorithms.RsaSha256],   // allow-list
+                        ClockSkew        = TimeSpan.FromSeconds(60),
+                    };
+                });
+
+            // and per endpoint, not once at the edge
+            app.MapGet("/stock/{sku}", GetStock).RequireAuthorization("scp:stock.read");
+          what: "`ValidateAudience = false` is the line that makes a relayed token work. If you find it in a codebase, you have found the design."
+        - lang: python
+          code: |-
+            claims = jwt.decode(
+                token,
+                key=jwks_client.get_signing_key_from_jwt(token).key,
+                algorithms=["RS256"],              # allow-list, never from the header
+                audience="api://stock",            # exactly this service
+                issuer="https://login.example.com/acme/v2.0",
+                leeway=60,
+            )
+
+            if "stock.read" not in claims.get("scp", "").split():
+                raise HTTPException(403, "insufficient scope")
+          what: "Taking the algorithm from the token's own header is how `alg: none` and key-confusion attacks work. Always pass an allow-list."
+    - group: "On-Behalf-Of (Entra ID)"
+      items:
+        - lang: csharp
+          code: |-
+            // MSAL handles the exchange and the cache; this is the whole flow
+            var cca = ConfidentialClientApplicationBuilder
+                .Create(clientId)
+                .WithCertificate(cert)                 // a certificate, not a secret
+                .WithAuthority(authority)
+                .Build();
+
+            var result = await cca
+                .AcquireTokenOnBehalfOf(
+                    ["api://stock/.default"],          // what the NEXT hop needs
+                    new UserAssertion(incomingToken))  // the token this API received
+                .ExecuteAsync(ct);
+
+            request.Headers.Authorization = new("Bearer", result.AccessToken);
+          what: Request only the downstream scopes. Passing your own scopes through defeats the point of exchanging at all.
+        - lang: csharp
+          code: |-
+            // Microsoft.Identity.Web does the same with the cache wired up for you
+            builder.Services
+                .AddMicrosoftIdentityWebApiAuthentication(builder.Configuration)
+                .EnableTokenAcquisitionToCallDownstreamApi(["api://stock/.default"])
+                .AddDistributedTokenCaches();          // Redis: shared across instances
+
+            // then, in the handler
+            var token = await _tokenAcquisition
+                .GetAccessTokenForUserAsync(["api://stock/.default"]);
+          what: "`AddDistributedTokenCaches` matters the moment you run more than one replica — an in-memory cache gives each instance its own IdP load."
+        - lang: python
+          code: |-
+            app = msal.ConfidentialClientApplication(
+                client_id, authority=authority,
+                client_credential={"private_key": key, "thumbprint": thumb, "public_certificate": pem},
+                token_cache=cache,                     # persist it; do not rebuild per request
+            )
+
+            result = app.acquire_token_on_behalf_of(
+                user_assertion=incoming_token,
+                scopes=["api://stock/.default"],
+            )
+            if "access_token" not in result:
+                raise RuntimeError(result.get("error_description"))
+          what: MSAL checks the cache before the network, so a correct cache turns a per-request exchange into a per-session one.
+    - group: "Token exchange (RFC 8693)"
+      items:
+        - code: |-
+            POST /oauth2/token HTTP/1.1
+            Content-Type: application/x-www-form-urlencoded
+
+            grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange
+            &subject_token=<the user's access token>
+            &subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token
+            &audience=api%3A%2F%2Fstock
+            &scope=stock.read
+            &requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token
+
+            # add actor_token + actor_token_type to make the delegation explicit;
+            # omit them and the server decides, which is usually delegation.
+          what: The portable version, supported by Keycloak, Auth0, Okta and Ping. Entra ID rejects this grant and wants the OBO form instead.
+        - lang: csharp
+          code: |-
+            // a hand-rolled exchange, with the cache that makes it affordable
+            public async Task<string> ExchangeAsync(string subjectToken, string audience,
+                                                    string[] scopes, CancellationToken ct)
+            {
+                var key = CacheKey(subjectToken, audience, scopes);   // ALL THREE inputs
+                if (_cache.TryGetValue(key, out string cached)) return cached;
+
+                var res = await _http.PostAsync("/oauth2/token", new FormUrlEncodedContent(new[]
+                {
+                    new KeyValuePair<string,string>("grant_type",
+                        "urn:ietf:params:oauth:grant-type:token-exchange"),
+                    new("subject_token", subjectToken),
+                    new("subject_token_type", "urn:ietf:params:oauth:token-type:access_token"),
+                    new("audience", audience),
+                    new("scope", string.Join(' ', scopes)),
+                }), ct);
+
+                var tok = await res.Content.ReadFromJsonAsync<TokenResponse>(ct);
+                _cache.Set(key, tok.AccessToken,
+                    TimeSpan.FromSeconds(tok.ExpiresIn - 120));       // evict before exp
+                return tok.AccessToken;
+            }
+          what: Hash the subject token into the key rather than storing it. Keying on the user alone returns a token for the wrong audience.
+    - group: The service's own identity
+      items:
+        - lang: csharp
+          code: |-
+            // no user involved: a nightly job calling the stock API as itself
+            var result = await cca
+                .AcquireTokenForClient(["api://stock/.default"])      // app roles, not scopes
+                .ExecuteAsync(ct);
+
+            // and when the user is DATA rather than AUTHORITY, pass it in the payload
+            await _audit.AppendAsync(new AuditEntry(
+                Actor: "api-pricing", OnBehalfOf: "ada@acme.com", Action: "price.quoted"), ct);
+          what: The audit service does not need Ada's permissions to append a record. Her identity belongs in the body, not in the credential.
+        - lang: csharp
+          code: |-
+            // federated credential: no secret stored anywhere
+            var cca = ConfidentialClientApplicationBuilder
+                .Create(clientId)
+                .WithClientAssertion(async _ =>
+                    await File.ReadAllTextAsync(                 // projected by the platform
+                        "/var/run/secrets/azure/tokens/azure-identity-token"))
+                .WithAuthority(authority)
+                .Build();
+          what: A rotating, platform-issued assertion beats a secret in configuration. Nothing long-lived exists to leak.
+    - group: Relaying, where it is actually appropriate
+      items:
+        - lang: csharp
+          code: |-
+            // YARP in front of ITS OWN API: the audience genuinely is the destination
+            // so the token is forwarded unchanged, deliberately.
+            app.MapReverseProxy(pipeline => pipeline.Use(async (ctx, next) =>
+            {
+                // do NOT forward to anything with a different audience
+                await next();
+            }));
+
+            // across a trust boundary, exchange instead:
+            // var downstream = await _exchange.ExchangeAsync(incoming, "api://stock", ["stock.read"], ct);
+          what: Relay is defensible only where the proxy and the destination are one logical service. Everywhere else it removes the audience check.
+    - group: Treating the IdP as a dependency
+      items:
+        - lang: csharp
+          code: |-
+            services.AddHttpClient("idp")
+                .AddResilienceHandler("idp", b => b
+                    .AddTimeout(TimeSpan.FromSeconds(2))       // short: it is on every path
+                    .AddRetry(new HttpRetryStrategyOptions
+                    {
+                        BackoffType = DelayBackoffType.Exponential,
+                        UseJitter = true, MaxRetryAttempts = 2,
+                    })
+                    .AddCircuitBreaker(new HttpCircuitBreakerStrategyOptions
+                    {
+                        FailureRatio = 0.5, MinimumThroughput = 20,
+                        BreakDuration = TimeSpan.FromSeconds(10),
+                    }));
+          what: An exchange per hop puts the identity provider on the critical path of every request. Give it the same treatment as any other dependency.
+        - lang: promql
+          code: |-
+            # the three signals that tell you the exchange layer is in trouble
+            histogram_quantile(0.99, sum(rate(token_exchange_duration_seconds_bucket[5m])) by (le))
+            sum(rate(token_exchange_errors_total[5m])) by (reason)
+            sum(rate(token_cache_hits_total[5m])) / sum(rate(token_exchange_attempts_total[5m]))
+
+            # a cache hit ratio below ~0.95 means the cache key is wrong,
+            # or the cache is per-instance and you have many instances
+          what: The hit-ratio metric is the one that catches a mis-keyed cache before the identity provider's rate limiter does.
+prosCons:
+  good:
+    heading: Pros of exchanging
+    items:
+      - Every hop receives a token addressed to it, so audience validation can stay strict.
+      - Scope narrows along the chain, so the weakest service holds the least authority.
+      - The `act` claim records who acted, not only on whose behalf.
+      - A leaked token is useless against any service but the one it names.
+      - Downstream services can enforce per-user permissions rather than a broad service role.
+      - Delegation can be revoked or restricted centrally in the identity provider.
+  bad:
+    heading: Cons of exchanging
+    items:
+      - A round trip to the identity provider, which must be cached to be affordable.
+      - The identity provider becomes a dependency on every request path.
+      - Each service needs its own credential and an app registration per delegation.
+      - Providers differ — OBO and RFC 8693 are not interchangeable.
+      - Token caches hold bearer credentials and must be encrypted and scoped correctly.
+      - Debugging is harder when a request carries three different tokens along its path.
+useCases:
+  - title: An API calling another team's API
+    body: The orders API needs stock levels and must respect what this user may see. It exchanges Ada's token for one addressed to the stock API with only `stock.read`, so the stock API applies her permissions and records that orders was the caller.
+  - title: A background job
+    body: Nightly reconciliation has no user at all. Client credentials with a narrow app role is correct here — inventing a user context, or reusing a token captured earlier, would be both wrong and hard to audit.
+  - title: A backend-for-frontend
+    body: The BFF holds the session and the refresh token, never the browser. For each downstream API it exchanges for an audience-specific, down-scoped token, so a compromised downstream cannot reach the others.
+  - title: Writing an audit record
+    body: The audit service appends what it is given and behaves identically for every user, so it does not need Ada's authority. The caller uses its own identity and carries her id in the payload, which ends the delegation chain where it should end.
+  - title: Calling a partner's API
+    body: Across organisations neither side's tokens are meaningful to the other. A brokered trust between providers, or an exchange to a cross-domain assertion, keeps the user identifiable without sharing a long-lived shared credential.
+when:
+  note: "would the next hop behave differently for a different user? yes → delegate. no → service identity."
+  good:
+    heading: Exchange when…
+    items:
+      - The downstream service enforces per-user permissions or data visibility.
+      - The call crosses a team, tenant or organisational boundary.
+      - You want an audit trail that names both the user and the acting service.
+      - The downstream needs far less authority than the caller holds.
+      - The caller is internet-facing and a compromise must not reach the rest of the estate.
+  bad:
+    heading: Do something else when…
+    items:
+      - There is no user — a cron job, a cache warm, a health probe. Use **client credentials**.
+      - The downstream behaves identically for every user. Use **the service's own identity** and pass the user id as data.
+      - A proxy sits in front of its own API with the same audience. Use **a relay**, deliberately.
+      - The identity provider cannot be on the request path at all. Use **a signed internal assertion** issued by your own service, with the same claims.
+      - You only need the user's id for display. Use **the payload**; an identity is not a credential.
+gotchas:
+  items:
+    - mistake: "`ValidateAudience = false`"
+      why: It makes relaying work, and it makes every token in the estate usable against every service. The one check that gives a token meaning has been turned off, usually to fix a confusing error during development.
+      fix: validate the audience strictly everywhere and exchange tokens across boundaries. If a service legitimately serves two audiences, list both explicitly rather than disabling the check.
+    - mistake: No token cache, or the wrong cache key
+      why: Without a cache the identity provider sees an exchange per request and starts rate-limiting. With a key missing the audience or scopes, you hand a service a token minted for somewhere else and get a validation failure that looks nothing like a cache bug.
+      fix: key on user (or a hash of the subject token), target audience and the exact scope set, evict a couple of minutes before expiry, and alert on the cache hit ratio.
+    - mistake: Requesting your own scopes on the exchange
+      why: Asking for the same scopes you already hold produces a token just as powerful as the original. The mechanism is in place and the security benefit is not.
+      fix: request only what the next hop needs. If you do not know, find out — it is a useful question and the answer is usually much smaller than you expect.
+    - mistake: An in-memory token cache behind several replicas
+      why: Each instance builds its own cache, so the exchange rate scales with replica count and a scale-out event looks like an identity-provider incident.
+      fix: use a distributed, encrypted cache. These are bearer credentials at rest, so encryption and a tight access policy are not optional.
+    - mistake: Treating the identity provider as infallible
+      why: An exchange on every hop puts it on the critical path of every request. A slow provider becomes slow requests, and an unavailable one becomes an outage with no failing component of your own.
+      fix: short timeouts, retry with jitter, a circuit breaker, and a cache that keeps serving valid tokens through a brief outage. Alert on exchange latency before errors appear.
+    - mistake: Impersonating by default
+      why: Dropping the `act` claim makes a service's action indistinguishable from the user's own. During an incident you cannot tell a compromised service from a compromised account.
+      fix: delegate unless a downstream genuinely rejects the claim, and where you must impersonate, record the acting service in your own logs and in the trace.
+    - mistake: Using client credentials for user requests
+      why: The downstream receives a token with a broad role and no user, so it cannot enforce per-user rules. One bug upstream turns into "returned another tenant's data" rather than "returned nothing".
+      fix: delegate wherever the downstream's decision depends on the user. Keep client credentials for calls where it genuinely does not.
+    - mistake: Long-lived exchanged tokens
+      why: The main mitigation for a leaked token is that it expires. An eight-hour downstream token is eight hours of usable credential sitting in logs, caches and crash dumps.
+      fix: keep exchanged tokens to minutes, rely on the cache for efficiency rather than on a long lifetime, and consider sender-constrained tokens where mTLS is already in place.
+alternatives:
+  columns:
+    - Approach
+    - Best for
+    - Complexity
+    - Cost
+    - Key difference vs token exchange
+  rows:
+    - self: true
+      cells:
+        - "**Token exchange / OBO**"
+        - user requests crossing services
+        - Medium
+        - one cached IdP round trip
+        - —
+    - cells:
+        - "**Token relay**"
+        - a proxy in front of its own API
+        - Very low
+        - none
+        - Requires relaxing audience validation; full scope everywhere
+    - cells:
+        - "**Client credentials**"
+        - background work, no user
+        - Low
+        - cacheable, trivial
+        - Loses the user, so downstream cannot apply per-user rules
+    - cells:
+        - "**Internal signed assertion**"
+        - estates that cannot call the IdP per request
+        - Medium
+        - your own signing service
+        - Same claims, your own issuer — and your own key management
+    - cells:
+        - "**Mesh identity (mTLS / SPIFFE)**"
+        - service-to-service authentication
+        - Medium
+        - a mesh or SPIRE
+        - Answers which service, not which user — complementary, not a substitute
+    - cells:
+        - "**Sender-constrained tokens**"
+        - high-value APIs
+        - Medium
+        - certificates or DPoP
+        - Makes a stolen token unusable; orthogonal to who it names
+    - cells:
+        - "**API-key-per-service**"
+        - simple internal calls
+        - Very low
+        - rotation pain
+        - No user, no expiry, no scope — the thing all of this replaces
+  notes:
+    - "**Pick a relay** only inside one logical service, and write down why it is safe there."
+    - "**Pick client credentials** whenever the downstream behaves the same for every user; it is simpler and cheaper."
+    - "**Pick an internal assertion** when the identity provider genuinely cannot be a per-request dependency — and accept that you now own key rotation."
+    - "**Pick mesh identity alongside**, not instead: mTLS proves which service is calling, the token proves on whose behalf."
+    - "**Pick sender-constrained tokens** for the few APIs where a leaked bearer token would be worst."
+resources:
+  - url: https://datatracker.ietf.org/doc/html/rfc8693
+    title: RFC 8693 — OAuth 2.0 Token Exchange
+    why: the standard grant, including the `act` claim and the explicit delegation-versus-impersonation distinction.
+  - url: https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-on-behalf-of-flow
+    title: Microsoft Entra ID — On-Behalf-Of flow
+    why: the request shape Entra actually accepts, and its limits around delegated scopes and user principals.
+  - url: https://datatracker.ietf.org/doc/html/rfc9068
+    title: RFC 9068 — JWT Profile for OAuth 2.0 Access Tokens
+    why: what claims an access token should carry and exactly what a resource server must validate.
+  - url: https://datatracker.ietf.org/doc/html/rfc8705
+    title: RFC 8705 — mTLS client authentication and certificate-bound tokens
+    why: how to stop a token being a bearer credential when you already have client certificates.
+  - url: https://datatracker.ietf.org/doc/html/rfc9449
+    title: RFC 9449 — DPoP
+    why: sender-constraining without mTLS, for clients that cannot present a certificate.
+  - url: https://www.ietf.org/archive/id/draft-ietf-oauth-identity-chaining-15.html
+    title: OAuth Identity and Authorization Chaining Across Domains
+    why: where cross-organisation delegation is heading; a draft, so read it as direction rather than as settled.

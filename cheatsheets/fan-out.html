@@ -1,0 +1,788 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Fan-out on write vs fan-out on read · Tech cheatsheets</title>
+<meta name="description" content="Fan-out cheatsheet: push versus pull timelines, write and read amplification, the celebrity threshold, hybrid fan-out, backfill, deletes and how to pick using the read-to-write ratio.">
+<meta name="aliases" content="Fan-out, fan-out on write, fan-out on read, push model, pull model, hybrid fan-out, materialized timeline, write amplification, read amplification, timeline, activity feed, inbox pattern">
+<meta name="related" content="hot-partitions, eventual-consistency, caching-strategies, cqrs, kafka">
+<meta name="keywords" content="fan-out, feed, timeline, push vs pull, write amplification, system design, social network, materialized view, celebrity problem, scalability">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&family=Kalam:wght@400;700&family=Work+Sans:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="../assets/notebook.css?v=94ab1103">
+<script src="../assets/site.js?v=ebce4bd2" defer></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.js" defer></script>
+</head>
+<body data-root="..">
+<div class="layout">
+  <nav class="toc" aria-label="Sections">
+    <a href="#overview">Overview</a>
+    <a href="#architecture">Architecture</a>
+    <a href="#how-it-works">How it works</a>
+    <a href="#concepts">Key concepts</a>
+    <a href="#commands">Patterns</a>
+    <a href="#pros-cons">Pros &amp; cons</a>
+    <a href="#use-cases">Use cases</a>
+    <a href="#when">When to use</a>
+    <a href="#gotchas">Gotchas</a>
+    <a href="#alternatives">Alternatives</a>
+    <a href="#resources">Resources</a>
+    <a href="#related">Related</a>
+  </nav>
+
+  <main>
+    <header class="hero" id="overview">
+      <h1>Fan-out on write vs fan-out on read</h1>
+      <p class="tagline">Do the work once for every reader, or once per read. There is no third option — only a mix.</p>
+      <span class="meta">As of Dec 2026 · the patterns behind Twitter, Instagram and every activity feed since</span>
+      <p>Any system where one event must appear for many people faces the same question: do you compute each person's view when the event happens, or when they ask for it? Timelines, notification inboxes, activity feeds, shared dashboards and chat all have this shape.</p>
+      <p><b>Fan-out on write</b> (push) does the work once per recipient at write time, inserting a row into every follower's timeline. Reads become a single ordered lookup — fast, cheap, and the same cost for everyone. <b>Fan-out on read</b> (pull) stores the event once and assembles each timeline at request time by gathering from everyone the reader follows.</p>
+      <p>The choice is an arithmetic one — compare the read rate to the write rate and the fan-out factor — right up until a celebrity arrives. One account with 200 million followers makes push impossible and pull trivial, which is why every real system is a <b>hybrid</b>: push for ordinary accounts, pull for the few that would break it, merged at read time.</p>
+    </header>
+
+    <section id="architecture">
+      <h2>Architecture / mental model</h2>
+      <div class="diagram">
+        <svg viewBox="0 0 800 372" role="img" aria-label="Fan-out on write pushing a post into every follower timeline, fan-out on read gathering posts at request time, and the hybrid that combines them">
+          <defs>
+            <marker id="fo-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+          </defs>
+          <text x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">the same timeline, assembled at two different moments</text>
+
+          <rect x="20" y="36" width="372" height="152" rx="8" fill="#e3eedc" stroke="#2f6b3f" stroke-width="2"/>
+          <text x="206" y="58" font-size="12" text-anchor="middle" fill="#23362e" font-weight="700">fan-out on write (push)</text>
+
+          <rect x="40" y="70" width="86" height="40" rx="5" fill="#fbfcf8" stroke="#a9b5a6"/>
+          <text x="83" y="86" font-size="9" text-anchor="middle" fill="#23362e" font-weight="600">Ada posts</text>
+          <text x="83" y="100" font-size="8.5" text-anchor="middle" fill="#5f6f66">1 write</text>
+
+          <line x1="130" y1="90" x2="156" y2="90" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#fo-arr)"/>
+
+          <rect x="160" y="62" width="110" height="56" rx="5" fill="#fbf3c4" stroke="#d9c25a"/>
+          <text x="215" y="82" font-size="9" text-anchor="middle" fill="#23362e" font-weight="600">fan-out worker</text>
+          <text x="215" y="98" font-size="8.5" text-anchor="middle" fill="#5f6f66">300 inserts,</text>
+          <text x="215" y="110" font-size="8.5" text-anchor="middle" fill="#5f6f66">one per follower</text>
+
+          <line x1="274" y1="90" x2="300" y2="90" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#fo-arr)"/>
+
+          <rect x="304" y="62" width="70" height="16" rx="3" fill="#fbfcf8" stroke="#d5dccf"/>
+          <text x="339" y="74" font-size="8" text-anchor="middle" fill="#5f6f66">timeline:b</text>
+          <rect x="304" y="82" width="70" height="16" rx="3" fill="#fbfcf8" stroke="#d5dccf"/>
+          <text x="339" y="94" font-size="8" text-anchor="middle" fill="#5f6f66">timeline:c</text>
+          <rect x="304" y="102" width="70" height="16" rx="3" fill="#fbfcf8" stroke="#d5dccf"/>
+          <text x="339" y="114" font-size="8" text-anchor="middle" fill="#5f6f66">timeline:d &hellip;</text>
+
+          <text x="206" y="140" font-size="10" text-anchor="middle" fill="#2f6b3f" font-weight="600">read = 1 query, already sorted</text>
+          <text x="206" y="158" font-size="9" text-anchor="middle" fill="#5f6f66">cost moved to write time, where it can be queued and retried</text>
+          <text x="206" y="176" font-size="9" text-anchor="middle" fill="#c53b3b">and it is O(followers), so a celebrity breaks it</text>
+
+          <rect x="408" y="36" width="372" height="152" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="594" y="58" font-size="12" text-anchor="middle" fill="#23362e" font-weight="700">fan-out on read (pull)</text>
+
+          <rect x="428" y="70" width="86" height="40" rx="5" fill="#fbfcf8" stroke="#a9b5a6"/>
+          <text x="471" y="86" font-size="9" text-anchor="middle" fill="#23362e" font-weight="600">Ada posts</text>
+          <text x="471" y="100" font-size="8.5" text-anchor="middle" fill="#5f6f66">1 write, done</text>
+
+          <rect x="546" y="62" width="110" height="56" rx="5" fill="#fbf3c4" stroke="#d9c25a"/>
+          <text x="601" y="82" font-size="9" text-anchor="middle" fill="#23362e" font-weight="600">at read time</text>
+          <text x="601" y="98" font-size="8.5" text-anchor="middle" fill="#5f6f66">fetch from each</text>
+          <text x="601" y="110" font-size="8.5" text-anchor="middle" fill="#5f6f66">followee, merge</text>
+
+          <rect x="676" y="70" width="86" height="40" rx="5" fill="#fbfcf8" stroke="#a9b5a6"/>
+          <text x="719" y="86" font-size="9" text-anchor="middle" fill="#23362e" font-weight="600">timeline</text>
+          <text x="719" y="100" font-size="8.5" text-anchor="middle" fill="#5f6f66">built per request</text>
+
+          <line x1="518" y1="90" x2="542" y2="90" stroke="#5f6f66" stroke-width="1.5" stroke-dasharray="3 2" marker-end="url(#fo-arr)"/>
+          <line x1="660" y1="90" x2="672" y2="90" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#fo-arr)"/>
+
+          <text x="594" y="140" font-size="10" text-anchor="middle" fill="#23362e" font-weight="600">write = 1 insert, whoever you are</text>
+          <text x="594" y="158" font-size="9" text-anchor="middle" fill="#5f6f66">always fresh, nothing to backfill, no stored copies</text>
+          <text x="594" y="176" font-size="9" text-anchor="middle" fill="#c53b3b">and every read pays O(followees) with a merge</text>
+
+          <rect x="20" y="202" width="760" height="94" rx="8" fill="#fbf3c4" stroke="#d9c25a" stroke-width="2"/>
+          <text x="400" y="224" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">what everyone actually ships: hybrid fan-out</text>
+          <rect x="44" y="236" width="340" height="46" rx="5" fill="#fbfcf8" stroke="#a9b5a6"/>
+          <text x="214" y="254" font-size="10" text-anchor="middle" fill="#23362e" font-weight="600">ordinary accounts &rarr; pushed</text>
+          <text x="214" y="272" font-size="9" text-anchor="middle" fill="#5f6f66">under the follower threshold: written into every timeline</text>
+          <rect x="416" y="236" width="340" height="46" rx="5" fill="#fbfcf8" stroke="#a9b5a6"/>
+          <text x="586" y="254" font-size="10" text-anchor="middle" fill="#23362e" font-weight="600">celebrities &rarr; pulled</text>
+          <text x="586" y="272" font-size="9" text-anchor="middle" fill="#5f6f66">over it: fetched at read time and merged into the timeline</text>
+
+          <text class="hand" x="20" y="320" font-size="16" fill="#c53b3b">choose by read:write ratio &mdash; and then special-case the top 0.001%</text>
+          <text x="20" y="344" font-size="10.5" fill="#5f6f66">Push when reads vastly outnumber writes and follower counts are bounded. Pull when writes are frequent, readers are few, or freshness must be absolute.</text>
+          <text x="20" y="364" font-size="10.5" fill="#5f6f66">The threshold between them is a tuning parameter, usually somewhere in the tens of thousands of followers.</text>
+        </svg>
+      </div>
+      <p class="caption">The same timeline, built at write time or at read time — and in practice, both at once.</p>
+    </section>
+
+    <section id="how-it-works">
+      <h2>How it works</h2>
+      <p>The first animation follows a post through write-time fan-out, including what happens when the author has a very large following. The second builds the same timeline at read time, then combines the two.</p>
+      <span class="note" style="margin:-6px 0 14px">reads outnumber writes ~100:1 in a feed. that is the whole argument for push.</span>
+      <div class="anim" id="anim-write">
+        <h3>1 · Fan-out on write, and the account that breaks it</h3>
+        <div class="stage">
+          <svg viewBox="0 0 800 336" role="img" aria-label="A post fanned out into every follower timeline at write time, then the same process attempted for an account with two hundred million followers">
+            <defs>
+              <marker id="fw-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+            </defs>
+            <text id="fw-phase" x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">Ada posts. She has 300 followers.</text>
+
+            <rect id="fw-post" x="20" y="46" width="150" height="80" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="95" y="68" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">the post</text>
+            <text id="fw-postt" x="95" y="90" font-size="9.5" text-anchor="middle" fill="#5f6f66">1 row in posts</text>
+            <text id="fw-postt2" x="95" y="108" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="fw-q" x="204" y="46" width="170" height="80" rx="8" fill="#fbf3c4" stroke="#d9c25a" stroke-width="1.5"/>
+            <text x="289" y="68" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">fan-out queue</text>
+            <text id="fw-qt" x="289" y="90" font-size="9.5" text-anchor="middle" fill="#5f6f66">idle</text>
+            <text id="fw-qt2" x="289" y="108" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="fw-tl" x="408" y="46" width="372" height="80" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="594" y="66" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">follower timelines</text>
+            <text id="fw-tlt" x="594" y="88" font-size="9.5" text-anchor="middle" fill="#5f6f66">one row inserted per follower</text>
+            <text id="fw-tlt2" x="594" y="106" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#8212;</text>
+            <text id="fw-tlt3" x="594" y="120" font-size="9" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="fw-read" x="20" y="146" width="760" height="68" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="fw-readn" x="400" y="166" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="600">and what a follower&#8217;s read costs</text>
+            <text id="fw-readt" x="400" y="186" font-size="9.5" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&#8212;</text>
+            <text id="fw-readt2" x="400" y="204" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="fw-cost" x="20" y="228" width="760" height="56" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="fw-costn" x="400" y="248" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="600">the arithmetic</text>
+            <text id="fw-costt" x="400" y="266" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#8212;</text>
+            <text id="fw-costt2" x="400" y="280" font-size="9" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="fw-verd" x="20" y="294" width="760" height="38" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="fw-v" x="400" y="318" font-size="12" text-anchor="middle" fill="#23362e" font-weight="700">push the work to where it is cheapest &#8212; usually the write</text>
+          </svg>
+        </div>
+        <div class="controls"></div>
+        <div class="narration"></div>
+      </div>
+      <div class="anim" id="anim-read">
+        <h3>2 · Fan-out on read, and the hybrid everyone ships</h3>
+        <div class="stage">
+          <svg viewBox="0 0 800 340" role="img" aria-label="A timeline assembled at read time from each followed account, and the hybrid that merges a pushed timeline with pulled celebrity posts">
+            <defs>
+              <marker id="fr-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+            </defs>
+            <text id="fr-phase" x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">Ben opens the app. Nothing has been prepared for him.</text>
+
+            <rect id="fr-req" x="20" y="44" width="140" height="74" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="90" y="66" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">GET /timeline</text>
+            <text id="fr-reqt" x="90" y="88" font-size="9.5" text-anchor="middle" fill="#5f6f66">Ben follows 400</text>
+            <text id="fr-reqt2" x="90" y="106" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="fr-src" x="194" y="44" width="300" height="74" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="344" y="64" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="600">sources to read from</text>
+            <text id="fr-srct" x="344" y="84" font-size="9.5" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&#8212;</text>
+            <text id="fr-srct2" x="344" y="100" font-size="9" text-anchor="middle" fill="#5f6f66">&#160;</text>
+            <text id="fr-srct3" x="344" y="113" font-size="9" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="fr-merge" x="528" y="44" width="252" height="74" rx="8" fill="#fbf3c4" stroke="#d9c25a" stroke-width="1.5"/>
+            <text x="654" y="64" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="600">merge &amp; rank</text>
+            <text id="fr-merget" x="654" y="84" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#8212;</text>
+            <text id="fr-merget2" x="654" y="102" font-size="9" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <line id="fr-a1" x1="164" y1="80" x2="190" y2="80" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#fr-arr)"/>
+            <line id="fr-a2" x1="498" y1="80" x2="524" y2="80" stroke="#5f6f66" stroke-width="1.5" marker-end="url(#fr-arr)"/>
+
+            <rect id="fr-hy" x="20" y="136" width="760" height="100" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="fr-hyn" x="400" y="156" font-size="10.5" text-anchor="middle" fill="#23362e" font-weight="600">the hybrid</text>
+
+            <rect id="fr-push" x="44" y="168" width="340" height="52" rx="5" fill="#fbfcf8" stroke="#d5dccf"/>
+            <text id="fr-pusht" x="214" y="188" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#8212;</text>
+            <text id="fr-pusht2" x="214" y="206" font-size="9" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="fr-pull" x="416" y="168" width="340" height="52" rx="5" fill="#fbfcf8" stroke="#d5dccf"/>
+            <text id="fr-pullt" x="586" y="188" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#8212;</text>
+            <text id="fr-pullt2" x="586" y="206" font-size="9" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="fr-cost" x="20" y="250" width="760" height="42" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="fr-costt" x="400" y="268" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#8212;</text>
+            <text id="fr-costt2" x="400" y="284" font-size="9" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="fr-verd" x="20" y="300" width="760" height="36" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="fr-v" x="400" y="323" font-size="12" text-anchor="middle" fill="#23362e" font-weight="700">no timeline exists until someone asks for it</text>
+          </svg>
+        </div>
+        <div class="controls"></div>
+        <div class="narration"></div>
+      </div>
+    </section>
+
+    <section id="concepts">
+      <h2>Key concepts</h2>
+      <div class="terms">
+        <div class="term"><b>Fan-out on write</b><span>Computing each recipient's view when the event happens, so reads are a single lookup.</span><template class="term-detail" data-see="Fan-out on read, Materialized timeline, Write amplification">
+        <p>Also called push, or the inbox model. When something is published, the system writes one row into every recipient's timeline. Reads then become a single ordered range query over one partition, which is as cheap as a feed read can be.</p>
+        <p>It is the right default for feeds because reads dominate writes by roughly two orders of magnitude, and because the write-side work is asynchronous — it can be queued, retried and throttled without the author waiting.</p>
+        <h4>Cost shape</h4>
+        <table><tr><th>Operation</th><th>Cost</th></tr>
+        <tr><td>Write</td><td>O(followers)</td></tr>
+        <tr><td>Read</td><td>O(page size)</td></tr>
+        <tr><td>Storage</td><td>one row per recipient per item</td></tr>
+        <tr><td>New follow</td><td>a backfill, or a gap</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the opposite trade from <b>fan-out on read</b>, and its failure case is exactly the <b>celebrity threshold</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Fan-out on read</b><span>Storing the event once and assembling each view at request time from its sources.</span><template class="term-detail" data-see="Fan-out on write, Read amplification, Hybrid fan-out">
+        <p>Also called pull. A post is one row. When a reader asks for their timeline, the service looks up who they follow, fetches recent items from each, merges by time or rank, and returns a page.</p>
+        <p>Writes are O(1) regardless of audience size, results are always current, following someone takes effect immediately, and a delete is genuinely a delete. The cost is that every read does the work, and it does it on the user's critical path.</p>
+        <h4>Cost shape</h4>
+        <table><tr><th>Operation</th><th>Cost</th></tr>
+        <tr><td>Write</td><td>O(1)</td></tr>
+        <tr><td>Read</td><td>O(followees) plus a merge</td></tr>
+        <tr><td>Storage</td><td>one row per item</td></tr>
+        <tr><td>New follow</td><td>instant, nothing to do</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is what <b>hybrid fan-out</b> uses for the accounts that <b>fan-out on write</b> cannot serve.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Materialized timeline</b><span>The stored, per-recipient list that push maintains — a materialised view with a user as its key.</span><template class="term-detail" data-see="Fan-out on write, Storage cost, Trimming">
+        <p>Physically it is a table partitioned by recipient and clustered by time descending, holding post ids rather than post bodies. Keeping it to ids means an edit to a post is visible everywhere without touching any timeline, and the rows stay small.</p>
+        <p>It is a derived structure, which has a useful implication: it can always be rebuilt from posts and follows. That makes it safe to trim aggressively, to store in a cheaper or faster store than the source of truth, and to lose without data loss.</p>
+        <h4>Row layout</h4>
+        <table><tr><th>Column</th><th>Why</th></tr>
+        <tr><td><code>user_id</code></td><td>partition key</td></tr>
+        <tr><td><code>created_at DESC</code></td><td>clustering, for paging</td></tr>
+        <tr><td><code>post_id</code></td><td>the reference, not the body</td></tr>
+        <tr><td><code>author_id</code></td><td>filter blocks and mutes cheaply</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li><b>Trimming</b> keeps it bounded, and its derived nature is why that is safe.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Write amplification</b><span>How many physical writes one logical event causes — the number that decides whether push is viable.</span><template class="term-detail" data-see="Fan-out on write, Celebrity threshold, Fan-out worker">
+        <p>In push, amplification equals the author's follower count. The median is tiny and the tail is enormous: most accounts have a few hundred followers, and a handful have hundreds of millions. Planning from the mean, or worse from your own test account, gets the capacity wrong by four orders of magnitude.</p>
+        <p>Total fan-out load is the sum of followers over all posts, not posts times average followers, because posting rate and follower count are correlated.</p>
+        <h4>A rough sizing</h4>
+        <table><tr><th>Metric</th><th>Example</th></tr>
+        <tr><td>Posts per second</td><td>5,000</td></tr>
+        <tr><td>Median followers</td><td>~200</td></tr>
+        <tr><td>Mean followers</td><td>~700 (tail-dragged)</td></tr>
+        <tr><td>Fan-out writes per second</td><td>~3.5 M</td></tr>
+        <tr><td>Of which from the top 0.01%</td><td>the majority</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>The <b>celebrity threshold</b> is where this number stops being payable.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Read amplification</b><span>How many reads one timeline request causes — the cost pull pays on every view.</span><template class="term-detail" data-see="Fan-out on read, Timeline cache, Hybrid fan-out">
+        <p>In pull, it is the number of accounts a reader follows, each contributing a lookup and a merge input. Four hundred parallel reads per timeline view is both expensive and a tail-latency amplifier: p99 on any one source becomes close to p50 for the request.</p>
+        <p>Two things make it tolerable. Most sources contribute nothing to the first page, so a cheap recency filter prunes them, and the popular sources are shared across millions of readers and cache almost perfectly.</p>
+        <h4>Reducing it</h4>
+        <table><tr><th>Technique</th><th>Effect</th></tr>
+        <tr><td>Cache popular authors' recent posts</td><td>most of the win</td></tr>
+        <tr><td>Prune sources with no recent activity</td><td>cuts the fan-out hard</td></tr>
+        <tr><td>Cap at the top N sources by affinity</td><td>bounded, slightly lossy</td></tr>
+        <tr><td>Cache the merged result briefly</td><td>one merge serves many requests</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is why pure <b>fan-out on read</b> rarely survives alone at scale.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Hybrid fan-out</b><span>Push for ordinary accounts, pull for accounts above a follower threshold, merged at read time.</span><template class="term-detail" data-see="Celebrity threshold, Fan-out on write, Fan-out on read">
+        <p>What every production feed actually does. Each half is used where it is cheap: push handles bounded fan-out and makes the common read trivial; pull handles unbounded fan-out and makes the celebrity write trivial.</p>
+        <p>The read path becomes a merge of two sources — the materialised timeline plus a small number of pulled streams — and because celebrity posts are read by everyone, that pulled half is almost entirely cache hits.</p>
+        <h4>Which path, by account</h4>
+        <table><tr><th>Account</th><th>Path</th></tr>
+        <tr><td>Under the threshold</td><td>pushed at write time</td></tr>
+        <tr><td>Over the threshold</td><td>pulled at read time</td></tr>
+        <tr><td>Reader's own posts</td><td>usually pushed</td></tr>
+        <tr><td>A muted or blocked author</td><td>filtered at read, either way</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the <b>celebrity problem</b> solved by splitting the population rather than compromising on one mechanism.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Celebrity threshold</b><span>The follower count above which an account stops being pushed — a tuning parameter, not a constant.</span><template class="term-detail" data-see="Hybrid fan-out, Write amplification, Promotion and demotion">
+        <p>Derive it rather than guessing: multiply your fan-out throughput by the longest acceptable delivery lag. If workers sustain 50,000 inserts per second and 30 seconds of lag is acceptable, a post costing 1.5 million writes is the boundary — then round down for headroom and for the fact that several large accounts may post at once.</p>
+        <p>Published thresholds vary enormously because the inputs do. The number matters less than having one, applying it consistently, and handling the crossing correctly.</p>
+        <h4>Inputs</h4>
+        <table><tr><th>Input</th><th>Effect</th></tr>
+        <tr><td>Fan-out writes per second</td><td>raises the threshold</td></tr>
+        <tr><td>Acceptable lag</td><td>raises the threshold</td></tr>
+        <tr><td>Concurrent large posters</td><td>lowers it</td></tr>
+        <tr><td>Read-path merge budget</td><td>lowers it (fewer pulled sources)</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Crossing it in either direction is <b>promotion and demotion</b>, which is where the subtle bugs are.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Promotion and demotion</b><span>Moving an account across the threshold without duplicating or losing posts in anyone's timeline.</span><template class="term-detail" data-see="Celebrity threshold, Deduplication, Backfill">
+        <p>On promotion, posts already pushed stay in timelines while new ones are pulled — so the same post can arrive by both routes and must be deduplicated by id at read time. On demotion, posts made while the account was pulled were never pushed, so a reader who was relying on the pulled path loses them unless you backfill.</p>
+        <p>The usual approach is to record the timestamp of the transition with the account, so the read path knows to pull only posts after it, and to add hysteresis so an account near the boundary does not oscillate.</p>
+        <h4>Handling</h4>
+        <table><tr><th>Event</th><th>Required</th></tr>
+        <tr><td>Promotion</td><td>record the timestamp; dedupe at read</td></tr>
+        <tr><td>Demotion</td><td>backfill recent posts, or keep pulling older ones</td></tr>
+        <tr><td>Oscillation</td><td>hysteresis — separate up and down thresholds</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the operational edge of the <b>celebrity threshold</b>, and the reason <b>deduplication</b> is mandatory.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Deduplication</b><span>Filtering repeated post ids at read time, because the hybrid can deliver the same post twice.</span><template class="term-detail" data-see="Promotion and demotion, Hybrid fan-out, Idempotent fan-out">
+        <p>Two sources mean two chances to deliver the same item: a post pushed before an author's promotion and pulled after it, a fan-out job retried after a partial failure, or a reader who follows an account through two different paths.</p>
+        <p>The fix is cheap — keep a set of ids seen while assembling a page and skip repeats — but it must exist, because users notice duplicates immediately and they look like data corruption.</p>
+        <h4>Sources of duplicates</h4>
+        <table><tr><th>Cause</th><th>Fix</th></tr>
+        <tr><td>Promotion overlap</td><td>dedupe by post id at read</td></tr>
+        <tr><td>Retried fan-out job</td><td>idempotent inserts on (user, post)</td></tr>
+        <tr><td>Several delivery paths</td><td>one dedupe set per page</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li><b>Idempotent fan-out</b> removes the write-side duplicates; read-side dedupe handles the rest.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Idempotent fan-out</b><span>Making the delivery write safe to repeat, because the worker queue will deliver some jobs twice.</span><template class="term-detail" data-see="Fan-out worker, Deduplication, Backfill">
+        <p>A fan-out job that fails halfway must be retried, and a queue that guarantees at-least-once delivery will replay jobs. If inserting into a timeline is not idempotent, every retry produces duplicates for the followers already processed.</p>
+        <p>The fix is in the schema: make <code>(user_id, post_id)</code> the primary key, or insert with <code>ON CONFLICT DO NOTHING</code>. Then a retry is free and workers can be aggressive about retrying.</p>
+        <pre class="language-sql"><code class="language-sql">INSERT INTO timeline (user_id, created_at, post_id)
+VALUES (…) ON CONFLICT (user_id, post_id) DO NOTHING;</code></pre><h4>Also needed</h4>
+        <table><tr><th>Concern</th><th>Approach</th></tr>
+        <tr><td>Partial completion</td><td>checkpoint the follower cursor</td></tr>
+        <tr><td>Job replay</td><td>idempotent insert</td></tr>
+        <tr><td>Ordering</td><td>timeline is sorted by <code>created_at</code>, not arrival</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Idempotency is the general treatment; this is its most common application in a feed.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Fan-out worker</b><span>The asynchronous process that performs the pushes, and the queue that must not be blocked by one job.</span><template class="term-detail" data-see="Write amplification, Idempotent fan-out, Backpressure">
+        <p>Fan-out never runs inline: the author would wait for their follower count. A queue, a pool of workers and a checkpoint per job are the standard shape.</p>
+        <p>The design detail that matters is chunking. One job per post means a large account's job blocks the queue for everyone — head-of-line blocking. Splitting into chunks of a few thousand followers each, on a separate queue for large accounts, keeps ordinary posts flowing.</p>
+        <h4>Queue design</h4>
+        <table><tr><th>Choice</th><th>Why</th></tr>
+        <tr><td>Chunk per ~1,000 followers</td><td>avoids head-of-line blocking</td></tr>
+        <tr><td>Separate queue for large accounts</td><td>ordinary posts stay fast</td></tr>
+        <tr><td>Checkpoint the follower cursor</td><td>a retry resumes, not restarts</td></tr>
+        <tr><td>Rate-limit per author</td><td>one account cannot starve the rest</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Backpressure and load shedding describe what the queue should do when it cannot keep up.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Backfill</b><span>Populating a timeline with existing posts — needed when someone follows, or when the model changes.</span><template class="term-detail" data-see="Materialized timeline, Promotion and demotion, Trimming">
+        <p>Push stores a per-recipient copy, so a new follow has no effect on history unless you go and insert it. Three options: backfill the last N posts from the new followee, show nothing from them until they next post, or merge their recent posts at read time for a while.</p>
+        <p>The same problem appears on a larger scale when the fan-out logic changes or a timeline store is lost. Because the timeline is derived, a full rebuild is always possible — but it must be rate-limited, or the rebuild becomes its own outage.</p>
+        <h4>Options on a new follow</h4>
+        <table><tr><th>Option</th><th>Cost</th></tr>
+        <tr><td>Backfill last 20 posts</td><td>a few writes, instant effect</td></tr>
+        <tr><td>Nothing until the next post</td><td>free, feels broken</td></tr>
+        <tr><td>Merge at read for 24 h</td><td>a little read cost, no writes</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the maintenance cost of a <b>materialized timeline</b> that pull never pays.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Trimming</b><span>Capping each timeline at a fixed length, because nobody scrolls past the first few hundred items.</span><template class="term-detail" data-see="Materialized timeline, Storage cost, Pagination">
+        <p>A stored timeline grows forever unless someone stops it. Capping at 500 to 1,000 entries bounds storage at a predictable number and keeps partitions small — and it costs almost nothing, because deep scrolling is rare.</p>
+        <p>When a reader does page past the cap, fall back to assembling older pages by pull. That path is slow and almost never taken, which is exactly the right place to put slow code.</p>
+        <h4>Sizing</h4>
+        <table><tr><th>Cap</th><th>Covers</th></tr>
+        <tr><td>200</td><td>a few screens</td></tr>
+        <tr><td>800</td><td>typical; days of a busy feed</td></tr>
+        <tr><td>Unbounded</td><td>storage grows without limit</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It bounds <b>storage cost</b>, and the overflow path is ordinary <b>fan-out on read</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Storage cost</b><span>Push stores one row per recipient per item; the multiplier is the follower graph.</span><template class="term-detail" data-see="Materialized timeline, Trimming, Write amplification">
+        <p>A timeline row of roughly 30 bytes seems negligible until multiplied by every follower of every post. Trimming is what makes it predictable: with a cap of 800 entries, total storage is users × 800 × row size, independent of how much anyone posts.</p>
+        <p>That is the key property — a capped push model has storage proportional to users, not to activity, which makes capacity planning straightforward.</p>
+        <h4>A sizing example</h4>
+        <table><tr><th>Quantity</th><th>Value</th></tr>
+        <tr><td>Active users</td><td>300 M</td></tr>
+        <tr><td>Cap per timeline</td><td>800 entries</td></tr>
+        <tr><td>Row size</td><td>~30 B</td></tr>
+        <tr><td>Total</td><td>~7 TB, flat</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li><b>Trimming</b> is what converts an unbounded number into this one.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Timeline cache</b><span>Keeping hot timelines and popular authors' recent posts in memory, which is where most of the win is.</span><template class="term-detail" data-see="Read amplification, Hybrid fan-out, Pagination">
+        <p>Active users read their timeline many times a day, so caching the first page per user removes most read traffic from the database. On the pull side, caching each celebrity's recent posts is even more effective — millions of readers share the same few rows.</p>
+        <p>Redis lists or sorted sets are the usual home, with the database as the durable copy. Because the timeline is derived, a cold cache is a latency problem and never a correctness one.</p>
+        <h4>What to cache</h4>
+        <table><tr><th>Item</th><th>Hit rate</th></tr>
+        <tr><td>First page per active user</td><td>very high</td></tr>
+        <tr><td>Celebrity recent posts</td><td>extremely high, shared</td></tr>
+        <tr><td>Post bodies by id</td><td>high</td></tr>
+        <tr><td>Deep pages</td><td>low — do not bother</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is what makes the pulled half of <b>hybrid fan-out</b> nearly free.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Pagination</b><span>Cursor-based paging over a timeline, because offsets break the moment anything is inserted.</span><template class="term-detail" data-see="Trimming, Timeline cache, Deduplication">
+        <p>A timeline has items inserted at the head constantly, so <code>OFFSET 20</code> returns items the reader already saw and skips others. The only correct approach is a cursor — the sort key of the last item returned — and paging strictly after it.</p>
+        <p>In a hybrid the cursor must cover both sources, so it is usually an encoded composite: the timestamp plus a tiebreaker id, interpreted identically by the pushed read and the pulled merge.</p>
+        <h4>Approaches</h4>
+        <table><tr><th>Approach</th><th>Verdict</th></tr>
+        <tr><td><code>OFFSET</code> / <code>LIMIT</code></td><td>broken on an active feed</td></tr>
+        <tr><td>Cursor on <code>(created_at, post_id)</code></td><td>correct and cheap</td></tr>
+        <tr><td>Opaque encoded cursor</td><td>correct, and hides the schema</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It must behave identically across both halves of <b>hybrid fan-out</b>, or pages overlap.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Deletes and edits</b><span>Push copies references into millions of places; removing something means finding them all, or filtering at read.</span><template class="term-detail" data-see="Materialized timeline, Hybrid fan-out, Trimming">
+        <p>Storing post ids rather than bodies means an edit needs no timeline work at all — the body is fetched by id at render time. Deletes are harder: the reference remains in every timeline it reached.</p>
+        <p>Nearly every system filters at read time instead of chasing the rows. Mark the post deleted, have the render path skip it, and let trimming remove the dangling references over time. The same mechanism handles blocks, mutes and moderation, which must take effect immediately in timelines written long ago.</p>
+        <h4>Strategy</h4>
+        <table><tr><th>Change</th><th>Approach</th></tr>
+        <tr><td>Edit a post</td><td>nothing — bodies live by id</td></tr>
+        <tr><td>Delete a post</td><td>mark deleted, filter at read</td></tr>
+        <tr><td>Block or mute an author</td><td>filter at read, by <code>author_id</code></td></tr>
+        <tr><td>Account deletion</td><td>filter at read, clean up in the background</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Keeping only ids in the <b>materialized timeline</b> is what makes all of this cheap.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Ranking</b><span>Whether the timeline is chronological or scored — and how much that changes the fan-out design.</span><template class="term-detail" data-see="Fan-out on read, Hybrid fan-out, Timeline cache">
+        <p>A chronological timeline is a merge by time, so push works perfectly: the stored order is the final order. A ranked timeline scores items using signals that change after the post was written — engagement, recency decay, the reader's own behaviour — so the final order cannot be fixed at write time.</p>
+        <p>The usual compromise keeps push as a candidate generator and ranks the candidates at read time. You still get one cheap read, and ranking operates on a few hundred items rather than the whole corpus.</p>
+        <h4>Where ranking happens</h4>
+        <table><tr><th>Timeline</th><th>Fan-out</th><th>Ranking</th></tr>
+        <tr><td>Chronological</td><td>push</td><td>none needed</td></tr>
+        <tr><td>Ranked</td><td>push for candidates</td><td>at read, over ~500 items</td></tr>
+        <tr><td>Ranked, recommendation-led</td><td>pull or retrieval</td><td>at read, over a candidate set</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It changes what the <b>materialized timeline</b> stores: a final order, or a candidate pool.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Read-to-write ratio</b><span>The number that decides push versus pull, before any other consideration.</span><template class="term-detail" data-see="Fan-out on write, Fan-out on read, Write amplification">
+        <p>Push moves work from reads to writes, so it wins when reads are more frequent. Pull does the reverse. Compare total work: push costs <code>writes × fan-out</code>, pull costs <code>reads × followees</code>.</p>
+        <p>Feeds are overwhelmingly read-heavy, which is why push is the default. Invert the ratio — a notification inbox that is written constantly and read occasionally, or an audit log nobody opens — and pull is obviously right.</p>
+        <h4>Worked comparison</h4>
+        <table><tr><th>Workload</th><th>Push</th><th>Pull</th><th>Winner</th></tr>
+        <tr><td>Social feed, 100:1 reads</td><td>300 writes/post</td><td>400 reads/view</td><td>push</td></tr>
+        <tr><td>Rarely-read inbox, 1:100</td><td>300 writes/event</td><td>few reads</td><td>pull</td></tr>
+        <tr><td>Group chat, 50 members</td><td>50 writes/message</td><td>50 reads/open</td><td>either</td></tr>
+        <tr><td>Celebrity post</td><td>200 M writes</td><td>1 cached read</td><td>pull</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Apply it per population, not globally — that observation is exactly <b>hybrid fan-out</b>.</li>
+        </ul>
+        </template></div>
+      </div>
+    </section>
+
+    <section id="commands">
+      <h2>Essential code patterns</h2>
+      <p style="margin:0 0 16px"><span class="note">store post ids in timelines, never post bodies — it makes edits, deletes and moderation cheap</span></p>
+      <div class="cmd-group">
+        <h3>Schema</h3>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">-- the materialised timeline: references only, capped, partitioned by reader
+CREATE TABLE timeline (
+  user_id    bigint    NOT NULL,       -- partition key: the READER
+  created_at timestamptz NOT NULL,     -- the POST's time, not the insert time
+  post_id    bigint    NOT NULL,
+  author_id  bigint    NOT NULL,       -- so blocks and mutes filter cheaply
+  PRIMARY KEY (user_id, created_at DESC, post_id)
+);
+
+-- authors above the threshold are never pushed; the read path pulls them
+ALTER TABLE accounts
+  ADD COLUMN fanout_mode text NOT NULL DEFAULT 'push',   -- push | pull
+  ADD COLUMN promoted_at timestamptz;                    -- dedupe boundary</code></pre><div class="what"><code>promoted_at</code> is what lets the read path pull only posts made after promotion, so the pushed ones are not fetched twice.</div></div>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">-- Cassandra shape: identical idea, with the cap enforced by TTL or by trimming
+CREATE TABLE timeline (
+  user_id    uuid,
+  created_at timestamp,
+  post_id    uuid,
+  author_id  uuid,
+  PRIMARY KEY ((user_id), created_at, post_id)
+) WITH CLUSTERING ORDER BY (created_at DESC);</code></pre><div class="what">One partition per reader, sorted the way the screen wants it. The whole point of push is that this read needs no work at all.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>The fan-out worker</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// chunked so one enormous author cannot block everyone else's posts
+public async Task FanOutAsync(long postId, long authorId, DateTimeOffset at, CancellationToken ct)
+{
+    var author = await _accounts.GetAsync(authorId, ct);
+    if (author.FanoutMode == "pull") return;          // celebrity: readers pull instead
+
+    await foreach (var chunk in _follows.StreamFollowersAsync(authorId, chunkSize: 1_000, ct))
+    {
+        await _db.ExecuteAsync("""
+            INSERT INTO timeline (user_id, created_at, post_id, author_id)
+            SELECT unnest(@users), @at, @post, @author
+            ON CONFLICT (user_id, post_id) DO NOTHING
+            """, new { users = chunk, at, post = postId, author = authorId });
+
+        await _checkpoint.SaveAsync(postId, chunk[^1], ct);   // a retry resumes here
+    }
+}</code></pre><div class="what">Three things make this safe: skip pull-mode authors, insert idempotently, and checkpoint so a retry resumes instead of starting over.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python"># put large accounts on their own queue, or ordinary posts wait behind them
+async def enqueue_fanout(post_id: int, author_id: int) -&gt; None:
+    followers = await follows.count(author_id)
+    queue = "fanout.bulk" if followers &gt; 100_000 else "fanout.fast"
+    await broker.publish(queue, {"post_id": post_id, "author_id": author_id})
+
+# fast queue: many workers, small jobs, low latency
+# bulk queue: few workers, rate-limited, latency is allowed to be minutes</code></pre><div class="what">Head-of-line blocking is the failure people hit first. Two queues is the cheapest possible fix and it works.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Reading a hybrid timeline</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">public async Task&lt;Page&gt; GetTimelineAsync(long userId, Cursor? cursor, int limit, CancellationToken ct)
+{
+    var pushed  = _timeline.ReadAsync(userId, cursor, limit, ct);         // 1 query
+    var pullIds = await _follows.GetPullModeFolloweesAsync(userId, ct);   // usually &lt; 10
+    var pulled  = Task.WhenAll(pullIds.Select(a =&gt; _posts.RecentAsync(a, cursor, limit, ct)));
+
+    await Task.WhenAll(pushed, pulled);
+
+    return MergeByTime(pushed.Result, pulled.Result)
+        .DistinctBy(p =&gt; p.PostId)              // promotion overlap: dedupe is mandatory
+        .Where(p =&gt; !blocked.Contains(p.AuthorId) &amp;&amp; !p.IsDeleted)
+        .Take(limit)
+        .ToPage();
+}</code></pre><div class="what">Both halves run in parallel, and the pulled half is nearly all cache hits because every reader wants the same celebrity rows.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python"># cursor pagination: OFFSET is wrong on a feed that is constantly prepended to
+async def page(user_id: int, after: tuple[datetime, int] | None, limit: int = 20):
+    ts, pid = after or (datetime.max, 0)
+    return await db.fetch(
+        """
+        SELECT post_id, created_at, author_id FROM timeline
+         WHERE user_id = $1 AND (created_at, post_id) &lt; ($2, $3)
+         ORDER BY created_at DESC, post_id DESC
+         LIMIT $4
+        """, user_id, ts, pid, limit)
+# the tiebreaker on post_id is what stops items repeating across pages</code></pre><div class="what">The composite cursor must be interpreted identically by the pushed read and the pulled merge, or pages overlap at the seam.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Caching</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// the pulled half is shared by everyone, so cache it hard
+var recent = await _cache.GetOrCreateAsync($"author:{authorId}:recent",
+    async e =&gt;
+    {
+        e.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(10);
+        return await _posts.RecentAsync(authorId, limit: 50);
+    });
+
+// 10 seconds of staleness; millions of readers share one database read</code></pre><div class="what">A ten-second TTL on a celebrity's recent posts removes essentially all read load from the pull path. Add single-flight to avoid the stampede.</div></div>
+        <div class="cmd"><pre class="language-none"><code class="language-none"># Redis: the first page of a timeline as a sorted set, score = timestamp
+ZADD timeline:ben 1764590642 "post:8821"
+ZREMRANGEBYRANK timeline:ben 0 -801      # trim to the newest 800
+ZREVRANGEBYSCORE timeline:ben "(1764590000" -inf LIMIT 0 20</code></pre><div class="what"><code>ZADD</code> plus a trim is the whole push path in a cache. The database copy exists so a cache loss is a latency event, not data loss.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Trimming and backfill</h3>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">-- bound every timeline; deep scrolling falls back to the pull path
+DELETE FROM timeline t
+ WHERE t.user_id = $1
+   AND t.created_at &lt; (
+     SELECT created_at FROM timeline
+      WHERE user_id = $1
+      ORDER BY created_at DESC
+      OFFSET 800 LIMIT 1);</code></pre><div class="what">Storage then scales with users rather than with activity — a flat, predictable number you can put in a capacity plan.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python"># a new follow has no history in the timeline unless you put it there
+async def on_follow(follower: int, followee: int) -&gt; None:
+    if await accounts.fanout_mode(followee) == "pull":
+        return                      # read path will pull them anyway
+    recent = await posts.recent(followee, limit=20)
+    await timeline.insert_many(follower, recent)     # idempotent insert</code></pre><div class="what">Twenty rows makes the follow feel instant. Skipping it means the new followee appears not to exist until their next post.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Sizing the threshold</h3>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">threshold ≈ fan_out_writes_per_second × acceptable_lag_seconds
+
+# 50,000 writes/s × 30 s = 1,500,000 followers
+# then divide by the number of large accounts that may post at once
+# 1,500,000 / 10 ≈ 150,000 followers  -&gt;  round down to 100,000
+
+# and check the read side: pulled sources per reader must stay small
+# median followees in pull mode should be &lt; 10, or the merge gets expensive</code></pre><div class="what">Both constraints bind. Too low a threshold and readers merge dozens of streams; too high and one post stalls the fan-out queue.</div></div>
+      </div>
+    </section>
+
+    <section id="pros-cons">
+      <h2>Pros &amp; cons</h2>
+      <div class="cols">
+        <div class="col good"><h3>Fan-out on write — pros</h3><ul>
+          <li>A timeline read is one ordered query against one partition.</li>
+          <li>Read latency is flat and predictable regardless of how many accounts a user follows.</li>
+          <li>The expensive work is asynchronous, so it can be queued, retried and rate-limited.</li>
+          <li>Storage is bounded and predictable once timelines are trimmed.</li>
+          <li>It degrades gracefully — fan-out lag delays posts, it does not fail reads.</li>
+          <li>The timeline is derived, so it can be rebuilt, cached or trimmed without risk.</li>
+        </ul></div>
+        <div class="col bad"><h3>Fan-out on write — cons</h3><ul>
+          <li>Write cost is O(followers), which is unbounded for the accounts that matter most.</li>
+          <li>One row per recipient per item multiplies storage by the follower graph.</li>
+          <li>A new follow needs a backfill, and a delete leaves references in millions of timelines.</li>
+          <li>Ranking signals that change after publication cannot be baked into the stored order.</li>
+          <li>A large job blocks the fan-out queue for everyone unless it is chunked.</li>
+          <li>Followers near the end of a large fan-out see the post much later than the first ones.</li>
+        </ul></div>
+      </div>
+    </section>
+
+    <section id="use-cases">
+      <h2>Concrete use cases</h2>
+      <div class="cards">
+        <div class="card"><h3>A social timeline</h3><p>Hybrid, always. Ordinary accounts push into follower timelines so the common read is one query; the few thousand accounts above the threshold are pulled at read time and cached, so posting is instant for them and cheap for everyone.</p></div>
+        <div class="card"><h3>A notification inbox</h3><p>Notifications are per-recipient by nature and usually have a small, bounded audience — the people on a thread. Push into each inbox at write time, cap the inbox, and let unread counts come from the same structure.</p></div>
+        <div class="card"><h3>Group chat</h3><p>With a membership cap in the hundreds, push gives every member an ordered inbox and a read is one query. Above the cap — a broadcast channel with a hundred thousand members — switch that channel to pull, exactly as with celebrities.</p></div>
+        <div class="card"><h3>A shared dashboard</h3><p>Written rarely, read by a handful of people, and expected to be current. Pull is obviously right: there is nothing to gain from materialising a view that changes between every pair of reads.</p></div>
+        <div class="card"><h3>Search and discovery feeds</h3><p>Candidates come from retrieval rather than from a follow graph, so there is no fan-out to do at write time. The pull path generates candidates and ranks them per request, with aggressive caching of the candidate set.</p></div>
+      </div>
+    </section>
+
+    <section id="when">
+      <h2>When to use / when not to</h2>
+      <span class="note" style="margin:-6px 0 14px">compare total work — writes × fan-out against reads × followees — then special-case the tail</span>
+      <div class="cols">
+        <div class="col good"><h3>Use fan-out on write when…</h3><ul>
+          <li>Reads outnumber writes by a wide margin, as in almost any feed.</li>
+          <li>The fan-out factor is bounded and roughly uniform across publishers.</li>
+          <li>Read latency must be flat and predictable at the p99.</li>
+          <li>A few seconds of delivery lag is acceptable.</li>
+          <li>The ordering is chronological, or push is used only to generate candidates.</li>
+        </ul></div>
+        <div class="col bad"><h3>Use fan-out on read instead when…</h3><ul>
+          <li>The publisher's audience is unbounded. Use <b>pull for those accounts</b>, pushed for the rest.</li>
+          <li>Writes are frequent and reads are rare, such as an inbox nobody opens. Use <b>pull</b>.</li>
+          <li>Absolute freshness matters and no delivery lag is tolerable. Use <b>pull</b>.</li>
+          <li>The ordering is recomputed per reader from signals that change after publication. Use <b>pull, or push candidates and rank at read</b>.</li>
+          <li>Membership changes constantly, so backfills would dominate. Use <b>pull</b>.</li>
+        </ul></div>
+      </div>
+    </section>
+
+    <section id="gotchas">
+      <h2>Common mistakes &amp; gotchas</h2>
+      <div class="gotcha"><b>One fan-out job per post</b><span>A post from a large account occupies a worker for minutes or hours, and every other author's fan-out waits behind it. One popular account delays the feed for the whole platform.</span><div class="fix">Fix: chunk the follower list into jobs of about a thousand, and route large accounts to a separate rate-limited queue so ordinary posts keep flowing.</div></div>
+      <div class="gotcha"><b>Non-idempotent timeline inserts</b><span>Fan-out queues deliver at least once, and a job that fails halfway will be retried. Without idempotency, every retry duplicates the post for the followers already processed.</span><div class="fix">Fix: make <code>(user_id, post_id)</code> the primary key and insert with <code>ON CONFLICT DO NOTHING</code>, then checkpoint the follower cursor so retries resume rather than restart.</div></div>
+      <div class="gotcha"><b>No deduplication on the read path</b><span>In a hybrid, a post pushed before an author's promotion is also pulled afterwards. Users see the same item twice, which looks exactly like corruption.</span><div class="fix">Fix: dedupe by post id while assembling each page, and record <code>promoted_at</code> so the pull path only fetches posts made after the transition.</div></div>
+      <div class="gotcha"><b>Storing post bodies in timelines</b><span>An edit then has to update millions of copies, moderation cannot take effect retroactively, and timeline storage grows by the size of the content rather than by a reference.</span><div class="fix">Fix: store ids only and fetch bodies by id at render time, from a cache. Edits, deletes, blocks and mutes all become read-time filters.</div></div>
+      <div class="gotcha"><b>Offset pagination</b><span>A feed has items prepended constantly, so <code>OFFSET 20</code> on the second page returns items the reader already saw and skips others. It is wrong on a live feed by construction.</span><div class="fix">Fix: use a cursor on <code>(created_at, post_id)</code> and page strictly after it. The tiebreaker is what stops items repeating when timestamps collide.</div></div>
+      <div class="gotcha"><b>Unbounded timelines</b><span>Every timeline grows forever, storage scales with total activity rather than with users, and partitions become large enough to hurt reads and repairs.</span><div class="fix">Fix: trim to a few hundred entries and serve deeper pages by pull. Almost nobody scrolls that far, which makes it the right place for the slow path.</div></div>
+      <div class="gotcha"><b>Picking push or pull globally</b><span>Any single answer is wrong for part of the population. Pure push cannot serve a celebrity; pure pull makes every ordinary read expensive for no reason.</span><div class="fix">Fix: implement both paths and a threshold from day one, even if the threshold starts absurdly high. Retrofitting the second path is far harder than including it.</div></div>
+      <div class="gotcha"><b>Forgetting the new-follow backfill</b><span>With push, following someone has no effect until their next post, so a new user following fifty accounts sees an empty feed and concludes the product is broken.</span><div class="fix">Fix: backfill the last twenty posts per new followee, or merge their recent posts at read time for the first day. Both are cheap and the difference is first-impression-sized.</div></div>
+    </section>
+
+    <section id="alternatives">
+      <h2>Alternatives</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Approach</th><th>Best for</th><th>Complexity</th><th>Cost</th><th>Key difference</th></tr></thead>
+          <tbody>
+            <tr class="self"><td><b>Hybrid fan-out</b></td><td>any real feed</td><td>High</td><td>both paths, plus a threshold</td><td>—</td></tr>
+            <tr><td><b>Pure fan-out on write</b></td><td>bounded audiences, read-heavy</td><td>Medium</td><td>O(followers) per write</td><td>Simplest reads; impossible above a follower ceiling</td></tr>
+            <tr><td><b>Pure fan-out on read</b></td><td>write-heavy or rarely read</td><td>Low</td><td>O(followees) per read</td><td>Simplest writes; the cost lands on the user's critical path</td></tr>
+            <tr><td><b>Push candidates, rank at read</b></td><td>ranked feeds</td><td>High</td><td>one read plus scoring</td><td>Keeps cheap reads while allowing post-publication signals</td></tr>
+            <tr><td><b>Materialized view in the database</b></td><td>small, query-shaped aggregates</td><td>Low</td><td>refresh cost</td><td>The engine maintains it; no control over timing or partial updates</td></tr>
+            <tr><td><b>Stream processing (Kafka, Flink)</b></td><td>very high volume fan-out</td><td>High</td><td>a streaming platform</td><td>Fan-out as a pipeline with ordering, replay and backpressure built in</td></tr>
+            <tr><td><b>Cache the assembled timeline</b></td><td>read-heavy pull</td><td>Low</td><td>staleness</td><td>Makes pull affordable without materialising per recipient</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ul style="margin-top:12px">
+        <li><b>Pick pure push</b> only while every audience is genuinely bounded — and plan the pull path before that stops being true.</li>
+        <li><b>Pick pure pull</b> for inboxes that are written far more often than they are read.</li>
+        <li><b>Pick the hybrid</b> for anything with a follow graph; it is the only design that survives a popular user.</li>
+        <li><b>Pick push-candidates-rank-at-read</b> when the order depends on signals that change after publication.</li>
+        <li><b>Pick a stream processor</b> when fan-out volume is high enough that you want replay, ordering and backpressure as platform features.</li>
+      </ul>
+    </section>
+
+    <section id="resources">
+      <h2>Resources</h2>
+      <ul>
+        <li><a href="https://www.infoq.com/presentations/Twitter-Timeline-Scalability/" target="_blank" rel="noopener">Twitter — Timelines at scale</a>: the original public account of hybrid fan-out, including why pure push failed for celebrity accounts.</li>
+        <li><a href="https://instagram-engineering.com/" target="_blank" rel="noopener">Instagram Engineering</a>: feed and fan-out posts from a team that solved the same problem with different constraints.</li>
+        <li><a href="https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf" target="_blank" rel="noopener">Dynamo — Amazon's Highly Available Key-value Store</a>: background on the storage properties that make per-recipient timelines practical.</li>
+        <li><a href="https://redis.io/docs/latest/develop/data-types/sorted-sets/" target="_blank" rel="noopener">Redis — Sorted sets</a>: the data structure most push implementations use for the cached first page of a timeline.</li>
+        <li><a href="https://martinfowler.com/bliki/CQRS.html" target="_blank" rel="noopener">Martin Fowler — CQRS</a>: fan-out on write is a read model maintained on the write path; this is the general pattern it belongs to.</li>
+      </ul>
+    </section>
+    <!-- RELATED:START (generated by scripts/build-index.mjs, do not edit) -->
+    <section id="related">
+      <h2>Related pages</h2>
+      <div class="related-list">
+          <a class="related-card" href="hot-partitions.html">
+            <b>Hot partitions</b>
+            <span>The cluster is at 15%. One partition is on fire. Both statements are true.</span>
+            <small>Mentioned here in Key concepts and Essential code patterns · Hot partitions mentions Fan-out on write vs fan-out on read in Key concepts · Shared tags: celebrity problem, scalability</small>
+          </a>
+          <a class="related-card" href="caching-strategies.html">
+            <b>Caching strategies</b>
+            <span>Keep the answer near the question — and decide, up front, how wrong you are willing to be.</span>
+            <small>Mentioned here in Key concepts and Concrete use cases · Caching strategies mentions Fan-out on write vs fan-out on read in Alternatives</small>
+          </a>
+          <a class="related-card" href="cqrs.html">
+            <b>CQRS</b>
+            <span>Writes and reads want opposite things from a schema. Stop making one model do both jobs badly.</span>
+            <small>Mentioned here in Resources · Shared tags: scalability</small>
+          </a>
+          <a class="related-card" href="event-storming.html">
+            <b>EventStorming</b>
+            <span>Put everyone who knows something in front of one very long wall, and find out what the business actually does.</span>
+            <small>EventStorming mentions Fan-out on write vs fan-out on read in Overview, Architecture / mental model, How it works, Key concepts, Pros &amp; cons, Concrete use cases and Common mistakes &amp; gotchas</small>
+          </a>
+          <a class="related-card" href="kafka.html">
+            <b>Apache Kafka</b>
+            <span>A distributed, append-only log for events: write once, read by many, replay any time.</span>
+            <small>Mentioned here in Alternatives</small>
+          </a>
+          <a class="related-card" href="database-performance.html">
+            <b>Database performance</b>
+            <span>Index, then query, then schema, then cache, then replicate, then partition — and only then shard.</span>
+            <small>Mentioned here in Key concepts and Common mistakes &amp; gotchas · Database performance mentions Fan-out on write vs fan-out on read in Key concepts and Common mistakes &amp; gotchas</small>
+          </a>
+      </div>
+    </section>
+    <!-- RELATED:END -->
+  </main>
+</div>
+
+<script src="../assets/player.js?v=e9bf1ea3"></script>
+<script>
+createAnimation('anim-write', [
+  { say: "Ada posts. The post itself is one row, written immediately, and the response returns.", hl: ["fw-post"], text: {"fw-postt":"INSERT INTO posts — 1 row","fw-postt2":"the user's request ends here"} },
+  { say: "The real work is handed to a queue. Doing it inline would make posting as slow as the author's follower count.", hl: ["fw-q"], unhl: ["fw-post"], text: {"fw-qt":"job: fan_out(post 8821, author ada)","fw-qt2":"asynchronous — the author is not waiting"} },
+  { say: "A worker reads her follower list and inserts one timeline row per follower. Three hundred small writes, spread over a few hundred milliseconds.", hl: ["fw-tl"], unhl: ["fw-q"], text: {"fw-tlt":"300 inserts, one per follower","fw-tlt2":"timeline:ben, timeline:cleo, timeline:dai, …","fw-tlt3":"each row: (follower_id, created_at, post_id)"}, fill: {"fw-tlt2":"#2f6b3f"} },
+  { say: "Now the payoff. Ben opens the app and his timeline is already assembled, sorted and paginated — one range query against one partition.", hl: ["fw-read"], unhl: ["fw-tl"], text: {"fw-readt":"SELECT … FROM timeline WHERE user_id = 'ben' ORDER BY created_at DESC LIMIT 20","fw-readt2":"one partition, one sequential read, no merge, no ranking at request time"}, fill: {"fw-readt2":"#2f6b3f"} },
+  { say: "The arithmetic is why this wins. A feed is read far more often than it is written, so paying 300 writes once to make a million reads cheap is an excellent trade.", hl: ["fw-cost"], unhl: ["fw-read"], text: {"fw-costt":"1 post × 300 followers = 300 writes · every read is 1 query","fw-costt2":"at a 100:1 read-to-write ratio, the writes are rounding error","fw-v":"push wins whenever reads dominate and fan-out is bounded"}, fill: {"fw-v":"#2f6b3f","fw-verd":"#e3eedc"} },
+  { say: "Then the same code runs for an account with 200 million followers. The formula has not changed; only one number in it has.", hl: ["fw-post"], unhl: ["fw-cost"], text: {"fw-phase":"the same code path, for an account with 200,000,000 followers","fw-postt":"INSERT INTO posts — 1 row","fw-postt2":"still instant for the author","fw-costt":"1 post × 200,000,000 followers = 200,000,000 writes","fw-costt2":"at 50,000 writes/s of fan-out capacity, that is over an hour"}, fill: {"fw-costt":"#c53b3b","fw-costt2":"#c53b3b"} },
+  { say: "So the post appears for the first followers in seconds and for the last ones an hour later. People reply to something half the audience has not seen.", hl: ["fw-tl"], unhl: ["fw-post"], text: {"fw-tlt":"2,000,000 of 200,000,000 timelines updated","fw-tlt2":"estimated completion: 68 minutes","fw-tlt3":"replies are already arriving from the users who got it first","fw-v":"fan-out lag becomes visible as conversations out of order"}, fill: {"fw-tlt":"#c53b3b","fw-tlt2":"#c53b3b","fw-v":"#c53b3b","fw-verd":"#f9e3df"} },
+  { say: "And the queue is now full of this one job. Everyone else's posts wait behind it, so one celebrity delays the entire platform's feed.", hl: ["fw-q"], unhl: ["fw-tl"], text: {"fw-qt":"queue depth: 340,000,000 pending inserts","fw-qt2":"every other author's fan-out is stuck behind this one","fw-v":"head-of-line blocking: one account degrades the feed for everybody"}, fill: {"fw-qt":"#c53b3b"} },
+  { say: "A delete is worse. Removing the post means finding and deleting 200 million rows, and an edit means updating them — the materialised copies all have to be chased.", unhl: ["fw-q"], text: {"fw-readn":"what deletion costs","fw-readt":"DELETE FROM timeline WHERE post_id = 8821   — across 200,000,000 rows","fw-readt2":"most systems instead filter deleted posts at read time and clean up lazily","fw-v":"every materialised copy is a copy you must maintain forever"}, fill: {"fw-readt":"#c53b3b"} },
+  { say: "None of which is a bug in push. It is push meeting a fan-out factor it was never suited to, which is exactly the boundary the hybrid draws.", text: {"fw-phase":"push is right for the 99.99% — and catastrophic for the rest","fw-costt":"cost of push = followers per post. Bounded → fine. Unbounded → impossible.","fw-costt2":"so bound it: push below a threshold, pull above it","fw-v":"the next animation builds the other half"}, fill: {"fw-costt":"#5f6f66","fw-costt2":"#5f6f66","fw-v":"#23362e","fw-verd":"#e8ece2"} },
+]);
+
+createAnimation('anim-read', [
+  { say: "Pure pull. Nothing was prepared when anyone posted, so Ben's timeline does not exist until he asks for it.", hl: ["fr-req"], text: {"fr-reqt":"Ben follows 400 accounts","fr-reqt2":"no stored timeline for him"} },
+  { say: "The service reads his follow list and fetches the most recent posts from each account he follows.", hl: ["fr-src"], unhl: ["fr-req"], text: {"fr-srct":"400 lookups: recent posts per followed account","fr-srct2":"issued in parallel, latency set by the slowest","fr-srct3":"most will contribute nothing to the first page"} },
+  { say: "Then it merges them by time, ranks them, and returns the first twenty.", hl: ["fr-merge"], unhl: ["fr-src"], text: {"fr-merget":"merge-sort 400 streams → rank → take 20","fr-merget2":"every request, for every user","fr-costt":"cost: 400 reads + a merge, per request","fr-costt2":"a write was 1 insert — whoever posted it"}, fill: {"fr-costt":"#c53b3b"} },
+  { say: "What pull buys is real. Writes are O(1) for any author, the result is always current, there is nothing to backfill when someone follows, and a delete takes effect immediately everywhere.", unhl: ["fr-merge"], text: {"fr-merget":"always fresh — no stored copies to maintain","fr-merget2":"new follow: effective instantly, with no backfill","fr-v":"pull is correct and simple; it is just expensive per read"}, fill: {"fr-v":"#2f6b3f","fr-verd":"#e3eedc"} },
+  { say: "What it costs is also real, and it lands on the operation that happens a hundred times more often. Pure pull is only viable when readers are few or follow lists are short.", text: {"fr-costt":"400 reads per timeline view × every view × every user","fr-costt2":"the expensive path is the one on the user's critical path","fr-v":"pull puts the work where the traffic is"}, fill: {"fr-v":"#c53b3b","fr-verd":"#f9e3df"} },
+  { say: "So split the problem by follower count. Ordinary accounts — almost everyone — are pushed into Ben's timeline when they post, exactly as in the first animation.", hl: ["fr-push"], text: {"fr-hyn":"the hybrid: split by follower count","fr-pusht":"396 ordinary accounts → pushed at write time","fr-pusht2":"already in timeline:ben, sorted, one read","fr-v":"bounded fan-out stays on the cheap path"}, fill: {"fr-push":"#e3eedc","fr-pusht":"#23362e","fr-v":"#2f6b3f","fr-verd":"#e3eedc"} },
+  { say: "The four celebrities Ben follows are not pushed to anyone. Their posts are fetched at read time — four lookups, not four hundred.", hl: ["fr-pull"], unhl: ["fr-push"], text: {"fr-pullt":"4 celebrity accounts → pulled at read time","fr-pullt2":"4 lookups, cached hard: everyone reads the same rows","fr-costt":"cost per timeline view: 1 read + 4 cached reads + a small merge","fr-costt2":"cost per celebrity post: 1 insert, for 200,000,000 followers"}, fill: {"fr-pull":"#e3eedc","fr-pullt":"#23362e","fr-costt":"#2f6b3f","fr-costt2":"#2f6b3f"} },
+  { say: "Merging the two at read time gives one timeline. Both halves are cheap, and the expensive case has been removed rather than optimised.", hl: ["fr-merge"], unhl: ["fr-pull"], text: {"fr-merget":"merge: pushed timeline + 4 pulled streams","fr-merget2":"5 streams, not 400 — and 4 of them are cache hits","fr-v":"push the bounded, pull the unbounded, merge at read"}, fill: {"fr-v":"#2f6b3f","fr-verd":"#e3eedc"} },
+  { say: "The threshold is a parameter, usually in the tens of thousands of followers. Set it from fan-out capacity: the point where one post's push would take longer than your acceptable lag.", unhl: ["fr-merge"], text: {"fr-hyn":"where to put the threshold","fr-pusht":"threshold ≈ (acceptable lag) × (fan-out writes per second)","fr-pusht2":"30 s × 50,000/s ≈ 1,500,000 — then round down for headroom","fr-pullt":"celebrity reads are shared by millions, so they cache almost perfectly","fr-pullt2":"which is why the pulled half costs almost nothing"} },
+  { say: "Two details make or break it. Crossing the threshold must not duplicate or drop posts, and the read path must deduplicate — because a post pushed before promotion will also be pulled afterwards.", text: {"fr-costt":"on promotion: stop pushing, start pulling — and dedupe by post id at read","fr-costt2":"on demotion: backfill recent posts into timelines, or accept a gap","fr-v":"the threshold crossing is where the subtle bugs live"}, fill: {"fr-v":"#23362e","fr-verd":"#e8ece2"} },
+  { say: "The general rule generalises beyond feeds. Precompute per recipient when fan-out is bounded and reads dominate; compute on demand when fan-out is unbounded or reads are rare; and never apply one answer to a non-uniform population.", text: {"fr-phase":"notifications, shared dashboards, chat, search indexes — the same decision","fr-v":"bounded fan-out + read-heavy → push. Otherwise → pull. Both, in practice."}, fill: {"fr-v":"#2f6b3f","fr-verd":"#e3eedc"} },
+]);
+</script>
+</body>
+</html>
