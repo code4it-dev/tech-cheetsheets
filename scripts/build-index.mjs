@@ -1,21 +1,19 @@
 #!/usr/bin/env node
-// Generates everything derived from cheatsheets/*.html. No dependencies.
-//   - search-index.json         titles, aliases, tags, sections, glossary terms, related pages
-//   - index.html                home page cards (between CARDS:START / CARDS:END)
-//   - cheatsheets/*.html        "Related pages" section (between RELATED:START / RELATED:END) + TOC link
-// Run `node scripts/build-index.mjs` after adding or editing a cheatsheet.
-// `--check` exits with code 1 if any generated content is out of date (nothing is written).
+// Second half of the build: everything that can only be known once every page exists.
+// Reads the pages scripts/render.mjs just wrote into _site/ and writes, into _site/:
+//   - search-index.json             titles, aliases, tags, sections, glossary terms, related pages
+//   - index.html                    the home page, from templates/home.html, with its cards
+//   - cheatsheets/*.html            "Related pages" (between RELATED:START / RELATED:END) + TOC link
+// Run through `npm run build`, which cleans _site/ and renders the pages first.
 //
 // Two pages are related when one mentions the other (title or <meta name="aliases">) in its text,
 // when one lists the other in <meta name="related">, or when they share tags.
 import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { ASSETS, TEMPLATES, SITE, SITE_SHEETS } from './lib/paths.mjs';
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const SHEETS = join(ROOT, 'cheatsheets');
-const check = process.argv.includes('--check');
+const SHEETS = SITE_SHEETS;
 const MAX_RELATED = 6;
 
 const ENT = {
@@ -106,7 +104,7 @@ const LOCAL_ASSETS = ['notebook.css', 'site.js', 'player.js'];
 // CI hold the same asset and must stamp the same URL, or every build looks out of date.
 const assetHash = Object.fromEntries(LOCAL_ASSETS.map(name => [
   name,
-  createHash('sha1').update(readFileSync(join(ROOT, 'assets', name), 'utf8').replace(/\r\n/g, '\n'))
+  createHash('sha1').update(readFileSync(join(ASSETS, name), 'utf8').replace(/\r\n/g, '\n'))
     .digest('hex').slice(0, 8),
 ]));
 
@@ -197,18 +195,9 @@ for (const p of pages) {
 }
 
 /* ---------- 3. Generated outputs ---------- */
-let stale = false;
-// .gitattributes keeps every working tree on CRLF, so write CRLF and compare on
-// CRLF too — otherwise each run would see every file as changed and rewrite it.
-const crlf = s => s.replace(/\r\n|\n/g, '\r\n');
-const write = (path, content) => {
-  const next = crlf(content);
-  let old = '';
-  try { old = readFileSync(path, 'utf8'); } catch {}
-  if (old === next) return;
-  stale = true;
-  if (check) console.error(`out of date: ${path}`); else writeFileSync(path, next);
-};
+// Everything goes into _site/, which the build cleaned first, so there is nothing to
+// compare against and nothing to preserve: just write.
+const write = (path, content) => writeFileSync(path, content);
 
 // 3a. Related section + TOC link in each page
 for (const p of pages) {
@@ -243,7 +232,7 @@ const index = {
     related: p.related.map(r => r.slug),
   })),
 };
-write(join(ROOT, 'search-index.json'), JSON.stringify(index, null, 2) + '\n');
+write(join(SITE, 'search-index.json'), JSON.stringify(index, null, 2) + '\n');
 
 // 3c. Home page cards
 const cards = index.pages.map(p => `      <a class="sheet-card" data-slug="${p.slug}" href="${p.url}">
@@ -252,10 +241,9 @@ const cards = index.pages.map(p => `      <a class="sheet-card" data-slug="${p.s
         <div class="tags">${p.tags.slice(0, 5).map(t => `<span>${esc(t)}</span>`).join('')}</div>
         <span class="asof">${esc(p.asOf)} · ${p.terms.length} terms</span>
       </a>`).join('\n');
-const homePath = join(ROOT, 'index.html');
-write(homePath, stampAssets(readFileSync(homePath, 'utf8')
+const home = readFileSync(join(TEMPLATES, 'home.html'), 'utf8').replace(/\r\n/g, '\n');
+write(join(SITE, 'index.html'), stampAssets(home
   .replace(/(<!-- CARDS:START -->)[\s\S]*?(\s*<!-- CARDS:END -->)/, `$1\n${cards}$2`)));
 
-if (check && stale) { console.error('Run: node scripts/build-index.mjs'); process.exit(1); }
-console.log(`${check ? 'Checked' : 'Built'} ${pages.length} cheatsheet(s):`);
+console.log(`Built ${pages.length} cheatsheet(s):`);
 for (const p of pages) console.log(`  ${p.title}: ${p.terms.length} terms, related → ${p.related.map(r => r.slug).join(', ') || 'none'}`);
