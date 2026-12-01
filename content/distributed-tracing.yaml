@@ -1,0 +1,1074 @@
+title: Distributed tracing
+slug: distributed-tracing
+tagline: Logs tell you what one service did. A trace tells you what the request did.
+asof: Dec 2026 · OpenTelemetry · W3C Trace Context Level 1 is a Recommendation; Level 2 is in Candidate Recommendation
+description: "Distributed tracing cheatsheet: spans and trace context, the W3C traceparent header, propagation across HTTP and queues, head versus tail sampling, baggage, semantic conventions and the OpenTelemetry Collector."
+aliases:
+  - Distributed tracing
+  - tracing
+  - OpenTelemetry
+  - OTel
+  - W3C Trace Context
+  - traceparent
+  - tracestate
+  - span
+  - trace id
+  - context propagation
+  - baggage
+  - tail sampling
+  - OTLP
+  - OpenTelemetry Collector
+keywords:
+  - distributed tracing
+  - opentelemetry
+  - observability
+  - trace context
+  - spans
+  - sampling
+  - microservices
+  - instrumentation
+  - telemetry
+  - latency
+related: [ sli-slo-sla, percentiles, sidecar-pattern, grpc, kafka ]
+overview:
+  - "Once a request touches more than one process, no single log file can explain it. Logs are per-service and per-moment; metrics are aggregates with no way back to an individual request. The question \"why was *this* checkout slow?\" has no answer in either."
+  - "A **trace** answers it. Each unit of work becomes a **span** with a start, a duration, a status and attributes; every span carries the same **trace id** and the id of its parent, so the backend can reassemble the whole request as a tree. The slow part is then visible as a wide bar in a waterfall, with the service, the operation and the arguments attached."
+  - "The mechanism is one HTTP header. **W3C Trace Context** defines `traceparent`, so a Java service, a .NET service and an nginx proxy can all take part in the same trace. **OpenTelemetry** provides the SDKs, the semantic conventions for attribute names, the OTLP wire protocol and a **Collector** that sits between your services and whichever backend you chose — which makes the backend a configuration line rather than an architecture decision."
+footnote: "OpenTelemetry is the merger of OpenTracing and OpenCensus, now a CNCF project and the de-facto standard. Jaeger, Zipkin, Tempo, Datadog, Honeycomb and the rest are backends that accept its data; the instrumentation in your code stays the same if you change your mind about any of them."
+architecture:
+  svg: distributed-tracing/architecture.svg
+  alt: A request crossing several services producing a tree of spans, and the OpenTelemetry pipeline from SDK through collector to a backend
+  caption: Spans on a time axis, nested by parent — and one header that makes the nesting possible across process boundaries.
+howItWorks:
+  - md: The first animation follows the trace context across HTTP hops and a message queue, and shows what a broken hop looks like. The second is sampling, which is the decision that determines whether tracing is affordable and whether it is useful.
+  - note: tracing fails silently. nothing errors when a hop drops the header.
+  - anim:
+      id: anim-prop
+      title: 1 · Trace context, from the edge to a background worker
+      svg: distributed-tracing/anim-prop.svg
+      alt: A trace context created at the edge and propagated through services and a message queue, and what happens when one hop drops the header
+      steps:
+        - say: A checkout request arrives at the gateway with no `traceparent` header, so this is the start of a new trace.
+          hl: [ dp-gw ]
+          text:
+            dp-gwt: "no incoming traceparent"
+            dp-gwt2: "→ start a new trace"
+        - say: "The gateway generates a 16-byte trace id and an 8-byte span id, and decides sampling once for the whole trace. That decision travels with the context."
+          text:
+            dp-gwt: "span: GET /checkout (root)"
+            dp-gwt2: "trace 4bf92f35… · span 00f067aa…"
+            dp-hdrt: "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            dp-t1: "└ GET /checkout            gateway    412 ms"
+            dp-v: "the trace id is created once and never changes"
+          fill:
+            dp-gwt2: "#2f6b3f"
+            dp-t1: "#23362e"
+        - say: "It calls the orders service with that header. Orders creates its own span — same trace id, new span id, and the gateway's span id as its parent."
+          unhl: [ dp-gw ]
+          hl: [ dp-ord ]
+          text:
+            dp-ordt: "span: orders.create"
+            dp-ordt2: "trace 4bf92f35… · span b7ad6b71… · parent 00f067aa…"
+            dp-hdrt: "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-01"
+            dp-t2: "  └ orders.create          orders     388 ms"
+          fill:
+            dp-ordt2: "#2f6b3f"
+        - say: "Note what changed in the header and what did not. The trace id is identical; only the parent span id advanced. That is the entire propagation protocol."
+          text:
+            dp-hdrn: "same trace id, new parent span id — that is all propagation is"
+            dp-v: "16 bytes identify the request; 8 bytes identify the caller"
+        - say: Orders calls payments, which calls an external provider. Each hop adds a span, and the nesting records who waited for whom.
+          unhl: [ dp-ord ]
+          hl: [ dp-pay ]
+          text:
+            dp-payt: "span: payments.charge → HTTP POST psp.example"
+            dp-payt2: "parent b7ad6b71… · 301 ms · ERROR"
+            dp-t3: "    └ payments.charge      payments   301 ms  ✗ timeout"
+          fill:
+            dp-payt2: "#c53b3b"
+            dp-t3: "#c53b3b"
+        - say: "Which is the payoff: one glance shows that 301 of the 412 milliseconds were spent in one external call, with the service, the operation and the error already attached."
+          unhl: [ dp-pay ]
+          text:
+            dp-treen: "72% of the request is one external call — visible without reading a log line"
+            dp-v: "the shape of the trace is the diagnosis"
+          fill:
+            dp-v: "#2f6b3f"
+            dp-verd: "#e3eedc"
+        - say: "Now the asynchronous hop. Orders publishes a message, and HTTP headers do not exist here — the context has to go into the message's own metadata."
+          hl: [ dp-q ]
+          text:
+            dp-phase: "crossing a queue: the context must be injected into the message"
+            dp-qt: "publish order.created"
+            dp-qt2: "headers: { traceparent: 00-4bf92f35…-a1c9f2d3…-01 }"
+            dp-hdrn: "the same header, carried as a message property"
+            dp-hdrt: "Kafka record header · AMQP property · SQS message attribute"
+        - say: "The mailer consumes it later, extracts the context, and links its span to the producer. Minutes may have passed, and it is still the same trace."
+          unhl: [ dp-q ]
+          hl: [ dp-mail ]
+          text:
+            dp-mailt: "span: mailer.send (CONSUMER)"
+            dp-mailt2: "parent a1c9f2d3… · linked to the producer span"
+            dp-t4: "  └ mailer.send            mailer     2.1 s   (started 40 s later)"
+            dp-v: "async work joins the trace through a span link, not a parent-child wait"
+          fill:
+            dp-mailt2: "#2f6b3f"
+        - say: "Then the common failure. One service — an old one, a proxy with a header allow-list, a hand-rolled HTTP client — does not forward the header."
+          unhl: [ dp-mail ]
+          hl: [ dp-pay ]
+          text:
+            dp-phase: "and now the failure that nobody notices"
+            dp-payt: "incoming traceparent: (absent)"
+            dp-payt2: "→ starts a NEW trace"
+            dp-hdrt: "traceparent: 00-9d7c21a0bb51e4f88ac3d1e62f70b4aa-c2fe8810d4b17a09-01"
+            dp-v: "a different trace id — the request is now two unrelated traces"
+          fill:
+            dp-payt2: "#c53b3b"
+            dp-hdrt: "#c53b3b"
+            dp-v: "#c53b3b"
+            dp-verd: "#f9e3df"
+        - say: "Nothing errors. Both halves look like perfectly valid traces, and the waterfall simply ends early — so the slow external call is invisible from the gateway's trace."
+          text:
+            dp-treen: "two valid-looking traces instead of one useful one"
+            dp-t3: "    └ (nothing — the trace ends here)"
+            dp-t4: "       [second trace, 301 ms, no connection to the first]"
+            dp-v: "no error, no warning, no alert — you find out during an incident"
+          fill:
+            dp-t3: "#c53b3b"
+            dp-t4: "#c53b3b"
+        - say: "So treat propagation as a tested contract. Auto-instrumentation handles the usual clients; everything else — thread pools, custom transports, proxies with header allow-lists — needs a check."
+          unhl: [ dp-pay ]
+          text:
+            dp-phase: "the one thing to verify in CI: does the context survive every hop?"
+            dp-hdrn: "common breakages"
+            dp-hdrt: "proxy header allow-list · new thread or Task without the context · custom HTTP client · queue without header injection"
+            dp-v: "assert the trace id is unchanged end to end, in an integration test"
+          fill:
+            dp-v: "#2f6b3f"
+            dp-verd: "#e3eedc"
+            dp-hdrt: "#5f6f66"
+  - anim:
+      id: anim-sampling
+      title: 2 · Sampling — head, tail, and why both exist
+      svg: distributed-tracing/anim-sampling.svg
+      alt: Head-based sampling discarding traces at the edge, and tail sampling in the collector keeping errors and slow traces
+      steps:
+        - say: "Fifty thousand requests a second at about eight spans each is four hundred thousand spans a second. Nobody stores that, and nobody would read it."
+          hl: [ ds-in ]
+          text:
+            ds-costt: "400,000 spans/s · roughly 100 TB a day uncompressed"
+            ds-costt2: "the question is not whether to sample, but how"
+          fill:
+            ds-costt: "#c53b3b"
+        - say: "Head sampling decides at the first span, before anything has happened. Keep 1%, and the decision rides in the `traceparent` flags so every downstream service agrees."
+          unhl: [ ds-in ]
+          hl: [ ds-head ]
+          text:
+            ds-headt: "TraceIdRatioBased(0.01), decided at the root"
+            ds-headt2: "flag 01 = sampled · flag 00 = not"
+            ds-costt: "400,000 → 4,000 spans/s stored"
+            ds-costt2: "cheap, bounded, and stable"
+          fill:
+            ds-headt2: "#2f6b3f"
+            ds-costt: "#2f6b3f"
+        - say: "The sampled flag is what keeps a trace whole. A downstream service with its own sampler must respect the parent's decision, or you store fragments of traces."
+          text:
+            ds-headt2: "ParentBased: honour the incoming flag, sample only at the root"
+            ds-v: "every service deciding independently gives you broken traces, not fewer of them"
+        - say: "What it stores, though, is 1% chosen at random — and the interesting requests are not random. The error you were paged about is almost certainly not in there."
+          unhl: [ ds-head ]
+          hl: [ ds-kept ]
+          text:
+            ds-k1: "kept: 4,000 ordinary successful traces per second"
+            ds-k2: "dropped: 99% of everything, including 99% of the errors"
+            ds-k3: "the 180 ms p99 request that caused the alert: 1% chance of being stored"
+            ds-storet: "1% of traces"
+            ds-storet2: "chosen before anything happened"
+            ds-v: "head sampling is cheap and keeps the wrong traces"
+          fill:
+            ds-k2: "#c53b3b"
+            ds-k3: "#c53b3b"
+            ds-v: "#c53b3b"
+            ds-verd: "#f9e3df"
+        - say: "Tail sampling inverts it. Send everything to the collector, buffer each trace until it completes, and decide once the outcome is known."
+          unhl: [ ds-kept ]
+          hl: [ ds-coll ]
+          text:
+            ds-headt: "always_on at the SDK"
+            ds-headt2: "no decision here"
+            ds-collt: "buffer spans by trace id for ~30 s"
+            ds-collt2: "decide when the trace is complete"
+            ds-v: "you cannot know a trace is interesting until it has finished"
+          fill:
+            ds-collt2: "#2f6b3f"
+            ds-v: "#23362e"
+            ds-verd: "#e8ece2"
+        - say: "Then keep what matters. Every error, every trace above a latency threshold, every trace touching a watched route — plus a small random sample of the ordinary ones for baselines."
+          unhl: [ ds-coll ]
+          hl: [ ds-kept ]
+          text:
+            ds-k1: "keep: 100% of traces with an error status"
+            ds-k2: "keep: 100% above 500 ms"
+            ds-k3: "keep: 1% of the rest, for a baseline to compare against"
+            ds-k4: "drop: the remaining fast, successful, uninteresting traces"
+            ds-storet: "~2% of traces"
+            ds-storet2: "and it contains the ones you will look at"
+          fill:
+            ds-k1: "#2f6b3f"
+            ds-k2: "#2f6b3f"
+            ds-k3: "#5f6f66"
+            ds-k4: "#5f6f66"
+        - say: "The cost is real. Every span crosses the network before any decision, and the collector must hold all spans of a trace in memory — which means all spans of a trace must reach the same collector instance."
+          unhl: [ ds-kept ]
+          hl: [ ds-coll ]
+          text:
+            ds-collt: "full span volume on the wire · memory for the buffer window"
+            ds-collt2: "routing by trace id required when scaling out"
+            ds-costt: "network and collector cost: 100% · storage cost: ~2%"
+            ds-costt2: "trade bandwidth and memory for keeping the traces that matter"
+            ds-v: "load-balance by trace id, or a trace splits across instances and both halves look incomplete"
+          fill:
+            ds-v: "#c53b3b"
+            ds-verd: "#f9e3df"
+        - say: "The usual production shape combines them: a modest head sample to cap the wire volume, then tail rules in the collector over what arrives."
+          unhl: [ ds-coll ]
+          text:
+            ds-headt: "head: 100% of errors by context, 10% otherwise"
+            ds-headt2: "caps the wire volume"
+            ds-collt: "tail: keep errors, slow traces, and 1% of the rest"
+            ds-collt2: "decides on outcome"
+            ds-storet: "~1–2% stored"
+            ds-storet2: "biased toward what is worth reading"
+            ds-v: "cheap enough to run, and biased toward the traces you will actually open"
+          fill:
+            ds-v: "#2f6b3f"
+            ds-verd: "#e3eedc"
+        - say: "And whatever you sample, keep the trace id in your logs. An unsampled request still leaves log lines, and the id ties them together even when no span was stored."
+          text:
+            ds-phase: "one more rule, independent of sampling"
+            ds-k1: "log every request with its trace_id and span_id"
+            ds-k2: "unsampled traces still correlate across services through the logs"
+            ds-k3: "metrics with exemplars link a p99 bucket straight to a stored trace"
+            ds-k4: " "
+            ds-v: "sample spans, never the trace id in your logs"
+          fill:
+            ds-k1: "#23362e"
+            ds-k2: "#5f6f66"
+            ds-k3: "#5f6f66"
+concepts:
+  - term: Trace
+    short: Everything that happened in service of one request, as a tree of spans sharing one trace id.
+    see: [ Span, Trace context, Span link ]
+    detail: |-
+      A trace is identified by a 16-byte trace id generated once, at the first service that sees the request without one. Every span produced anywhere in the request's processing carries that id, which is what lets a backend reassemble work done in different processes, languages and datacentres.
+
+      The tree structure matters as much as the contents. It encodes who waited for whom, so a waterfall view immediately distinguishes "this call was slow" from "we made 400 calls" from "we waited for a lock".
+
+      #### Properties
+
+      | Property | Value |
+      | --- | --- |
+      | Trace id | 16 bytes, 32 hex chars, globally unique |
+      | Generated | at the first service with no incoming context |
+      | Lifetime | the whole request, across all processes |
+      | Shape | a tree, usually 5–50 spans |
+
+      #### How it relates
+
+      - It is composed of **spans**, held together by the **trace context** travelling on every hop.
+  - term: Span
+    short: One unit of work — a name, a start, a duration, a status and attributes.
+    see: [ Trace, Span kind, Span attributes ]
+    detail: |-
+      A span represents something that took time: handling a request, running a query, calling another service, processing a message. It has an 8-byte span id, a parent span id, and the trace id it belongs to.
+
+      Span count is a cost and a usability decision. Too few and you cannot see where the time went; too many and the waterfall is unreadable and the bill is large. The practical guidance is a span per network call, per significant internal phase, and nothing per loop iteration.
+
+      #### What a span carries
+
+      | Field | Example |
+      | --- | --- |
+      | Name | `GET /orders/{id}`, not `GET /orders/991` |
+      | Start and end | nanosecond timestamps |
+      | Status | `Unset`, `Ok`, `Error` |
+      | Attributes | `http.response.status_code`, `db.system` |
+      | Events | point-in-time logs within the span |
+
+      #### How it relates
+
+      - **Span kind** says whether it is a client, server or consumer; **span attributes** carry the detail.
+  - term: Trace context
+    short: The trace id, span id and flags that travel with a request so the next hop can continue the trace.
+    see: [ traceparent, tracestate, Context propagation ]
+    detail: |-
+      The minimum that must cross a process boundary. W3C Trace Context standardises it as two headers: `traceparent`, which is required and fixed in format, and `tracestate`, which carries vendor-specific key-value data.
+
+      Standardisation is what makes mixed estates work. Before it, a Zipkin-instrumented service and a Datadog-instrumented service could not participate in the same trace without a translating proxy.
+
+      #### Headers
+
+      | Header | Purpose |
+      | --- | --- |
+      | `traceparent` | version, trace id, parent span id, flags |
+      | `tracestate` | vendor state, up to 32 entries |
+      | `baggage` | user-defined key-values (a separate spec) |
+
+      #### How it relates
+
+      - Moving it across a boundary is **context propagation**, and failing to is the most common tracing bug.
+  - term: traceparent
+    short: The W3C header carrying version, trace id, parent span id and flags, as four dash-separated hex fields.
+    see: [ Trace context, Sampled flag, tracestate ]
+    detail: |-
+      The format is fixed and worth being able to read at a glance:
+
+      ```
+      traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+                   │  └─ trace id (16 bytes) ──────┘ └ parent span ─┘ └ flags
+                   └─ version
+      ```
+
+      An all-zero trace id or span id is invalid, and a malformed header must be treated as absent — a new trace is started rather than the request failing. Level 2 of the specification adds a random-bits flag to the sampling byte so samplers can rely on part of the trace id being random.
+
+      #### Fields
+
+      | Field | Size | Note |
+      | --- | --- | --- |
+      | version | 1 byte | `00` today |
+      | trace-id | 16 bytes | all-zero is invalid |
+      | parent-id | 8 bytes | the caller's span id |
+      | trace-flags | 1 byte | bit 0 = sampled |
+
+      #### How it relates
+
+      - Bit 0 of the flags is the **sampled flag**, which keeps a trace whole across services.
+  - term: tracestate
+    short: An optional ordered list of vendor key-value pairs that travels beside traceparent.
+    see: [ traceparent, Baggage, Sampled flag ]
+    detail: |-
+      Where `traceparent` is one fixed format everyone understands, `tracestate` lets individual vendors carry their own state — a vendor-specific trace id, a sampling priority — without breaking interoperability. Entries are comma-separated, the most recent first, capped at 32.
+
+      It is not a general-purpose carrier for your data. That is what **baggage** is for, and conflating the two leads to headers that proxies truncate.
+
+      ```
+      tracestate: vendorA=t61rcWkgMzE,vendorB=00f067aa0ba902b7
+      ```
+
+      #### Rules
+
+      | Rule | Value |
+      | --- | --- |
+      | Max entries | 32 |
+      | Order | most recently mutated first |
+      | Your own data | use `baggage` instead |
+
+      #### How it relates
+
+      - It is the vendor half of the **trace context**; **baggage** is the application half.
+  - term: Sampled flag
+    short: One bit in traceparent saying whether this trace is being recorded, so every service agrees.
+    see: [ traceparent, Head sampling, Parent-based sampler ]
+    detail: |-
+      Sampling must be a per-trace decision, not a per-service one. If each service sampled independently at 10%, a five-hop request would be fully recorded about one time in a hundred thousand, and most stored traces would have holes.
+
+      The flag solves it: the root decides, sets bit 0, and every downstream service honours it. That is exactly what a parent-based sampler does.
+
+      #### Values
+
+      | Flags byte | Meaning |
+      | --- | --- |
+      | `01` | sampled — record and export |
+      | `00` | not sampled — do not export |
+
+      #### How it relates
+
+      - The **parent-based sampler** is the implementation that respects it.
+  - term: Context propagation
+    short: Carrying the trace context across process, thread and transport boundaries.
+    see: [ Trace context, Propagator, Span link ]
+    detail: |-
+      Two directions: inject the context into an outgoing carrier (HTTP headers, message properties, gRPC metadata) and extract it from an incoming one. Auto-instrumentation does both for the common clients and servers.
+
+      It breaks in predictable places. A proxy with a header allow-list, a hand-rolled HTTP client, work handed to a thread pool or a fire-and-forget `Task`, and any queue where nobody thought about message headers. The failure is silent, which is why it needs an explicit test.
+
+      #### Where it breaks
+
+      | Boundary | Watch for |
+      | --- | --- |
+      | HTTP via a proxy | header allow-lists stripping `traceparent` |
+      | Message queues | no header injection on publish |
+      | Thread pools, `Task.Run` | ambient context not flowing |
+      | Custom transports | nothing injects at all |
+      | Batch jobs | one trace for the batch, or one per item? |
+
+      #### How it relates
+
+      - A **propagator** is the component that performs the inject and extract.
+  - term: Propagator
+    short: The pluggable component that reads and writes trace context in a carrier.
+    see: [ Context propagation, traceparent, Baggage ]
+    detail: |-
+      OpenTelemetry's default is W3C `tracecontext` plus `baggage`. During a migration you can configure several — for example W3C plus B3 — so the service understands traces started by older systems and emits the standard format onward.
+
+      Configuring this consistently across every service is the thing to settle once. A service that only speaks B3 talking to one that only speaks W3C produces exactly the broken traces from the first animation.
+
+      ```bash
+      OTEL_PROPAGATORS=tracecontext,baggage,b3multi
+      ```
+
+      #### Common formats
+
+      | Format | Origin |
+      | --- | --- |
+      | `tracecontext` | W3C — the default |
+      | `baggage` | W3C — user data |
+      | `b3` / `b3multi` | Zipkin |
+      | `jaeger` | Jaeger's `uber-trace-id` |
+
+      #### How it relates
+
+      - It is the mechanism of **context propagation**, and the setting to align across the estate first.
+  - term: Span kind
+    short: Whether a span is a server, client, producer, consumer or internal operation.
+    see: [ Span, Span link, Context propagation ]
+    detail: |-
+      Kind tells the backend how spans relate across process boundaries. A `CLIENT` span in one service and the `SERVER` span it caused in another are a matched pair, which is how latency attributable to the network is computed.
+
+      `PRODUCER` and `CONSUMER` mark asynchronous messaging, where the consumer may start long after the producer finished — so the relationship is a link rather than a parent that waits.
+
+      #### Kinds
+
+      | Kind | Use |
+      | --- | --- |
+      | `SERVER` | handling an inbound request |
+      | `CLIENT` | making an outbound call |
+      | `PRODUCER` | publishing a message |
+      | `CONSUMER` | processing a message |
+      | `INTERNAL` | work inside one process |
+
+      #### How it relates
+
+      - Producer and consumer spans are usually joined by a **span link** rather than a parent-child edge.
+  - term: Span link
+    short: A reference to another span that is causally related but not a parent — for async work and batches.
+    see: [ Span kind, Context propagation, Trace ]
+    detail: |-
+      Parent-child means "I waited for this". A link means "this is related" without the timing implication, which is the honest model for messaging: the producer did not wait, and a consumer may process the message minutes later.
+
+      Links also handle the batch case. A worker that processes a hundred messages in one span cannot have a hundred parents, but it can carry a hundred links back to the producing spans.
+
+      #### When to link
+
+      | Situation | Relationship |
+      | --- | --- |
+      | HTTP call, waiting for the response | parent-child |
+      | Publish then consume later | link |
+      | Batch of N messages in one span | N links |
+      | Retry of an earlier attempt | link to the original |
+
+      #### How it relates
+
+      - It is what keeps asynchronous work connected to the request that caused it.
+  - term: Span attributes
+    short: Typed key-value pairs on a span, named according to the semantic conventions.
+    see: [ Semantic conventions, Cardinality, Span events ]
+    detail: |-
+      Attributes are what make a trace searchable: `http.route`, `db.system`, `messaging.destination.name`, plus your own domain keys like `tenant.id` or `order.id`. A trace without attributes shows you where time went; a trace with them tells you which requests are affected.
+
+      Two rules. Use the standard names where one exists, so backends can build their views automatically. And never put a secret or a full payload in an attribute — spans are exported to a third-party system and usually readable by the whole engineering team.
+
+      #### Good and bad attributes
+
+      | Attribute | Verdict |
+      | --- | --- |
+      | `http.route = /orders/{id}` | good — bounded |
+      | `tenant.id = acme` | good — high value |
+      | `http.url` with a token in the query | never |
+      | `request.body` | never |
+      | `user.email` | only with a deliberate decision |
+
+      #### How it relates
+
+      - **Semantic conventions** define the standard names; **cardinality** limits what you should add.
+  - term: Semantic conventions
+    short: The standard attribute names that make traces portable and backend views work automatically.
+    see: [ Span attributes, OTLP, Resource attributes ]
+    detail: |-
+      OpenTelemetry defines names for HTTP, databases, messaging, RPC, cloud and more. Following them means a backend recognises your spans without configuration — an HTTP view, a database view and a service map all come for free.
+
+      The conventions have gone through breaking renames (`http.status_code` to `http.response.status_code`, `net.peer.name` to `server.address`). Pin the version you target and migrate deliberately; backends generally accept both for a while.
+
+      #### Frequently used
+
+      | Attribute | Example |
+      | --- | --- |
+      | `http.request.method` | `GET` |
+      | `http.route` | `/orders/{id}` |
+      | `http.response.status_code` | `500` |
+      | `db.system.name` | `postgresql` |
+      | `db.query.text` | the statement, parameterised |
+      | `messaging.destination.name` | `orders` |
+
+      #### How it relates
+
+      - They are what let a backend build views without you configuring anything per service.
+  - term: Resource attributes
+    short: Attributes describing the emitting process — service name, version, instance, environment.
+    see: [ Semantic conventions, Collector, Span attributes ]
+    detail: |-
+      Set once per process rather than per span. `service.name` is the one that is genuinely required: without it spans arrive as `unknown_service` and are effectively unattributable.
+
+      Add `service.version` and `deployment.environment.name` too — they turn "is this slow?" into "is this slower since the release?", which is usually the actual question.
+
+      ```bash
+      OTEL_SERVICE_NAME=orders
+      OTEL_RESOURCE_ATTRIBUTES=service.version=2.4.1,deployment.environment.name=prod
+      ```
+
+      #### Essentials
+
+      | Attribute | Why |
+      | --- | --- |
+      | `service.name` | required; identifies the service |
+      | `service.version` | correlate regressions with releases |
+      | `deployment.environment.name` | keep prod and staging apart |
+      | `service.instance.id` | find the one bad pod |
+
+      #### How it relates
+
+      - The **collector** can add or override these centrally, which is the easiest way to enforce them.
+  - term: Span events
+    short: Timestamped points inside a span — structured logs that live where the request was.
+    see: [ Span attributes, Error status, Span ]
+    detail: |-
+      An event marks a moment rather than a duration: a cache miss, a retry, a validation failure, an exception. It has a name, a timestamp and attributes, and appears on the waterfall inside its span.
+
+      The most important one is standardised: recording an exception produces an event with the type, message and stack trace. That puts the error exactly where it happened in the request's timeline, rather than in a log file you then have to correlate.
+
+      #### Event or span?
+
+      | Situation | Use |
+      | --- | --- |
+      | Something took time | a span |
+      | Something happened at a moment | an event |
+      | An exception was thrown | `RecordException` |
+      | A retry attempt began | an event with the attempt number |
+
+      #### How it relates
+
+      - Recording an exception usually accompanies setting the **error status** on the span.
+  - term: Error status
+    short: The explicit Ok/Error status on a span, which is what sampling rules and alerts actually match on.
+    see: [ Span events, Tail sampling, Span attributes ]
+    detail: |-
+      Status is separate from attributes deliberately. `http.response.status_code = 404` is a fact; whether a 404 is an error depends on the application. The convention is that server spans set `Error` only for 5xx, while a client span may treat 4xx as an error too.
+
+      Set it accurately, because tail sampling policies and alerts key on it. A caught-and-handled exception that still sets `Error` fills your retained traces with non-problems; an unhandled failure that leaves the status `Unset` means the trace you need is dropped.
+
+      #### Values
+
+      | Status | Meaning |
+      | --- | --- |
+      | `Unset` | the default — no claim made |
+      | `Ok` | explicitly successful (rarely needed) |
+      | `Error` | the operation failed |
+
+      #### How it relates
+
+      - It is the primary input to a **tail sampling** policy.
+  - term: Head sampling
+    short: Deciding at the first span whether to record a trace, before anything has happened.
+    see: [ Sampled flag, Parent-based sampler, Tail sampling ]
+    detail: |-
+      Cheap, simple and predictable: a fixed ratio keeps a bounded fraction of traces, the decision propagates in the flags, and unsampled spans are never created, so there is almost no overhead.
+
+      Its weakness is structural. You cannot know a trace is interesting before it runs, so a uniform head sample keeps a random selection — in which errors and slow requests appear in exactly the same proportion as everywhere else, which is to say rarely.
+
+      #### Samplers
+
+      | Sampler | Behaviour |
+      | --- | --- |
+      | `always_on` / `always_off` | everything or nothing |
+      | `traceidratio` | a fixed fraction |
+      | `parentbased_traceidratio` | honour the parent, ratio at the root |
+      | A custom sampler | by route, tenant, or an inbound debug flag |
+
+      #### How it relates
+
+      - **Tail sampling** exists precisely because this decision is taken too early.
+  - term: Parent-based sampler
+    short: Honour the incoming sampled flag; apply a ratio only when starting a new trace.
+    see: [ Head sampling, Sampled flag, Context propagation ]
+    detail: |-
+      The default in OpenTelemetry, and the right one. If each service applied its own ratio independently, a trace would only be complete when every service happened to say yes — vanishingly rare across several hops, and the stored traces would be full of holes.
+
+      So the root decides and everyone downstream follows. Configure the ratio once, at the services that start traces, and leave every other service on the parent-based default.
+
+      ```bash
+      OTEL_TRACES_SAMPLER=parentbased_traceidratio
+      OTEL_TRACES_SAMPLER_ARG=0.05
+      ```
+
+      #### Why it matters
+
+      | Approach | Complete traces |
+      | --- | --- |
+      | Independent 10% per hop, 5 hops | 0.001% |
+      | Parent-based 10% at the root | 10%, all complete |
+
+      #### How it relates
+
+      - It is the mechanism that makes the **sampled flag** meaningful.
+  - term: Tail sampling
+    short: Buffering each trace until it completes, then deciding — so you can keep the errors and the slow ones.
+    see: [ Head sampling, Collector, Error status ]
+    detail: |-
+      Done in the collector. Spans are buffered by trace id for a window — typically 10 to 60 seconds — and when the trace is complete a set of policies decides: keep all errors, keep anything above a latency threshold, keep traces touching certain routes, plus a small random sample of the rest for comparison.
+
+      Two costs. Every span crosses the network before any decision, so bandwidth and collector CPU are unreduced. And all spans of one trace must reach the same collector instance, which means load-balancing by trace id rather than round-robin.
+
+      #### A typical policy set
+
+      | Policy | Keep |
+      | --- | --- |
+      | `status_code = ERROR` | 100% |
+      | `latency > 500 ms` | 100% |
+      | `http.route` in a watch list | 100% |
+      | Everything else | 1% |
+
+      #### How it relates
+
+      - It needs a **collector** in a load-balanced, trace-id-aware deployment.
+  - term: Collector
+    short: A standalone process between your services and the backend that batches, enriches, filters and routes telemetry.
+    see: [ OTLP, Tail sampling, Resource attributes ]
+    detail: |-
+      The piece that makes the pipeline operable. Services export to a local collector over OTLP and are done; the collector handles batching, retries, redaction, attribute enrichment, tail sampling and fan-out to one or more backends.
+
+      Because routing and policy live here rather than in application config, changing backend, adding a second one, or dropping a noisy attribute is a collector change and a restart — no redeploy of fifty services.
+
+      #### Deployment shapes
+
+      | Shape | Use |
+      | --- | --- |
+      | Agent (sidecar or daemonset) | local batching, host enrichment |
+      | Gateway (a central pool) | tail sampling, routing, egress control |
+      | Both | the common production layout |
+
+      #### How it relates
+
+      - It speaks **OTLP** on both sides, which is what keeps the backend a configuration choice.
+  - term: OTLP
+    short: The OpenTelemetry wire protocol for traces, metrics and logs, over gRPC or HTTP.
+    see: [ Collector, Semantic conventions, Resource attributes ]
+    detail: |-
+      One protocol for all three signals, supported natively by essentially every modern backend. Its practical value is decoupling: instrument once with the SDK, export OTLP, and the choice of Jaeger, Tempo, Datadog or anything else becomes an endpoint in configuration.
+
+      gRPC is the default and more efficient; HTTP/protobuf passes through restrictive proxies more easily. Ports 4317 and 4318 respectively.
+
+      ```bash
+      OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+      ```
+
+      #### How it relates
+
+      - It is what makes a **collector** able to sit in the middle without translating formats.
+  - term: Baggage
+    short: User-defined key-values propagated alongside the trace context, for data every service needs.
+    see: [ tracestate, Context propagation, Cardinality ]
+    detail: |-
+      Baggage carries your own data — `tenant.id`, `feature.flag`, `request.priority` — across every hop, so a downstream service can act on something only the edge knew. Note that it is *not* automatically added to spans; you add the keys you want as attributes explicitly.
+
+      Treat it as a shared mutable header with real costs. Every entry is sent on every hop, it crosses trust boundaries unless you strip it at the edge, and anything in it is visible to every service in the path. Keep it to a couple of small keys.
+
+      #### Rules of thumb
+
+      | Guideline | Why |
+      | --- | --- |
+      | Keep it tiny | it is on every request |
+      | No secrets or PII | it leaves your trust boundary |
+      | Strip at the edge | do not accept baggage from clients |
+      | Add to spans explicitly | it is not automatic |
+
+      #### How it relates
+
+      - It is the application half of what **context propagation** carries; `tracestate` is the vendor half.
+  - term: Cardinality
+    short: How many distinct values an attribute can take — the thing that decides your bill.
+    see: [ Span attributes, Semantic conventions, Tail sampling ]
+    detail: |-
+      Traces tolerate high cardinality far better than metrics do, which is their advantage: `order.id` on a span is useful and normal, while the same label on a metric would create a time series per order.
+
+      But limits still exist. A span name containing an id creates an unbounded set of operation names and breaks every aggregated view, which is why the convention is `GET /orders/{id}` as the name and the id as an attribute.
+
+      #### Where it goes
+
+      | Data | Place |
+      | --- | --- |
+      | Order id, user id | a span attribute — fine |
+      | Route template | the span name |
+      | Raw URL with ids | never the span name |
+      | Full request body | nowhere |
+
+      #### How it relates
+
+      - It is the main reason **span attributes** and span names follow different rules.
+  - term: Exemplars
+    short: A pointer from a metric bucket to a trace that landed in it, linking aggregates to examples.
+    see: [ Tail sampling, Trace, Span attributes ]
+    detail: |-
+      Metrics tell you the p99 moved; traces tell you why. An exemplar attaches a trace id to a histogram bucket, so clicking the slow bucket on a latency chart opens an actual slow request.
+
+      It closes the loop between the three signals and is the single best argument for keeping metrics and traces in systems that understand each other. Enable it where supported — Prometheus with OTLP ingestion, and most commercial backends.
+
+      #### The loop
+
+      | Signal | Question it answers |
+      | --- | --- |
+      | Metrics | is something wrong, and since when? |
+      | Traces | which hop, and for whom? |
+      | Logs | what exactly happened there? |
+      | Exemplars | the link from the first to the second |
+
+      #### How it relates
+
+      - Combined with **tail sampling**, it means the trace behind a slow bucket was actually kept.
+commands:
+  heading: Essential code & configuration
+  tocLabel: Setup
+  note: get service.name and propagation right first — everything else is refinement
+  groups:
+    - group: Configuration by environment variable
+      items:
+        - code: |-
+            # the four that matter, before any code change
+            OTEL_SERVICE_NAME=orders
+            OTEL_RESOURCE_ATTRIBUTES=service.version=2.4.1,deployment.environment.name=prod
+            OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+            OTEL_PROPAGATORS=tracecontext,baggage
+
+            # sample at the root only; every other service honours the parent
+            OTEL_TRACES_SAMPLER=parentbased_traceidratio
+            OTEL_TRACES_SAMPLER_ARG=0.05
+          what: "Without `OTEL_SERVICE_NAME` everything arrives as `unknown_service`. It is the single highest-value line here."
+    - group: Wiring it up
+      items:
+        - lang: csharp
+          code: |-
+            builder.Services.AddOpenTelemetry()
+                .ConfigureResource(r => r.AddService("orders", serviceVersion: "2.4.1"))
+                .WithTracing(t => t
+                    .AddAspNetCoreInstrumentation(o =>
+                        o.Filter = ctx => !ctx.Request.Path.StartsWithSegments("/health"))
+                    .AddHttpClientInstrumentation()        // injects traceparent automatically
+                    .AddNpgsql()
+                    .AddOtlpExporter());
+
+            // Activity is .NET's native span type - no OTel-specific API needed in your code
+            using var activity = ActivitySource.StartActivity("orders.reserve_stock");
+            activity?.SetTag("order.id", orderId);
+          what: Filtering health checks removes most of your span volume for free. They are the majority of requests and tell you nothing.
+        - lang: python
+          code: |-
+            # zero-code instrumentation: no import changes, no redeploy of your own code
+            # pip install opentelemetry-distro opentelemetry-exporter-otlp
+            # opentelemetry-bootstrap -a install
+            # opentelemetry-instrument python app.py
+
+            # and manual spans where the domain needs them
+            tracer = trace.get_tracer(__name__)
+
+            with tracer.start_as_current_span("orders.reserve_stock") as span:
+                span.set_attribute("order.id", order_id)
+                span.set_attribute("tenant.id", tenant_id)
+          what: Start with auto-instrumentation everywhere, then add manual spans only where a business step is invisible in the framework ones.
+    - group: Propagation across a queue
+      items:
+        - lang: csharp
+          code: |-
+            // publishing: inject the context into the message headers
+            using var activity = Source.StartActivity("orders publish", ActivityKind.Producer);
+
+            var props = new Dictionary<string, string>();
+            Propagators.DefaultTextMapPropagator.Inject(
+                new PropagationContext(activity.Context, Baggage.Current),
+                props, (c, k, v) => c[k] = v);
+
+            await bus.PublishAsync(msg, headers: props);
+          what: HTTP clients do this for you; queues almost never do. This is the hop most estates are missing.
+        - lang: python
+          code: |-
+            # consuming: extract, then start a CONSUMER span linked to the producer
+            ctx = TraceContextTextMapPropagator().extract(carrier=dict(msg.headers))
+
+            with tracer.start_as_current_span(
+                    "orders process",
+                    context=ctx,
+                    kind=SpanKind.CONSUMER,
+                    links=[Link(trace.get_current_span(ctx).get_span_context())]):
+                handle(msg)
+          what: A link rather than a plain parent is the honest model — the producer did not wait, and the consumer may run minutes later.
+    - group: Errors and events
+      items:
+        - lang: csharp
+          code: |-
+            try
+            {
+                await _psp.ChargeAsync(order, ct);
+            }
+            catch (Exception ex)
+            {
+                activity?.AddEvent(new ActivityEvent("payment.failed",
+                    tags: new ActivityTagsCollection { ["psp.code"] = ex.Code }));
+                activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+                activity?.AddException(ex);               // type, message, stack trace
+                throw;
+            }
+          what: Set the status accurately — tail-sampling policies and alerts key on it, so a wrong status means the trace you need is dropped.
+        - lang: python
+          code: |-
+            # a 404 is not automatically an error: the application decides
+            if response.status_code >= 500:
+                span.set_status(Status(StatusCode.ERROR, "upstream failure"))
+            span.set_attribute("http.response.status_code", response.status_code)
+
+            # never put these on a span - it leaves your trust boundary
+            # span.set_attribute("http.request.header.authorization", token)
+            # span.set_attribute("request.body", body)
+          what: Spans are exported to a third-party system and readable by everyone. Treat them as a public log.
+    - group: Correlating logs with traces
+      items:
+        - lang: csharp
+          code: |-
+            // put the trace id in every log line: unsampled requests still log
+            using (_logger.BeginScope(new Dictionary<string, object>
+            {
+                ["TraceId"] = Activity.Current?.TraceId.ToString() ?? "",
+                ["SpanId"]  = Activity.Current?.SpanId.ToString()  ?? "",
+            }))
+            {
+                _logger.LogInformation("Reserving stock for {OrderId}", orderId);
+            }
+          what: Sample spans, never the trace id in logs. It is what lets you follow a request whose trace was not stored.
+        - lang: python
+          code: |-
+            # structured logs carrying the ids, so the backend can join them to the trace
+            logger.info("reserving stock", extra={
+                "trace_id": format(span.get_span_context().trace_id, "032x"),
+                "span_id":  format(span.get_span_context().span_id,  "016x"),
+                "order_id": order_id,
+            })
+          what: Hex-formatted to the right width, or the backend will not match them against the stored spans.
+    - group: Collector configuration
+      items:
+        - lang: yaml
+          code: |-
+            receivers:
+              otlp: { protocols: { grpc: {}, http: {} } }
+
+            processors:
+              batch: { timeout: 5s, send_batch_size: 1024 }
+              memory_limiter: { check_interval: 1s, limit_percentage: 80 }
+              attributes:                       # redact before anything leaves the cluster
+                actions:
+                  - { key: http.request.header.authorization, action: delete }
+                  - { key: user.email, action: hash }
+
+            exporters:
+              otlp/tempo: { endpoint: tempo:4317 }
+
+            service:
+              pipelines:
+                traces:
+                  receivers:  [ otlp ]
+                  processors: [ memory_limiter, attributes, batch ]
+                  exporters:  [ otlp/tempo ]
+          what: Redaction belongs here, not in fifty services. One change, one restart, and nothing sensitive leaves the cluster.
+        - lang: yaml
+          code: |-
+            processors:
+              tail_sampling:
+                decision_wait: 30s              # must exceed your p99.9 trace duration
+                num_traces: 100000
+                policies:
+                  - { name: errors,  type: status_code, status_code: { status_codes: [ERROR] } }
+                  - { name: slow,    type: latency,     latency: { threshold_ms: 500 } }
+                  - { name: sample,  type: probabilistic, probabilistic: { sampling_percentage: 1 } }
+          what: "`decision_wait` shorter than your slowest traces silently drops exactly the slow ones you built this to catch."
+        - lang: yaml
+          code: |-
+            # scaling tail sampling: all spans of a trace MUST reach the same instance
+            exporters:
+              loadbalancing:
+                routing_key: traceId            # NOT round-robin
+                protocol: { otlp: { tls: { insecure: true } } }
+                resolver: { k8s: { service: otel-gateway.observability } }
+          what: Round-robin splits traces across instances, so each one sees a fragment, judges it boring, and drops it.
+    - group: Verifying it works
+      items:
+        - lang: csharp
+          code: |-
+            // the integration test every estate should have and almost none does
+            [Fact]
+            public async Task Trace_context_survives_every_hop()
+            {
+                var traceId = ActivityTraceId.CreateRandom();
+                await _client.PostAsync("/checkout", body, traceparent: $"00-{traceId}-{spanId}-01");
+
+                var spans = await _exporter.WaitForSpansAsync(expected: 6);
+
+                Assert.All(spans, s => Assert.Equal(traceId, s.TraceId));   // one trace, not two
+                Assert.Contains(spans, s => s.Name == "mailer.send");       // the async hop too
+            }
+          what: Propagation breaks silently, so it needs an assertion. An in-memory exporter makes this a fast unit-style test.
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - Shows where time went across every service in one view, which no log can.
+      - High-cardinality attributes make it possible to ask about one tenant or one order.
+      - Reveals structural problems — N+1 calls, accidental serialisation, retry storms — immediately.
+      - A vendor-neutral standard, so instrumentation survives a change of backend.
+      - Auto-instrumentation covers common frameworks with no code changes.
+      - Exemplars link a metric anomaly straight to an example request.
+  bad:
+    heading: Cons
+    items:
+      - Only as good as its weakest hop; one service that drops the header splits every trace.
+      - Sampling means the specific request you want may not have been recorded.
+      - Span volume is a real cost in network, collector capacity and storage.
+      - Tail sampling needs trace-id-aware routing, which complicates the collector deployment.
+      - Semantic conventions have had breaking renames, so versions must be pinned and migrated.
+      - Attributes leave your trust boundary, so redaction has to be deliberate.
+useCases:
+  - title: A latency regression after a deploy
+    body: The p99 doubles and metrics cannot say why. Filtering traces to the new `service.version` and sorting by duration shows the slow spans are a database call that lost its index, with the statement on the span.
+  - title: An intermittent failure under load
+    body: One request in a thousand fails with no pattern in the logs. Tail sampling retained every errored trace, and they all share one downstream service and one route — invisible in aggregate, obvious in ten traces.
+  - title: Finding an accidental N+1
+    body: A page is slow and nobody knows why. The waterfall shows 340 sequential database spans of 2 ms each inside one handler — the kind of structure that is unreadable in logs and unmistakable in a trace.
+  - title: Tracing through a queue
+    body: An order is confirmed but the email never arrives. Injecting the context into message headers connects the consumer's span to the original request, so the failing hop is visible in the same trace minutes later.
+  - title: A per-tenant performance complaint
+    body: One customer reports slowness nobody else sees. `tenant.id` on every span makes it a filter, and their traces show a data volume that turns a normally cheap query into a scan.
+when:
+  note: two services and a queue is already enough to need it. a monolith probably is not.
+  good:
+    heading: Use it when…
+    items:
+      - A request touches more than one process, including queues and background workers.
+      - You need to answer questions about individual requests, not only aggregates.
+      - Latency problems are structural — fan-out, retries, serialisation — rather than one slow function.
+      - Several teams own parts of one user-facing flow and need a shared view of it.
+      - You already have metrics and logs and keep failing to connect them.
+  bad:
+    heading: It is not the right tool when…
+    items:
+      - It is a single process with no network calls. Use **a profiler**.
+      - You need exact counts or rates for billing or SLOs. Use **metrics**; traces are sampled.
+      - The question is about one function's CPU time. Use **continuous profiling**.
+      - You want full-text search over event detail. Use **structured logs**, linked by trace id.
+      - There is no budget to run a collector or a backend. Use **structured logs with a correlation id** first.
+gotchas:
+  items:
+    - mistake: A hop that does not propagate the header
+      why: The next service sees no context, starts a new trace, and both halves look like valid traces. Nothing errors, so you discover it during an incident when the waterfall ends too early.
+      fix: standardise `OTEL_PROPAGATORS`, check proxy header allow-lists include `traceparent`, and add an integration test asserting the trace id is unchanged end to end.
+    - mistake: Sampling independently in each service
+      why: With a 10% ratio per service and five hops, complete traces are one in a hundred thousand, and most stored traces have holes where a service decided not to record.
+      fix: use a parent-based sampler everywhere and set the ratio only at the services that start traces. The sampled flag then keeps every trace whole.
+    - mistake: Putting identifiers in the span name
+      why: "`GET /orders/991` creates a distinct operation name per order, so every aggregated view breaks and the backend's cardinality limits are hit quickly."
+      fix: name spans with the route template and put the id in an attribute. That is exactly what `http.route` and `order.id` are for.
+    - mistake: "`decision_wait` shorter than your slowest traces"
+      why: Tail sampling evaluates when the window closes. A 5-second window and a 20-second trace means the decision is made on a fragment, so the slow traces you built this for are dropped.
+      fix: set `decision_wait` above your p99.9 trace duration and watch the collector's dropped-spans metric. Thirty seconds is a reasonable starting point.
+    - mistake: Round-robin load balancing in front of tail sampling
+      why: Spans of one trace land on different collector instances, each sees a fragment, each judges it uninteresting, and the trace is dropped by all of them.
+      fix: "use the load-balancing exporter with `routing_key: traceId`, so every span of a trace reaches the same gateway instance."
+    - mistake: Putting secrets or payloads in attributes
+      why: Spans are exported to a third-party system and are usually readable by everyone in engineering. An authorization header or a request body on a span is a data leak with a nice UI.
+      fix: redact in the collector with attribute processors, and treat span attributes as a public log in code review.
+    - mistake: Tracing health checks and static assets
+      why: They are often the majority of requests and tell you nothing, so they dominate span volume, dominate the bill, and crowd out the traces you want.
+      fix: filter them in the instrumentation options, or drop them with a filter processor in the collector.
+    - mistake: Instrumenting everything manually
+      why: Hand-written spans around every method produce unreadable waterfalls, significant overhead, and code that is mostly telemetry — and they still miss the framework-level detail.
+      fix: start with auto-instrumentation, which covers HTTP, database and messaging clients, and add manual spans only for business steps the framework cannot see.
+alternatives:
+  columns:
+    - Tool
+    - Best for
+    - Complexity
+    - Cost / license
+    - Key difference vs distributed tracing
+  rows:
+    - self: true
+      cells:
+        - "**OpenTelemetry tracing**"
+        - cross-service request analysis
+        - Medium
+        - Apache 2.0; backend costs vary
+        - —
+    - cells:
+        - "**Structured logs with a correlation id**"
+        - small estates, a first step
+        - Low
+        - storage only
+        - No timing tree or parent-child structure; you reconstruct it by hand
+    - cells:
+        - "**Metrics (Prometheus)**"
+        - alerting, SLOs, trends
+        - Low
+        - free
+        - Aggregates with no path back to an individual request
+    - cells:
+        - "**Continuous profiling**"
+        - CPU and memory inside a process
+        - Medium
+        - free, or managed
+        - Answers "which function", not "which service"
+    - cells:
+        - "**Service mesh telemetry**"
+        - traffic between services, no code change
+        - Medium
+        - free, plus proxy overhead
+        - Edges between services only; nothing about what happens inside one
+    - cells:
+        - "**eBPF auto-instrumentation**"
+        - zero-code visibility
+        - Medium
+        - free
+        - No code changes at all, but no business attributes either
+    - cells:
+        - "**Vendor APM agents**"
+        - fastest path to a working view
+        - Low
+        - per-host or per-GB licensing
+        - More out of the box, with instrumentation tied to that vendor
+  notes:
+    - "**Pick structured logs with a correlation id** if you have two services and no budget — and plan to outgrow it."
+    - "**Pick metrics** for anything you alert on; sampled traces cannot give you exact rates."
+    - "**Pick a service mesh or eBPF** when you cannot change the code, accepting that business attributes will be missing."
+    - "**Pick a vendor APM** for speed, but emit OTLP so the instrumentation outlives the contract."
+    - "**Pick profiling** when the trace has already told you which service, and you need to know which function."
+resources:
+  - url: https://www.w3.org/TR/trace-context/
+    title: W3C Trace Context
+    why: the specification for `traceparent` and `tracestate` — short, readable, and the thing everything else implements.
+  - url: https://opentelemetry.io/docs/
+    title: OpenTelemetry documentation
+    why: SDK setup per language, the collector, and the semantic conventions in one place.
+  - url: https://opentelemetry.io/docs/specs/semconv/
+    title: OpenTelemetry semantic conventions
+    why: the standard attribute names, which is what makes backend views work without configuration.
+  - url: https://opentelemetry.io/docs/collector/configuration/
+    title: OpenTelemetry Collector — configuration
+    why: receivers, processors and exporters, including tail sampling and the load-balancing exporter.
+  - url: https://research.google/pubs/pub36356/
+    title: Dapper — a large-scale distributed systems tracing infrastructure
+    why: the 2010 Google paper that defined the model everything on this page descends from.
+  - url: https://www.honeycomb.io/blog/observability-whiteboard-sampling
+    title: Honeycomb — sampling strategies
+    why: a practical treatment of head versus tail sampling and how to pick rates that keep traces useful.

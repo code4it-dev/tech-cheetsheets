@@ -1,0 +1,812 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Wide-column database · Tech cheatsheets</title>
+<meta name="description" content="Wide-column database cheatsheet: partition and clustering keys, the token ring, LSM-tree storage, query-first modelling, compaction, tombstones and when Cassandra-style stores are the wrong answer.">
+<meta name="aliases" content="Wide-column database, wide column, column-family database, Cassandra, Apache Cassandra, ScyllaDB, HBase, Bigtable, partition key, clustering key, SSTable, LSM tree, compaction, token ring">
+<meta name="related" content="eventual-consistency, key-value-document-database, hot-partitions, database-performance, kafka">
+<meta name="keywords" content="wide-column, cassandra, scylladb, hbase, bigtable, nosql, lsm tree, partition key, time series, distributed database">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&family=Kalam:wght@400;700&family=Work+Sans:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="../assets/notebook.css?v=94ab1103">
+<script src="../assets/site.js?v=ebce4bd2" defer></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.js" defer></script>
+</head>
+<body data-root="..">
+<div class="layout">
+  <nav class="toc" aria-label="Sections">
+    <a href="#overview">Overview</a>
+    <a href="#architecture">Architecture</a>
+    <a href="#how-it-works">How it works</a>
+    <a href="#concepts">Key concepts</a>
+    <a href="#commands">CQL</a>
+    <a href="#pros-cons">Pros &amp; cons</a>
+    <a href="#use-cases">Use cases</a>
+    <a href="#when">When to use</a>
+    <a href="#gotchas">Gotchas</a>
+    <a href="#alternatives">Alternatives</a>
+    <a href="#resources">Resources</a>
+    <a href="#related">Related</a>
+  </nav>
+
+  <main>
+    <header class="hero" id="overview">
+      <h1>Wide-column database</h1>
+      <p class="tagline">A distributed hash map whose values are sorted maps. Everything else follows from that.</p>
+      <span class="meta">As of Dec 2026 · Apache Cassandra 5.0 · ScyllaDB · HBase · Google Cloud Bigtable</span>
+      <p>A wide-column store is what you reach for when one machine can no longer hold the writes. Cassandra, ScyllaDB, HBase and Bigtable all take the same bet: give up joins, ad-hoc queries and cross-row transactions, and in return get linear write scaling across hundreds of nodes with no single point of failure.</p>
+      <p>The data model is two levels deep. A <b>partition key</b> is hashed to decide which nodes hold the data; inside that partition, rows are stored sorted by a <b>clustering key</b>. Reading one partition is a single sequential disk read of adjacent rows, which is why these stores are extraordinarily good at "the last N things for this id" and extraordinarily bad at everything else.</p>
+      <p>The name comes from the second level: rows in one partition need not share the same columns, so a partition can be very wide and very sparse. In practice the modern CQL model looks like tables, and the distinctive part is not the columns at all — it is that <b>you design a table per query</b>, store the same fact several times, and accept that there is no way to ask a question you did not plan for.</p>
+      <p class="meta">Bigtable and HBase are range-partitioned rather than hash-partitioned, so they keep keys sorted globally and support range scans across partitions. Cassandra and ScyllaDB hash the partition key, which spreads load better and removes range scans entirely. Most of this page applies to both; where it does not, the text says so.</p>
+    </header>
+
+    <section id="architecture">
+      <h2>Architecture / mental model</h2>
+      <div class="diagram">
+        <svg viewBox="0 0 800 376" role="img" aria-label="The wide-column row model on the left and the token ring with replication on the right">
+          <defs>
+            <marker id="wc-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+          </defs>
+          <text x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">a distributed hash map whose values are sorted maps &mdash; that is the whole data model</text>
+
+          <rect x="20" y="36" width="420" height="208" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="230" y="58" font-size="12" text-anchor="middle" fill="#23362e" font-weight="700">the row model</text>
+
+          <rect x="40" y="70" width="110" height="156" rx="6" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+          <text x="95" y="90" font-size="10" text-anchor="middle" fill="#23362e" font-weight="700">partition key</text>
+          <text x="95" y="110" font-size="9.5" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">sensor_id</text>
+          <text x="95" y="132" font-size="9" text-anchor="middle" fill="#5f6f66">decides WHICH</text>
+          <text x="95" y="146" font-size="9" text-anchor="middle" fill="#5f6f66">node holds the data</text>
+          <text x="95" y="172" font-size="9.5" text-anchor="middle" fill="#2f6b3f">hashed to a token</text>
+          <text x="95" y="194" font-size="9" text-anchor="middle" fill="#c53b3b">every read must</text>
+          <text x="95" y="208" font-size="9" text-anchor="middle" fill="#c53b3b">supply it</text>
+
+          <rect x="164" y="70" width="256" height="156" rx="6" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="292" y="90" font-size="10" text-anchor="middle" fill="#23362e" font-weight="700">one partition = rows sorted on disk</text>
+          <text x="292" y="108" font-size="9" text-anchor="middle" fill="#5f6f66">clustering key: reading_ts DESC</text>
+
+          <rect x="178" y="118" width="228" height="24" rx="4" fill="#fbfcf8" stroke="#d5dccf"/>
+          <text x="188" y="134" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">10:04:02 &rarr; temp 21.4 &middot; hum 44 &middot; batt 97</text>
+          <rect x="178" y="146" width="228" height="24" rx="4" fill="#fbfcf8" stroke="#d5dccf"/>
+          <text x="188" y="162" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">10:04:01 &rarr; temp 21.4 &middot; hum 44</text>
+          <rect x="178" y="174" width="228" height="24" rx="4" fill="#fbfcf8" stroke="#d5dccf"/>
+          <text x="188" y="190" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">10:04:00 &rarr; temp 21.3 &middot; co2 480</text>
+          <text x="292" y="216" font-size="9" text-anchor="middle" fill="#5f6f66">rows in one partition need not share columns &mdash; hence &ldquo;wide&rdquo;</text>
+
+          <rect x="460" y="36" width="320" height="208" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="620" y="58" font-size="12" text-anchor="middle" fill="#23362e" font-weight="700">the token ring</text>
+
+          <circle cx="620" cy="150" r="66" fill="none" stroke="#a9b5a6" stroke-width="2" stroke-dasharray="4 4"/>
+          <circle cx="620" cy="84" r="17" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+          <text x="620" y="88" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">n1</text>
+          <circle cx="677" cy="117" r="17" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+          <text x="677" y="121" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">n2</text>
+          <circle cx="677" cy="183" r="17" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+          <text x="677" y="187" font-size="9" text-anchor="middle" fill="#23362e" font-weight="700">n3</text>
+          <circle cx="620" cy="216" r="17" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="620" y="220" font-size="9" text-anchor="middle" fill="#5f6f66" font-weight="700">n4</text>
+          <circle cx="563" cy="183" r="17" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="563" y="187" font-size="9" text-anchor="middle" fill="#5f6f66" font-weight="700">n5</text>
+          <circle cx="563" cy="117" r="17" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+          <text x="563" y="121" font-size="9" text-anchor="middle" fill="#5f6f66" font-weight="700">n6</text>
+
+          <text x="620" y="148" font-size="9.5" text-anchor="middle" fill="#23362e" font-weight="700">murmur3(sensor_id)</text>
+          <text x="620" y="164" font-size="9" text-anchor="middle" fill="#5f6f66">&rarr; token &rarr; n1</text>
+          <line x1="620" y1="130" x2="620" y2="106" stroke="#2f6b3f" stroke-width="1.5" marker-end="url(#wc-arr)"/>
+
+          <text x="476" y="236" font-size="9" fill="#5f6f66">RF = 3: the owner plus the next two nodes clockwise. No leader, no router, every node can coordinate.</text>
+
+          <rect x="20" y="258" width="760" height="62" rx="8" fill="#fbf3c4" stroke="#d9c25a" stroke-width="2"/>
+          <text x="400" y="280" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">and underneath, an LSM tree: writes never seek</text>
+          <text x="400" y="300" font-size="10" text-anchor="middle" fill="#5f6f66">commitlog append &rarr; in-memory memtable &rarr; flushed to an immutable SSTable &rarr; merged by compaction</text>
+          <text x="400" y="314" font-size="9" text-anchor="middle" fill="#5f6f66">that is why writes are cheap, reads touch several files, and deletes are writes too</text>
+
+          <text class="hand" x="20" y="344" font-size="16" fill="#c53b3b">you design the table for the query, not the query for the table</text>
+          <text x="20" y="366" font-size="10.5" fill="#5f6f66">There are no joins and no ad-hoc filters. Every access path you want is a table you wrote on purpose, and the same fact is stored several times.</text>
+        </svg>
+      </div>
+      <p class="caption">Partition key picks the node, clustering key orders the rows inside it, and an LSM tree makes the writes cheap.</p>
+    </section>
+
+    <section id="how-it-works">
+      <h2>How it works</h2>
+      <p>The first animation follows one <code>INSERT</code> from the client to disk. The second is the modelling discipline that the storage engine forces on you — and what happens when you ignore it.</p>
+      <span class="note" style="margin:-6px 0 14px">one partition = one sequential read. everything good here comes from that sentence</span>
+      <div class="anim" id="anim-write">
+        <h3>1 · One INSERT, from the client to an SSTable</h3>
+        <div class="stage">
+          <svg viewBox="0 0 800 330" role="img" aria-label="A write routed by token to three replicas, appended to the commitlog and memtable, flushed to an SSTable and later compacted">
+            <defs>
+              <marker id="ww-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+            </defs>
+            <text id="ww-phase" x="400" y="20" font-size="12" text-anchor="middle" fill="#5f6f66">INSERT INTO readings (sensor_id, reading_ts, temp) VALUES ('s-77', '10:04:02', 21.4)</text>
+
+            <rect id="ww-cli" x="20" y="48" width="130" height="74" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="85" y="70" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">client</text>
+            <text id="ww-clit" x="85" y="92" font-size="9.5" text-anchor="middle" fill="#5f6f66">CL = QUORUM</text>
+            <text id="ww-clit2" x="85" y="110" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="ww-coord" x="178" y="48" width="160" height="74" rx="8" fill="#e3eedc" stroke="#2f6b3f" stroke-width="1.5"/>
+            <text x="258" y="70" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">coordinator (n6)</text>
+            <text id="ww-ct" x="258" y="92" font-size="9.5" text-anchor="middle" fill="#5f6f66">any node will do</text>
+            <text id="ww-ct2" x="258" y="110" font-size="9.5" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+
+            <rect id="ww-r1" x="366" y="40" width="190" height="30" rx="6" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="378" y="59" font-size="9.5" fill="#23362e" font-weight="700">replica n1</text>
+            <text id="ww-r1t" x="546" y="59" font-size="9.5" text-anchor="end" fill="#5f6f66">idle</text>
+
+            <rect id="ww-r2" x="366" y="78" width="190" height="30" rx="6" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="378" y="97" font-size="9.5" fill="#23362e" font-weight="700">replica n2</text>
+            <text id="ww-r2t" x="546" y="97" font-size="9.5" text-anchor="end" fill="#5f6f66">idle</text>
+
+            <rect id="ww-r3" x="366" y="116" width="190" height="30" rx="6" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="378" y="135" font-size="9.5" fill="#23362e" font-weight="700">replica n3</text>
+            <text id="ww-r3t" x="546" y="135" font-size="9.5" text-anchor="end" fill="#5f6f66">idle</text>
+
+            <rect id="ww-node" x="580" y="40" width="200" height="106" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="680" y="58" font-size="10" text-anchor="middle" fill="#23362e" font-weight="700">inside replica n1</text>
+            <rect id="ww-log" x="592" y="66" width="176" height="24" rx="4" fill="#fbfcf8" stroke="#d5dccf"/>
+            <text id="ww-logt" x="680" y="82" font-size="9" text-anchor="middle" fill="#5f6f66">commitlog &#8212; empty</text>
+            <rect id="ww-mem" x="592" y="96" width="176" height="24" rx="4" fill="#fbfcf8" stroke="#d5dccf"/>
+            <text id="ww-memt" x="680" y="112" font-size="9" text-anchor="middle" fill="#5f6f66">memtable &#8212; 0 rows</text>
+            <text id="ww-nodet" x="680" y="138" font-size="9" text-anchor="middle" fill="#5f6f66">no seek, no read-before-write</text>
+
+            <rect id="ww-disk" x="20" y="166" width="760" height="86" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text x="400" y="184" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">on disk: immutable SSTables</text>
+            <text id="ww-costt" x="400" y="248" font-size="9.5" text-anchor="middle" fill="#5f6f66">read cost: whatever the memtable and these files add up to</text>
+            <rect id="ww-s1" x="48" y="198" width="150" height="38" rx="5" fill="#e8ece2" stroke="#a9b5a6"/>
+            <text id="ww-s1t" x="123" y="222" font-size="9.5" text-anchor="middle" fill="#5f6f66">SSTable-1 &#183; 10:00&#8211;10:02</text>
+            <rect id="ww-s2" x="216" y="198" width="150" height="38" rx="5" fill="#e8ece2" stroke="#a9b5a6"/>
+            <text id="ww-s2t" x="291" y="222" font-size="9.5" text-anchor="middle" fill="#5f6f66">SSTable-2 &#183; 10:02&#8211;10:04</text>
+            <rect id="ww-s3" x="384" y="198" width="150" height="38" rx="5" fill="#fbfcf8" stroke="#d5dccf" stroke-dasharray="4 3"/>
+            <text id="ww-s3t" x="459" y="222" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#8212;</text>
+            <rect id="ww-s4" x="552" y="198" width="204" height="38" rx="5" fill="#fbfcf8" stroke="#d5dccf" stroke-dasharray="4 3"/>
+            <text id="ww-s4t" x="654" y="222" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#8212;</text>
+
+            <rect id="ww-verd" x="20" y="268" width="760" height="44" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="ww-v" x="400" y="294" font-size="12.5" text-anchor="middle" fill="#23362e" font-weight="700">nothing written yet</text>
+          </svg>
+        </div>
+        <div class="controls"></div>
+        <div class="narration"></div>
+      </div>
+      <div class="anim" id="anim-model">
+        <h3>2 · Query-first modelling, and the query you forgot</h3>
+        <div class="stage">
+          <svg viewBox="0 0 800 342" role="img" aria-label="The same facts stored in two tables so that two different queries each read one partition, and a third query that has no table to serve it">
+            <defs>
+              <marker id="wm-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6f66"/></marker>
+            </defs>
+            <text id="wm-phase" x="400" y="20" font-size="12.5" text-anchor="middle" fill="#5f6f66">two questions about the same orders, and no joins to answer them with</text>
+
+            <rect id="wm-q" x="20" y="40" width="760" height="46" rx="8" fill="#fbf3c4" stroke="#d9c25a" stroke-width="2"/>
+            <text id="wm-qt" x="400" y="60" font-size="11.5" text-anchor="middle" fill="#23362e" font-weight="700">the query we must serve</text>
+            <text id="wm-qt2" x="400" y="78" font-size="10" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&#8212;</text>
+
+            <rect id="wm-t1" x="20" y="102" width="372" height="130" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="wm-t1n" x="206" y="124" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">table A</text>
+            <text id="wm-t1k" x="206" y="144" font-size="9.5" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&#8212;</text>
+            <rect id="wm-t1b" x="40" y="156" width="332" height="62" rx="5" fill="#fbfcf8" stroke="#d5dccf"/>
+            <text id="wm-t1r1" x="54" y="174" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+            <text id="wm-t1r2" x="54" y="190" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+            <text id="wm-t1r3" x="54" y="206" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+
+            <rect id="wm-t2" x="408" y="102" width="372" height="130" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="wm-t2n" x="594" y="124" font-size="11" text-anchor="middle" fill="#23362e" font-weight="700">table B</text>
+            <text id="wm-t2k" x="594" y="144" font-size="9.5" text-anchor="middle" fill="#5f6f66" font-family="Fira Code, monospace">&#8212;</text>
+            <rect id="wm-t2b" x="428" y="156" width="332" height="62" rx="5" fill="#fbfcf8" stroke="#d5dccf"/>
+            <text id="wm-t2r1" x="442" y="174" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+            <text id="wm-t2r2" x="442" y="190" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+            <text id="wm-t2r3" x="442" y="206" font-size="9" fill="#5f6f66" font-family="Fira Code, monospace">&#160;</text>
+
+            <rect id="wm-cost" x="20" y="248" width="760" height="40" rx="8" fill="#fbfcf8" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="wm-costt" x="400" y="266" font-size="10.5" text-anchor="middle" fill="#5f6f66">cost of the read: &#8212;</text>
+            <text id="wm-costt2" x="400" y="282" font-size="9.5" text-anchor="middle" fill="#5f6f66">&#160;</text>
+
+            <rect id="wm-verd" x="20" y="298" width="760" height="40" rx="8" fill="#e8ece2" stroke="#a9b5a6" stroke-width="1.5"/>
+            <text id="wm-v" x="400" y="323" font-size="12.5" text-anchor="middle" fill="#23362e" font-weight="700">start from the query, always</text>
+          </svg>
+        </div>
+        <div class="controls"></div>
+        <div class="narration"></div>
+      </div>
+    </section>
+
+    <section id="concepts">
+      <h2>Key concepts</h2>
+      <div class="terms">
+        <div class="term"><b>Partition key</b><span>The part of the primary key that is hashed to decide which nodes store the data.</span><template class="term-detail" data-see="Clustering key, Token ring, Partition size">
+        <p>The single most consequential decision in the schema. The partition key is hashed to a token, the token picks the owning node, and that is the entire routing mechanism — there is no index to consult and no coordinator that knows where anything lives.</p>
+        <p>Two consequences follow. Every read must supply the full partition key, or the coordinator has to ask every node. And every row with the same partition key lives on the same replicas, so a key with far more traffic than the others concentrates that traffic onto three machines.</p>
+        <h4>Choosing one</h4>
+        <table><tr><th>Candidate</th><th>Verdict</th></tr>
+        <tr><td><code>user_id</code> for user data</td><td>good, if users are of similar size</td></tr>
+        <tr><td><code>day</code> for an event log</td><td>bad — one partition takes all of today's writes</td></tr>
+        <tr><td><code>(day, hour)</code> or <code>(user_id, day)</code></td><td>better — a composite that spreads load</td></tr>
+        <tr><td>A boolean or a country code</td><td>terrible — a handful of enormous partitions</td></tr></table>
+        <pre class="language-sql"><code class="language-sql">PRIMARY KEY ((sensor_id, day), reading_ts)
+--          └── partition key ──┘  └ clustering ┘</code></pre><h4>How it relates</h4>
+        <ul>
+        <li>Picking one with skewed traffic is exactly how hot partitions happen; the <b>clustering key</b> orders rows within whatever you choose.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Clustering key</b><span>The columns that sort rows inside a partition, and the only free ordering you get.</span><template class="term-detail" data-see="Partition key, Query-first modelling, Partition size">
+        <p>Rows within a partition are stored physically sorted by the clustering columns, in the order declared. That means <code>ORDER BY</code> on those columns costs nothing, a range over them is a contiguous read, and any other ordering is impossible without a different table.</p>
+        <p>Declaring <code>WITH CLUSTERING ORDER BY (reading_ts DESC)</code> stores newest first, so "the last 20 readings" is a read of the first 20 rows — no sort, no scan backwards.</p>
+        <h4>What the clustering key buys</h4>
+        <table><tr><th>Query</th><th>Supported?</th></tr>
+        <tr><td><code>WHERE pk = ? AND ts &gt; ?</code></td><td>yes — a range read</td></tr>
+        <tr><td><code>WHERE pk = ? ORDER BY ts DESC</code></td><td>yes, if declared that way</td></tr>
+        <tr><td><code>WHERE pk = ? AND temp &gt; 20</code></td><td>no — <code>temp</code> is not a clustering column</td></tr>
+        <tr><td><code>WHERE ts &gt; ?</code> without the pk</td><td>no — no partition to look in</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Together with the <b>partition key</b> it forms the primary key; everything the table can answer is determined by those two.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Token ring</b><span>The hash space arranged as a ring, with each node owning ranges of it — consistent hashing in practice.</span><template class="term-detail" data-see="Partition key, Replication factor, Virtual nodes">
+        <p>Hash the partition key with murmur3 to get a 64-bit token, and look up which node owns that point on the ring. Replicas are the next N−1 nodes clockwise. Because ownership is derived from the hash rather than stored in a catalogue, every node can route any request and no component is special.</p>
+        <p>Adding a node takes over part of the ring from its neighbours, so only that fraction of the data moves — the property that makes scaling out routine rather than a migration.</p>
+        <h4>Ring facts</h4>
+        <table><tr><th>Property</th><th>Value</th></tr>
+        <tr><td>Hash function</td><td>murmur3, 64-bit</td></tr>
+        <tr><td>Token range</td><td>−2⁶³ to 2⁶³−1</td></tr>
+        <tr><td>Virtual nodes per node</td><td>8–16 (modern default)</td></tr>
+        <tr><td>Data moved when adding a node</td><td>roughly 1/N of the total</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li><b>Virtual nodes</b> split each physical node's ownership into many small ranges so the ring stays balanced.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Virtual nodes</b><span>Each physical node owns many small token ranges instead of one large one, keeping the ring balanced.</span><template class="term-detail" data-see="Token ring, Replication factor, Repair">
+        <p>With one token per node, a cluster of five machines has five arbitrary ring segments, and they are never the same size. With 16 vnodes each, the law of large numbers smooths ownership out, and a failed node's work is picked up by many peers rather than by its single neighbour.</p>
+        <p>The cost is repair and streaming: more ranges means more work to compare and more connections during a rebuild. Early Cassandra defaulted to 256 vnodes and repairs became painful; the modern default is 16 or fewer with a token allocation algorithm that keeps balance anyway.</p>
+        <h4>Settings</h4>
+        <table><tr><th><code>num_tokens</code></th><th>Trade-off</th></tr>
+        <tr><td>1</td><td>perfect streaming, poor balance</td></tr>
+        <tr><td>8–16</td><td>the modern default</td></tr>
+        <tr><td>256</td><td>balanced, but slow repairs</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>They make the <b>token ring</b> balanced without manual token assignment.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Replication factor</b><span>How many copies of each partition exist, set per keyspace and per datacentre.</span><template class="term-detail" data-see="Token ring, Consistency level, Repair">
+        <p>RF is a property of the keyspace, not of the cluster, and it is specified per datacentre with <code>NetworkTopologyStrategy</code>. RF 3 in each of two regions means six copies in total and lets each region satisfy <code>LOCAL_QUORUM</code> without crossing the ocean.</p>
+        <p>RF and consistency level are different dials and are constantly confused. RF decides how many copies exist; the consistency level decides how many must answer a given request.</p>
+        <h4>Typical choices</h4>
+        <table><tr><th>Setting</th><th>Use</th></tr>
+        <tr><td>RF 1</td><td>dev only — one node down loses data</td></tr>
+        <tr><td>RF 3</td><td>the standard production value</td></tr>
+        <tr><td>RF 3 per DC, two DCs</td><td>multi-region, <code>LOCAL_QUORUM</code> reads</td></tr>
+        <tr><td>RF 5</td><td>survives two simultaneous failures</td></tr></table>
+        <pre class="language-sql"><code class="language-sql">CREATE KEYSPACE iot WITH replication =
+  {'class': 'NetworkTopologyStrategy', 'eu-west': 3, 'us-east': 3};</code></pre><h4>How it relates</h4>
+        <ul>
+        <li>RF is the N in the quorum arithmetic; the <b>consistency level</b> is the R and the W.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Consistency level</b><span>How many replicas must answer a particular statement — chosen per request, not per cluster.</span><template class="term-detail" data-see="Replication factor, Lightweight transaction, Repair">
+        <p>Set on each statement: <code>ONE</code> for a view counter, <code>QUORUM</code> where recency matters, <code>LOCAL_QUORUM</code> to keep a multi-region cluster from paying cross-ocean latency on every read. With RF 3, <code>QUORUM</code> reads and <code>QUORUM</code> writes overlap in at least one replica, so a read sees the newest write.</p>
+        <p>The common multi-region mistake is <code>QUORUM</code> rather than <code>LOCAL_QUORUM</code>: the former needs a majority across all datacentres and so pays a cross-region round trip on every single operation.</p>
+        <h4>Levels</h4>
+        <table><tr><th>Level</th><th>Replicas needed (RF 3)</th></tr>
+        <tr><td><code>ONE</code></td><td>1 — fastest, may be stale</td></tr>
+        <tr><td><code>QUORUM</code></td><td>2 of 3, cluster-wide</td></tr>
+        <tr><td><code>LOCAL_QUORUM</code></td><td>2 of 3 in the local DC</td></tr>
+        <tr><td><code>ALL</code></td><td>3 — any failure fails the request</td></tr>
+        <tr><td><code>SERIAL</code></td><td>Paxos, for <code>IF</code> statements</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>This is the tunable-consistency dial that eventual consistency describes in general.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>LSM tree</b><span>The storage engine — buffer writes in memory, flush sorted runs to disk, and merge them in the background.</span><template class="term-detail" data-see="SSTable, Memtable and commitlog, Compaction">
+        <p>A log-structured merge tree inverts the B-tree's trade. A B-tree updates data in place, which means a seek and a read before every write; an LSM tree appends to a log and a sorted memory buffer, then writes whole sorted files sequentially. Writes become near-constant-cost and hugely parallel.</p>
+        <p>The cost shows up as read amplification (a key may be in any of several files) and write amplification (the same row is rewritten each time compaction merges it). Bloom filters fix most of the read cost; compaction strategy decides the rest.</p>
+        <h4>LSM versus B-tree</h4>
+        <table><tr><th></th><th>LSM</th><th>B-tree</th></tr>
+        <tr><td>Write path</td><td>append, sequential</td><td>in-place, random</td></tr>
+        <tr><td>Read path</td><td>merge several files</td><td>one tree descent</td></tr>
+        <tr><td>Write amplification</td><td>compaction</td><td>page splits</td></tr>
+        <tr><td>Best at</td><td>heavy writes</td><td>heavy reads, updates</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li><b>SSTables</b> are its on-disk files; <b>compaction</b> is the background merge that keeps their number down.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Memtable and commitlog</b><span>A write goes to an append-only log for durability and a sorted memory structure for serving, then is acknowledged.</span><template class="term-detail" data-see="LSM tree, SSTable, Compaction">
+        <p>The commitlog is a sequential append shared by all tables on the node — it exists only for crash recovery, and is never read during normal operation. The memtable is a per-table sorted structure in memory that serves reads of recently written data.</p>
+        <p>When the memtable passes a threshold it is flushed to an SSTable and the corresponding commitlog segments can be recycled. A node that crashes replays the commitlog to rebuild memtables, which is why commitlog fsync settings are a durability choice, not a performance knob.</p>
+        <h4>Durability settings</h4>
+        <table><tr><th><code>commitlog_sync</code></th><th>Guarantee</th></tr>
+        <tr><td><code>periodic</code> (default, 10 s)</td><td>fast; up to 10 s of writes lost on power failure</td></tr>
+        <tr><td><code>batch</code></td><td>fsync before ack; slower, no loss</td></tr>
+        <tr><td><code>group</code></td><td>batched fsync, a middle ground</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>They are the in-memory half of the <b>LSM tree</b>; the flush produces an <b>SSTable</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>SSTable</b><span>An immutable, sorted file of rows, written once by a flush or a compaction and never modified.</span><template class="term-detail" data-see="LSM tree, Compaction, Bloom filter">
+        <p>Sorted String Tables hold rows in clustering order along with an index and a bloom filter. Immutability is what makes them cheap to write, trivially safe to read concurrently, and simple to back up — a snapshot is a set of hard links.</p>
+        <p>It is also why an update is just a newer cell in a newer file, and a delete is a tombstone rather than an erasure. Nothing is ever changed in place, so the current value of a row is "the newest version across all files that might contain it".</p>
+        <h4>What a read must do</h4>
+        <table><tr><th>Step</th><th>Cost</th></tr>
+        <tr><td>Check the memtable</td><td>memory</td></tr>
+        <tr><td>Ask each SSTable's bloom filter</td><td>memory</td></tr>
+        <tr><td>Read the partition index of candidates</td><td>memory or one seek</td></tr>
+        <tr><td>Read and merge the matching rows</td><td>one seek each</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li><b>Compaction</b> merges them; a <b>bloom filter</b> keeps most of them from being touched at all.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Compaction</b><span>The background job that merges SSTables, keeps the newest cell for each value and drops expired tombstones.</span><template class="term-detail" data-see="SSTable, Tombstone, LSM tree">
+        <p>Without compaction, the number of SSTables grows without bound and reads get steadily slower. With it, you pay disk I/O and temporary space in the background in exchange for keeping read cost roughly flat. The strategy you pick is one of the few storage-level choices that genuinely matters.</p>
+        <p>Size-tiered is the default and is write-optimised, but can need up to 50% free disk for a large compaction. Leveled is read-optimised and keeps space overhead near 10%, at the price of far more write amplification. Time-window is the correct answer for time series with a TTL, because whole files expire together and are simply deleted.</p>
+        <h4>Strategies</h4>
+        <table><tr><th>Strategy</th><th>Best for</th><th>Watch out for</th></tr>
+        <tr><td><code>SizeTieredCompactionStrategy</code></td><td>write-heavy</td><td>needs lots of free disk</td></tr>
+        <tr><td><code>LeveledCompactionStrategy</code></td><td>read-heavy, updates</td><td>high write amplification</td></tr>
+        <tr><td><code>TimeWindowCompactionStrategy</code></td><td>time series with TTL</td><td>wrong window = many files</td></tr>
+        <tr><td><code>UnifiedCompactionStrategy</code> (5.0)</td><td>a tunable unification</td><td>newer, fewer war stories</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is what keeps the <b>LSM tree</b> readable, and the only thing that actually removes a <b>tombstone</b>.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Tombstone</b><span>A delete is a write — a marker that suppresses older values until compaction can remove both.</span><template class="term-detail" data-see="Compaction, gc_grace_seconds, Query-first modelling">
+        <p>Because SSTables are immutable, deleting cannot erase anything. It writes a tombstone, which shadows every older version of that cell. Reads must therefore read the tombstones too, and a partition with many thousands of them becomes slow to read even though it contains almost no live data.</p>
+        <p>The classic failure is a queue-shaped table: rows inserted and deleted in the same partition, so a read scans a million tombstones to find three live rows. Cassandra warns at 1,000 tombstones per read and fails the query at 100,000 — limits worth treating as design constraints rather than tuning parameters.</p>
+        <h4>Thresholds</h4>
+        <table><tr><th>Setting</th><th>Default</th></tr>
+        <tr><td><code>tombstone_warn_threshold</code></td><td>1,000</td></tr>
+        <tr><td><code>tombstone_failure_threshold</code></td><td>100,000</td></tr>
+        <tr><td><code>gc_grace_seconds</code></td><td>864,000 (10 days)</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>Only <b>compaction</b> removes them, and only after <b>gc_grace_seconds</b> has passed.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>gc_grace_seconds</b><span>How long a tombstone is kept so every replica learns about the delete — and the deadline for repair.</span><template class="term-detail" data-see="Tombstone, Repair, Compaction">
+        <p>A tombstone must outlive the slowest path by which a replica might learn of the delete. If it is collected before a replica that missed it is repaired, that replica still holds the old value, and the next read repair will helpfully propagate the deleted row back to everyone. Deleted data returns from the dead.</p>
+        <p>So the rule is operational, not theoretical: full repair must complete on every node within <code>gc_grace_seconds</code>. Lowering it to reclaim space without shortening the repair cycle is how resurrection bugs happen.</p>
+        <h4>Values</h4>
+        <table><tr><th>Value</th><th>When</th></tr>
+        <tr><td>10 days (default)</td><td>repair runs weekly</td></tr>
+        <tr><td>3 days</td><td>repair runs daily, reliably</td></tr>
+        <tr><td>0</td><td>only for TTL-only tables with TWCS and no deletes</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the contract between <b>tombstone</b> collection and the <b>repair</b> schedule.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Query-first modelling</b><span>Design a table per query, duplicate the data, and accept that an unplanned question needs a new table.</span><template class="term-detail" data-see="Partition key, Denormalization, Materialized view">
+        <p>The method is literally backwards from relational design: list the queries, give each one a table whose partition key is exactly what the query knows and whose clustering key is exactly the order it wants, then write the same fact into all of them.</p>
+        <p>This is not a workaround. With no joins and no query planner, the only way a question can be answered in one disk read is if someone arranged the data that way in advance. The second animation is this process, and the limit it runs into.</p>
+        <h4>The checklist, per query</h4>
+        <table><tr><th>Question</th><th>Must be</th></tr>
+        <tr><td>What does the caller know?</td><td>the partition key</td></tr>
+        <tr><td>What order does it want?</td><td>the clustering key</td></tr>
+        <tr><td>How big can one partition get?</td><td>under ~100 MB</td></tr>
+        <tr><td>Who keeps the copies in sync?</td><td>your code, in a batch</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It produces <b>denormalization</b> by design, and <b>materialized views</b> are the engine's partial automation of it.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Denormalization</b><span>Storing the same fact in several tables so each query reads exactly one partition.</span><template class="term-detail" data-see="Query-first modelling, Batch, Materialized view">
+        <p>One order lives in <code>orders_by_customer</code>, <code>orders_by_day_status</code> and perhaps <code>orders_by_courier</code>. Writes multiply, storage multiplies, and in exchange every read is a single-partition lookup. Disk is cheap and predictable latency is not, so the trade is usually right — but it must be deliberate.</p>
+        <p>The hard part is keeping copies consistent when a value changes. A status change is a delete in one table and an insert in another, and nothing in the engine checks that you did both.</p>
+        <h4>Costs</h4>
+        <table><tr><th>Aspect</th><th>Effect</th></tr>
+        <tr><td>Write volume</td><td>× number of tables</td></tr>
+        <tr><td>Storage</td><td>× number of tables</td></tr>
+        <tr><td>Read latency</td><td>one partition, predictable</td></tr>
+        <tr><td>Consistency between copies</td><td>your responsibility</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>A logged <b>batch</b> makes the multi-table write atomic, at a real performance cost.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Batch</b><span>A grouped set of statements — atomic when logged, but not a transaction and not a bulk-loading tool.</span><template class="term-detail" data-see="Denormalization, Lightweight transaction, Query-first modelling">
+        <p>A logged batch guarantees that all its statements eventually apply, by writing a batchlog first and replaying it on failure. It gives atomicity, not isolation: other readers can see some statements applied and not others.</p>
+        <p>Its intended use is exactly the denormalization problem — update the three tables holding one logical fact together. Its most common misuse is as a bulk loader, where a batch spanning many partitions makes one coordinator responsible for writes across the cluster and is slower than the individual statements it replaced.</p>
+        <h4>Use and misuse</h4>
+        <table><tr><th>Batch of</th><th>Verdict</th></tr>
+        <tr><td>The same row in 3 denormalized tables</td><td>correct use</td></tr>
+        <tr><td>Many rows of one partition</td><td>fine, and fast</td></tr>
+        <tr><td>10,000 rows across the cluster</td><td>an anti-pattern</td></tr>
+        <tr><td><code>UNLOGGED</code> across partitions</td><td>faster, no atomicity</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the tool that keeps <b>denormalized</b> copies in step.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Secondary index</b><span>An index on a non-key column — local to each node, and safe only when the partition key is also known.</span><template class="term-detail" data-see="Materialized view, Query-first modelling, Partition key">
+        <p>A classic secondary index is stored per node, covering only that node's data. Querying it without a partition key means asking every node, so latency scales with cluster size rather than with the size of the answer. It is acceptable when the query also restricts the partition key, and poor otherwise.</p>
+        <p>Cassandra 5.0's Storage-Attached Indexes are a substantial improvement — indexes live beside the SSTables, support multiple columns and numeric ranges, and cost far less to maintain — but the distributed fan-out for an unrestricted query is still there.</p>
+        <h4>When an index is acceptable</h4>
+        <table><tr><th>Case</th><th>Verdict</th></tr>
+        <tr><td><code>WHERE pk = ? AND indexed_col = ?</code></td><td>fine</td></tr>
+        <tr><td>Low cardinality, no partition key</td><td>scans everything</td></tr>
+        <tr><td>Very high cardinality (nearly unique)</td><td>one row per index entry — pointless</td></tr>
+        <tr><td>Frequently updated column</td><td>index churn</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>A purpose-built table from <b>query-first modelling</b> beats an index for any query that runs often.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Materialized view</b><span>An engine-maintained second table with a different primary key — convenient, and historically fragile.</span><template class="term-detail" data-see="Secondary index, Denormalization, Query-first modelling">
+        <p>A materialized view automates the denormalization: declare a view with a different partition key and the engine writes to it on every base-table write. It removes the risk of your code forgetting a copy.</p>
+        <p>It has been marked experimental in Cassandra for years, with known consistency edge cases where a view can drift from the base table and no supported way to repair it short of rebuilding. Many production teams maintain the second table by hand for exactly that reason. Check your version's status before relying on one.</p>
+        <h4>View versus hand-written table</h4>
+        <table><tr><th></th><th>Materialized view</th><th>Your own table</th></tr>
+        <tr><td>Kept in sync by</td><td>the engine</td><td>your code</td></tr>
+        <tr><td>Can drift</td><td>yes, known issues</td><td>only if you have a bug</td></tr>
+        <tr><td>Repairable</td><td>rebuild only</td><td>normal repair</td></tr>
+        <tr><td>Write cost</td><td>hidden</td><td>visible</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the engine's attempt at <b>denormalization</b>; the manual version is more work and more predictable.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Counter column</b><span>A special column type for distributed increments — commutative, and with rules of its own.</span><template class="term-detail" data-see="Consistency level, Query-first modelling, Tombstone">
+        <p>Counters exist because read-modify-write is unsafe in an eventually consistent store. <code>UPDATE … SET views = views + 1</code> is commutative, so concurrent increments merge rather than clobbering one another.</p>
+        <p>The restrictions are strict. A counter table can contain only counter columns besides the primary key, counters cannot have a TTL, and deleting then re-incrementing a counter gives undefined results. Counter writes are also more expensive than normal writes, because they do require a read on the replica.</p>
+        <h4>Rules</h4>
+        <table><tr><th>Rule</th><th>Detail</th></tr>
+        <tr><td>Table contents</td><td>only counters plus the key</td></tr>
+        <tr><td>TTL</td><td>not supported</td></tr>
+        <tr><td>Delete then reuse</td><td>undefined — never do it</td></tr>
+        <tr><td>Idempotent?</td><td>no — a retried increment counts twice</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>That last row is why counters and retries need care; it is the same hazard idempotency describes.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Lightweight transaction</b><span>A compare-and-set via Paxos — linearizable, roughly four round trips, and not a general transaction.</span><template class="term-detail" data-see="Consistency level, Counter column, Batch">
+        <p><code>INSERT … IF NOT EXISTS</code> and <code>UPDATE … IF column = ?</code> run a Paxos round among replicas to agree on one outcome. This is the only way to get linearizability in Cassandra, and it is the right tool for claiming a unique username or reserving a seat.</p>
+        <p>It costs about four round trips instead of one, and contention on a single key degrades badly. Accord, the general-purpose transaction protocol being added to Cassandra, aims to improve on this; until it is production-standard, treat LWTs as a scalpel.</p>
+        <h4>Cost and scope</h4>
+        <table><tr><th>Property</th><th>Value</th></tr>
+        <tr><td>Round trips</td><td>~4</td></tr>
+        <tr><td>Scope</td><td>one partition</td></tr>
+        <tr><td>Throughput on one hot key</td><td>poor</td></tr>
+        <tr><td>Good for</td><td>uniqueness, reservations, state machines</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It is the exception to the tunable <b>consistency level</b> dial, which otherwise cannot give linearizability.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Partition size</b><span>How much data sits under one partition key — the number that decides whether the cluster is healthy.</span><template class="term-detail" data-see="Partition key, Clustering key, Compaction">
+        <p>A partition is read, repaired, compacted and streamed as a unit, so an oversized one hurts in every one of those paths. The working guidance is to keep partitions under about 100 MB and 100,000 rows; past that, repairs stall, compactions need enormous scratch space, and a single read can stall a node.</p>
+        <p>The fix is almost always bucketing: add a time or shard component to the partition key so one logical series spans many bounded partitions.</p>
+        <h4>Guidance</h4>
+        <table><tr><th>Metric</th><th>Target</th><th>Danger</th></tr>
+        <tr><td>Partition size</td><td>under 100 MB</td><td>over 1 GB</td></tr>
+        <tr><td>Rows per partition</td><td>under 100,000</td><td>millions</td></tr>
+        <tr><td>Cells per partition</td><td>under 2 billion (hard limit)</td><td>—</td></tr></table>
+        <pre class="language-sql"><code class="language-sql">-- unbounded: one partition grows forever
+PRIMARY KEY ((sensor_id), reading_ts)
+-- bounded: one partition per sensor per day
+PRIMARY KEY ((sensor_id, day), reading_ts)</code></pre><h4>How it relates</h4>
+        <ul>
+        <li>An oversized partition is usually also a hot one, which is the hot-partition problem in its storage form.</li>
+        </ul>
+        </template></div>
+        <div class="term"><b>Repair</b><span>The scheduled anti-entropy that compares replicas and ships differences, and the deadline tombstones depend on.</span><template class="term-detail" data-see="gc_grace_seconds, Replication factor, Consistency level">
+        <p>Replicas drift: a node restarts mid-stream, a hint expires, a write is dropped under load. Repair builds Merkle trees per token range, compares them and streams the mismatches. It is routine operational work, not an emergency procedure.</p>
+        <p>Full repair is expensive; incremental repair marks already-repaired data so later runs skip it; <code>-pr</code> repairs only the primary ranges, so running it on every node covers the cluster once without duplicating work. Tools like Reaper exist because scheduling this reliably by hand is harder than it sounds.</p>
+        <h4>Repair types</h4>
+        <table><tr><th>Command</th><th>Use</th></tr>
+        <tr><td><code>nodetool repair -pr</code></td><td>the routine weekly pass</td></tr>
+        <tr><td><code>nodetool repair --full</code></td><td>after a long outage</td></tr>
+        <tr><td>Incremental</td><td>large clusters, frequent runs</td></tr>
+        <tr><td><code>-dc</code> scoped</td><td>avoid cross-region streaming</td></tr></table>
+        <h4>How it relates</h4>
+        <ul>
+        <li>It must finish within <b>gc_grace_seconds</b>, or deleted data can come back.</li>
+        </ul>
+        </template></div>
+      </div>
+    </section>
+
+    <section id="commands">
+      <h2>Essential CQL &amp; operations</h2>
+      <p style="margin:0 0 16px"><span class="note">every CREATE TABLE should be written directly under the query it exists to serve</span></p>
+      <div class="cmd-group">
+        <h3>Keyspace and schema</h3>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">CREATE KEYSPACE iot WITH replication = {
+  'class': 'NetworkTopologyStrategy',
+  'eu-west': 3,                      -- RF per datacentre, not per cluster
+  'us-east': 3
+};</code></pre><div class="what"><code>SimpleStrategy</code> is for a single-DC laptop. Anything that might ever get a second region starts with <code>NetworkTopologyStrategy</code>.</div></div>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">-- query: "the last N readings for a sensor, newest first"
+CREATE TABLE readings (
+  sensor_id   text,
+  day         date,                  -- bucket: bounds the partition
+  reading_ts  timestamp,
+  temp        float,
+  humidity    float,
+  PRIMARY KEY ((sensor_id, day), reading_ts)
+) WITH CLUSTERING ORDER BY (reading_ts DESC)
+  AND default_time_to_live = 7776000  -- 90 days
+  AND compaction = {'class': 'TimeWindowCompactionStrategy',
+                    'compaction_window_unit': 'DAYS',
+                    'compaction_window_size': 1};</code></pre><div class="what">TTL plus time-window compaction is the whole time-series recipe: expired data leaves as whole files, with no tombstone scanning.</div></div>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">-- the same orders, shaped for two different questions
+CREATE TABLE orders_by_customer (
+  customer_id text, ordered_at timestamp, order_id uuid,
+  total decimal, status text,
+  PRIMARY KEY ((customer_id), ordered_at, order_id)
+) WITH CLUSTERING ORDER BY (ordered_at DESC);
+
+CREATE TABLE orders_by_day_status (
+  day date, status text, ordered_at timestamp, order_id uuid,
+  customer_id text, total decimal,
+  PRIMARY KEY ((day, status), ordered_at, order_id)
+);</code></pre><div class="what">Two tables, one fact. The duplication is the design — there is no join that could have produced the second view.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Reading and writing</h3>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">-- good: the partition key is fully specified, the range is on a clustering column
+SELECT * FROM readings
+ WHERE sensor_id = 's-77' AND day = '2026-12-01'
+   AND reading_ts &gt; '2026-12-01 09:00'
+ LIMIT 100;
+
+-- bad: no partition key. Asks every node, and gets slower every week.
+SELECT * FROM readings WHERE temp &gt; 30 ALLOW FILTERING;</code></pre><div class="what"><code>ALLOW FILTERING</code> is the database asking you to confirm a full scan. Treat seeing it in a code review as a design bug.</div></div>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">-- keep the denormalized copies in step, atomically
+BEGIN BATCH
+  INSERT INTO orders_by_customer   (customer_id, ordered_at, order_id, total, status)
+    VALUES ('c-12', '2026-12-01 10:40', 4f1e…, 42.00, 'pending');
+  INSERT INTO orders_by_day_status (day, status, ordered_at, order_id, customer_id, total)
+    VALUES ('2026-12-01', 'pending', '2026-12-01 10:40', 4f1e…, 'c-12', 42.00);
+APPLY BATCH;</code></pre><div class="what">Atomic, not isolated, and only worth it for the same logical row. A batch spanning thousands of partitions is slower than the statements alone.</div></div>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none">-- the one linearizable operation available: compare-and-set via Paxos
+INSERT INTO usernames (name, user_id) VALUES ('ada', 7a1c…) IF NOT EXISTS;
+
+UPDATE orders SET status = 'shipped'
+ WHERE order_id = 4f1e… IF status = 'pending';</code></pre><div class="what">About four round trips instead of one. Correct for a uniqueness claim, ruinous in a hot loop.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>C# driver</h3>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">var cluster = Cluster.Builder()
+    .AddContactPoints("c1.internal", "c2.internal")
+    .WithLoadBalancingPolicy(new TokenAwarePolicy(
+        new DCAwareRoundRobinPolicy("eu-west")))   // send to a replica, not a random node
+    .WithQueryOptions(new QueryOptions()
+        .SetConsistencyLevel(ConsistencyLevel.LocalQuorum))
+    .Build();
+
+var session = await cluster.ConnectAsync("iot");
+
+// prepare once, reuse forever: the driver then knows the token and routes directly
+var insert = await session.PrepareAsync(
+    "INSERT INTO readings (sensor_id, day, reading_ts, temp) VALUES (?, ?, ?, ?)");
+
+await session.ExecuteAsync(insert.Bind("s-77", day, ts, 21.4f));</code></pre><div class="what">Token-aware routing on a prepared statement removes one network hop from every request: the coordinator is already a replica.</div></div>
+        <div class="cmd"><pre class="language-csharp line-numbers"><code class="language-csharp">// paging is the only safe way to read a lot: never materialise a big partition
+var stmt = new SimpleStatement(
+    "SELECT * FROM readings WHERE sensor_id = ? AND day = ?", "s-77", day)
+    .SetPageSize(500)
+    .SetConsistencyLevel(ConsistencyLevel.LocalOne);
+
+await foreach (var row in (await session.ExecuteAsync(stmt)))
+    Handle(row.GetValue&lt;float&gt;("temp"));</code></pre><div class="what">The driver fetches pages transparently. Without a page size, one query can try to return a 100 MB partition into your heap.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Python driver</h3>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python">cluster = Cluster(
+    ["c1.internal", "c2.internal"],
+    load_balancing_policy=TokenAwarePolicy(DCAwareRoundRobinPolicy("eu-west")),
+    execution_profiles={
+        EXEC_PROFILE_DEFAULT: ExecutionProfile(
+            consistency_level=ConsistencyLevel.LOCAL_QUORUM)},
+)
+session = cluster.connect("iot")
+
+insert = session.prepare(
+    "INSERT INTO readings (sensor_id, day, reading_ts, temp) VALUES (?, ?, ?, ?)")
+session.execute(insert, ("s-77", day, ts, 21.4))</code></pre><div class="what">Same two settings that matter everywhere — a token-aware policy and a <code>LOCAL_</code> consistency level.</div></div>
+        <div class="cmd"><pre class="language-python line-numbers"><code class="language-python"># concurrent writes beat batches for bulk loading, by a wide margin
+from cassandra.concurrent import execute_concurrent_with_args
+
+rows = [(s, day, ts, t) for s, ts, t in readings]
+execute_concurrent_with_args(session, insert, rows, concurrency=64)</code></pre><div class="what">Spreads the load over every replica instead of making one coordinator responsible for all of it, which is what an unlogged cross-partition batch does.</div></div>
+      </div>
+      <div class="cmd-group">
+        <h3>Operations</h3>
+        <div class="cmd"><pre class="language-none"><code class="language-none">nodetool status                       # UN = up/normal; check ownership is even
+nodetool tablestats iot.readings      # partition size: max, mean, tombstones per read
+nodetool tpstats                      # dropped mutations = the cluster is overloaded
+nodetool compactionstats              # pending compactions should return to zero</code></pre><div class="what"><code>tablestats</code> is where a bad partition key confesses: a max partition size far above the mean is a hot partition waiting to page someone.</div></div>
+        <div class="cmd"><pre class="language-none line-numbers"><code class="language-none"># the repair cycle that gc_grace_seconds depends on
+nodetool repair -pr iot               # primary ranges only; run on EVERY node
+# must complete cluster-wide within gc_grace_seconds (default 10 days)
+
+# verify there is no drift before lowering gc_grace_seconds
+nodetool tablestats iot.readings | grep -i tombstone</code></pre><div class="what">Missing the repair window is how deleted rows come back. Alert on the time since the last successful repair, not just on failures.</div></div>
+      </div>
+    </section>
+
+    <section id="pros-cons">
+      <h2>Pros &amp; cons</h2>
+      <div class="cols">
+        <div class="col good"><h3>Pros</h3><ul>
+          <li>Write throughput scales close to linearly with nodes, and writes never seek.</li>
+          <li>No leader and no single point of failure — every node can coordinate any request.</li>
+          <li>Multi-region active-active replication is a keyspace setting, not a project.</li>
+          <li>Predictable single-digit-millisecond reads when the query matches the partition key.</li>
+          <li>Consistency is tunable per statement, so you pay for recency only where it matters.</li>
+          <li>Adding capacity moves only a fraction of the data and needs no downtime.</li>
+        </ul></div>
+        <div class="col bad"><h3>Cons</h3><ul>
+          <li>No joins, no ad-hoc queries, no aggregates — an unplanned question costs a new table and a backfill.</li>
+          <li>The same fact is stored several times and your code owns keeping the copies in step.</li>
+          <li>A bad partition key is extremely hard to change once data is in it.</li>
+          <li>Deletes are writes; tombstones and <code>gc_grace_seconds</code> are real operational concerns.</li>
+          <li>Compaction and repair are ongoing work that must be scheduled and watched.</li>
+          <li>Transactions are limited to one partition via Paxos, at roughly four round trips.</li>
+        </ul></div>
+      </div>
+    </section>
+
+    <section id="use-cases">
+      <h2>Concrete use cases</h2>
+      <div class="cards">
+        <div class="card"><h3>Sensor and telemetry ingestion</h3><p>Millions of readings a second from devices that never update anything. Partition by <code>(sensor_id, day)</code>, cluster by timestamp descending, add a TTL and time-window compaction — expired data leaves as whole files, with no tombstone scanning at all.</p></div>
+        <div class="card"><h3>Message and event history</h3><p>A chat or activity feed where the only question is "the last N items for this conversation". The partition is the conversation, the clustering key is the timestamp, and a page of history is one sequential read regardless of how many years exist.</p></div>
+        <div class="card"><h3>A global user profile store</h3><p>Reads from every continent with no tolerance for cross-ocean latency. RF 3 in each region and <code>LOCAL_QUORUM</code> keeps every read inside its own datacentre, and a region failure drops capacity rather than availability.</p></div>
+        <div class="card"><h3>Order and shipment tracking at scale</h3><p>High write volume with a handful of well-known read paths — by customer, by day and status, by courier. Each gets a table, writes go out in a logged batch, and every screen reads one partition.</p></div>
+        <div class="card"><h3>Audit and compliance logs</h3><p>Append-only, never updated, queried by subject and time range, retained for years. The LSM write path is close to ideal, and nothing in the workload needs the features that were given up.</p></div>
+      </div>
+    </section>
+
+    <section id="when">
+      <h2>When to use / when not to</h2>
+      <span class="note" style="margin:-6px 0 14px">can you list every query you will ever run? if not, this is the wrong database</span>
+      <div class="cols">
+        <div class="col good"><h3>Use it when…</h3><ul>
+          <li>Write volume exceeds what one machine or one sharded primary can take.</li>
+          <li>The access patterns are known, stable, and all start from a known key.</li>
+          <li>You need active-active across regions with local-latency reads.</li>
+          <li>The workload is append-heavy — events, telemetry, logs, messages.</li>
+          <li>Availability during node and region failures matters more than ad-hoc querying.</li>
+        </ul></div>
+        <div class="col bad"><h3>Avoid it when…</h3><ul>
+          <li>You need joins, aggregates or exploratory queries. Use <b>PostgreSQL</b>, or a warehouse for analytics.</li>
+          <li>Transactions must span rows or tables. Use <b>a relational database</b>, or Accord when it is production-standard.</li>
+          <li>The queries are not known yet and the product is still finding its shape. Use <b>PostgreSQL</b> and migrate later if volume demands it.</li>
+          <li>The whole dataset fits comfortably on one server. Use <b>PostgreSQL</b>; the operational cost here buys nothing.</li>
+          <li>You want a flexible document model with secondary indexes. Use <b>a document database</b>.</li>
+        </ul></div>
+      </div>
+    </section>
+
+    <section id="gotchas">
+      <h2>Common mistakes &amp; gotchas</h2>
+      <div class="gotcha"><b>An unbounded partition key</b><span><code>PRIMARY KEY ((sensor_id), ts)</code> grows forever. At a reading a second a partition passes 100 MB in weeks, and then repairs stall, compactions need huge scratch space and a single read can stall a node.</span><div class="fix">Fix: bucket the partition key by time or by a shard number — <code>((sensor_id, day), ts)</code> — so every partition is bounded by construction. Choose the bucket so partitions stay under about 100 MB.</div></div>
+      <div class="gotcha"><b>Using the table as a queue</b><span>Inserting and deleting rows in the same partition leaves a tombstone per deleted row. A read then scans a million tombstones to return three live rows, and eventually trips the 100,000-tombstone failure threshold.</span><div class="fix">Fix: use a real queue or log — Kafka, SQS, a broker. If it must stay here, use a TTL with time-window compaction so data expires as whole files rather than as tombstones.</div></div>
+      <div class="gotcha"><b><code>ALLOW FILTERING</code> in production code</b><span>It silently converts a query into a full cluster scan. It is fast on a developer's 10,000-row table and ruinous on a billion-row cluster, so it passes review and fails at scale.</span><div class="fix">Fix: ban it in review. Add the table the query needs, or push the question to an analytics engine over the same data.</div></div>
+      <div class="gotcha"><b>Lowering <code>gc_grace_seconds</code> without checking the repair cycle</b><span>If a tombstone is collected before a replica that missed the delete has been repaired, that replica still holds the old value — and read repair propagates the deleted row back to the others.</span><div class="fix">Fix: measure how long a full repair actually takes cluster-wide, set <code>gc_grace_seconds</code> comfortably above it, and alert on repairs that have not completed.</div></div>
+      <div class="gotcha"><b>Batching thousands of rows across partitions</b><span>A logged batch makes one coordinator responsible for every statement in it. A large multi-partition batch is slower than the individual writes, and it builds a batchlog backlog that can destabilise the node.</span><div class="fix">Fix: use batches only for the same logical row in several denormalized tables. For bulk loading, run concurrent prepared statements, which spread across all replicas.</div></div>
+      <div class="gotcha"><b>Reaching for a secondary index instead of a table</b><span>A query on an index without a partition key is sent to every node, so latency scales with cluster size and gets worse with every node you add to fix it.</span><div class="fix">Fix: add a purpose-built table for any query that runs often. Keep indexes for rare queries that also restrict the partition key, and prefer SAI on Cassandra 5.0.</div></div>
+      <div class="gotcha"><b>Treating consistency level as a cluster-wide setting</b><span>Defaulting everything to <code>QUORUM</code> in a two-region cluster puts a cross-ocean round trip on every request, and defaulting everything to <code>ONE</code> makes stale reads reach the one place that needed recency.</span><div class="fix">Fix: set <code>LOCAL_QUORUM</code> as the default and choose per statement. Write the level next to the query so the choice is visible.</div></div>
+      <div class="gotcha"><b>Retrying a counter update</b><span>Counter increments are not idempotent. A timed-out write that actually succeeded, plus a retry, counts twice — and there is no key to deduplicate on.</span><div class="fix">Fix: do not retry counter writes blindly. Where the count must be exact, record events as rows and aggregate, rather than incrementing a counter in place.</div></div>
+    </section>
+
+    <section id="alternatives">
+      <h2>Alternatives</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Store</th><th>Best for</th><th>Complexity</th><th>Cost / license</th><th>Key difference vs Cassandra-style stores</th></tr></thead>
+          <tbody>
+            <tr class="self"><td><b>Cassandra / ScyllaDB</b></td><td>huge write volume, known queries, multi-region</td><td>High</td><td>Apache 2.0; Scylla AGPL plus a cloud offering</td><td>—</td></tr>
+            <tr><td><b>HBase</b></td><td>Hadoop ecosystems, range scans</td><td>Very high</td><td>Apache 2.0, needs HDFS and ZooKeeper</td><td>Range-partitioned with a master, so scans work but regions must be split</td></tr>
+            <tr><td><b>Google Cloud Bigtable</b></td><td>the same model, fully managed</td><td>Low to run</td><td>usage-based, no free tier</td><td>No operations at all, and no control over compaction or repair</td></tr>
+            <tr><td><b>DynamoDB</b></td><td>key-value and document workloads on AWS</td><td>Low to run</td><td>per-request or provisioned</td><td>Same partition-key discipline, managed, with its own hot-partition limits</td></tr>
+            <tr><td><b>PostgreSQL (partitioned)</b></td><td>anything that fits on one primary</td><td>Low</td><td>free</td><td>Joins, transactions and ad-hoc queries; one writer, so writes cap out</td></tr>
+            <tr><td><b>ClickHouse</b></td><td>analytics and aggregates over events</td><td>Medium</td><td>Apache 2.0</td><td>Columnar and built for scans — the opposite read pattern</td></tr>
+            <tr><td><b>MongoDB</b></td><td>flexible documents, varied queries</td><td>Medium</td><td>SSPL, or Atlas</td><td>Secondary indexes and ad-hoc queries, with lower write ceilings</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ul style="margin-top:12px">
+        <li><b>Pick ScyllaDB</b> when you want the Cassandra model with substantially better throughput per node and no JVM tuning.</li>
+        <li><b>Pick Bigtable</b> when the model fits but you do not want to own compaction, repair and ring operations.</li>
+        <li><b>Pick PostgreSQL</b> unless write volume genuinely exceeds one primary — it is the right default, and it stays the right default much longer than people expect.</li>
+        <li><b>Pick ClickHouse</b> for the dashboard, and keep the wide-column store for the writes; they are complements, not competitors.</li>
+        <li><b>Pick DynamoDB</b> on AWS when the access patterns are just as fixed but you would rather buy the operations.</li>
+      </ul>
+    </section>
+
+    <section id="resources">
+      <h2>Resources</h2>
+      <ul>
+        <li><a href="https://cassandra.apache.org/doc/latest/" target="_blank" rel="noopener">Apache Cassandra documentation</a>: the authoritative reference for CQL, compaction strategies and the operational commands.</li>
+        <li><a href="https://www.datastax.com/learn/data-modeling-by-example" target="_blank" rel="noopener">DataStax — Cassandra data modelling by example</a>: query-first modelling worked through on real schemas, which is the skill this store actually demands.</li>
+        <li><a href="https://docs.scylladb.com/stable/" target="_blank" rel="noopener">ScyllaDB documentation</a>: a drop-in-compatible implementation, and the clearest writing anywhere on the storage engine internals.</li>
+        <li><a href="https://static.googleusercontent.com/media/research.google.com/en//archive/bigtable-osdi06.pdf" target="_blank" rel="noopener">Bigtable — A Distributed Storage System for Structured Data</a>: the 2006 paper the whole category descends from, and still the clearest statement of the model.</li>
+        <li><a href="https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf" target="_blank" rel="noopener">Dynamo — Amazon's Highly Available Key-value Store</a>: the other half of Cassandra's parentage — the ring, the quorums and the hinted handoff.</li>
+        <li><a href="https://cassandra.apache.org/_/blog/Apache-Cassandra-5.0-Announcement.html" target="_blank" rel="noopener">Apache Cassandra 5.0 announcement</a>: what changed with Storage-Attached Indexes, unified compaction and vector search.</li>
+      </ul>
+    </section>
+    <!-- RELATED:START (generated by scripts/build-index.mjs, do not edit) -->
+    <section id="related">
+      <h2>Related pages</h2>
+      <div class="related-list">
+          <a class="related-card" href="key-value-document-database.html">
+            <b>Key-value &amp; document databases</b>
+            <span>Both store a value under a key. The question is how much the engine is allowed to know about the value.</span>
+            <small>Mentioned here in Overview, Key concepts, Essential CQL &amp; operations, Pros &amp; cons, When to use / when not to, Common mistakes &amp; gotchas and Alternatives · Key-value &amp; document databases mentions Wide-column database in Key concepts, Common mistakes &amp; gotchas and Alternatives · Shared tags: nosql</small>
+          </a>
+          <a class="related-card" href="database-performance.html">
+            <b>Database performance</b>
+            <span>Index, then query, then schema, then cache, then replicate, then partition — and only then shard.</span>
+            <small>Mentioned here in Overview, Key concepts, Essential CQL &amp; operations, When to use / when not to, Common mistakes &amp; gotchas and Alternatives · Database performance mentions Wide-column database in Key concepts, Pros &amp; cons and When to use / when not to</small>
+          </a>
+          <a class="related-card" href="eventual-consistency.html">
+            <b>Eventual consistency</b>
+            <span>Every replica agrees in the end. The bugs all live in the word end.</span>
+            <small>Mentioned here in Key concepts and Common mistakes &amp; gotchas · Eventual consistency mentions Wide-column database in Overview, Key concepts and Common mistakes &amp; gotchas · Shared tags: nosql</small>
+          </a>
+          <a class="related-card" href="hot-partitions.html">
+            <b>Hot partitions</b>
+            <span>The cluster is at 15%. One partition is on fire. Both statements are true.</span>
+            <small>Mentioned here in Key concepts · Hot partitions mentions Wide-column database in Overview, Key concepts, When to use / when not to, Common mistakes &amp; gotchas and Alternatives</small>
+          </a>
+          <a class="related-card" href="kafka.html">
+            <b>Apache Kafka</b>
+            <span>A distributed, append-only log for events: write once, read by many, replay any time.</span>
+            <small>Mentioned here in Common mistakes &amp; gotchas · Apache Kafka mentions Wide-column database in Key concepts</small>
+          </a>
+          <a class="related-card" href="domain-driven-design.html">
+            <b>Domain-Driven Design</b>
+            <span>Model the business, not the database — and stop pretending one word means the same thing everywhere.</span>
+            <small>Mentioned here in Pros &amp; cons, When to use / when not to, Common mistakes &amp; gotchas and Alternatives</small>
+          </a>
+      </div>
+    </section>
+    <!-- RELATED:END -->
+  </main>
+</div>
+
+<script src="../assets/player.js?v=e9bf1ea3"></script>
+<script>
+createAnimation('anim-write', [
+  { say: "A sensor reading arrives. The client sends it to any node in the cluster — there is no leader and no router, so every node can act as coordinator.", hl: ["ww-cli"], text: {"ww-clit2":"sends to n6","ww-v":"a write is about to begin"} },
+  { say: "The coordinator hashes the partition key to a token. That number alone decides which nodes own the data: <code>murmur3('s-77')</code> lands in the range owned by n1.", hl: ["ww-coord"], unhl: ["ww-cli"], text: {"ww-ct":"murmur3('s-77')","ww-ct2":"token = -4139…  → n1","ww-v":"no lookup table, no metadata service — the key is the routing"} },
+  { say: "With a replication factor of 3, the owner plus the next two nodes clockwise get the write. All three are sent in parallel.", hl: ["ww-r1","ww-r2","ww-r3"], unhl: ["ww-coord"], text: {"ww-r1t":"write sent","ww-r2t":"write sent","ww-r3t":"write sent","ww-v":"three copies, sent at once, not one after another"} },
+  { say: "Inside a replica the write is first appended to the commitlog. An append to the end of a file, with no seek and no read of existing data.", hl: ["ww-log"], unhl: ["ww-r2","ww-r3"], text: {"ww-logt":"commitlog ← append (durable)","ww-v":"this append is the durability guarantee"}, fill: {"ww-logt":"#2f6b3f"} },
+  { say: "Then it goes into the memtable, a sorted in-memory structure for this table. At that point the replica acknowledges — the write never touched the existing data at all.", hl: ["ww-mem"], unhl: ["ww-log"], text: {"ww-memt":"memtable — 1 row, sorted","ww-r1t":"ack","ww-r2t":"ack","ww-nodet":"acknowledged: append + memory write only","ww-v":"no read-before-write: that is why writes are ~constant cost"}, fill: {"ww-memt":"#2f6b3f","ww-r1t":"#2f6b3f","ww-r2t":"#2f6b3f"} },
+  { say: "Two acknowledgements satisfy <code>QUORUM</code> out of three, so the coordinator answers the client. The third replica catches up in the background.", hl: ["ww-cli"], unhl: ["ww-mem"], text: {"ww-clit2":"applied","ww-r3t":"ack (late) — repaired later","ww-v":"2 of 3 is enough; the third is still converging"}, fill: {"ww-clit2":"#2f6b3f"} },
+  { say: "Later the memtable fills and is flushed to disk as an SSTable — written once, sequentially, and never modified again.", hl: ["ww-s3"], unhl: ["ww-cli"], text: {"ww-memt":"memtable — flushed, now empty","ww-s3t":"SSTable-3 · 10:04–10:06","ww-logt":"commitlog — segment recyclable","ww-v":"immutable files: no in-place update, ever"}, fill: {"ww-s3t":"#2f6b3f","ww-s3":"#e8ece2"} },
+  { say: "Which is where the cost moves. A read for <code>s-77</code> may now have to consult three SSTables plus the memtable, because a row's columns can live in any of them.", hl: ["ww-s1","ww-s2"], unhl: ["ww-s3"], text: {"ww-costt":"a read may touch every SSTable that could hold the key","ww-v":"writes got cheap by making reads do the merging — read amplification"}, fill: {"ww-v":"#c53b3b","ww-verd":"#f9e3df"} },
+  { say: "Bloom filters and partition indexes cut that down — each SSTable is asked \"could you possibly contain this key?\" and most answer no without touching disk.", unhl: ["ww-s1","ww-s2"], text: {"ww-nodet":"bloom filter: 'definitely not here' is free","ww-v":"a false positive costs one wasted seek; a false negative cannot happen"}, fill: {"ww-v":"#23362e","ww-verd":"#e8ece2"} },
+  { say: "Compaction then merges SSTables in the background, keeping the newest version of each cell and dropping expired tombstones. Read cost comes back down, at the price of disk I/O and temporary space.", hl: ["ww-s4"], text: {"ww-s1t":"merged","ww-s2t":"merged","ww-s3t":"merged","ww-s4t":"SSTable-4 · 10:00–10:06 (compacted)","ww-costt":"one file per partition range again","ww-v":"the LSM bargain: cheap writes, background merging, bursty I/O"}, fill: {"ww-s4t":"#2f6b3f","ww-s4":"#e3eedc","ww-s1t":"#5f6f66","ww-s2t":"#5f6f66","ww-s3t":"#5f6f66"} },
+  { say: "And notice what never happened: no lock, no read of the old row, no coordination beyond the three replicas. That is the whole reason this shape scales linearly with nodes.", unhl: ["ww-s4"], text: {"ww-phase":"every write is an append; every node is equal; adding nodes adds throughput","ww-v":"linear write scaling, bought with joins, ad-hoc queries and transactions"}, fill: {"ww-v":"#2f6b3f","ww-verd":"#e3eedc"} },
+]);
+
+createAnimation('anim-model', [
+  { say: "Start with the question, not the entity. First question: show a customer their recent orders, newest first.", hl: ["wm-q"], text: {"wm-qt":"question 1","wm-qt2":"SELECT * FROM … WHERE customer_id = 'c-12' LIMIT 20"} },
+  { say: "So the table is built for exactly that: partition by customer, cluster by time descending. The rows the query wants are already adjacent on disk, in the order it wants them.", hl: ["wm-t1"], unhl: ["wm-q"], text: {"wm-t1n":"orders_by_customer","wm-t1k":"PRIMARY KEY ((customer_id), ordered_at DESC, order_id)","wm-t1r1":"c-12 │ 10:40 │ o-991 │ €42.00 │ shipped","wm-t1r2":"c-12 │ 09:15 │ o-984 │ €18.50 │ shipped","wm-t1r3":"c-12 │ 08:02 │ o-980 │ €7.20  │ refunded","wm-costt":"cost: one node, one partition, one sequential read"}, fill: {"wm-t1k":"#2f6b3f"} },
+  { say: "Second question, from the warehouse: all orders placed today that are still unshipped. The first table cannot answer it — the partition key is the customer, and the warehouse does not have one.", hl: ["wm-q"], unhl: ["wm-t1"], text: {"wm-qt":"question 2","wm-qt2":"SELECT * FROM … WHERE day = '2026-12-01' AND status = 'pending'","wm-v":"a different question needs a different partition key"}, fill: {"wm-v":"#c53b3b","wm-verd":"#f9e3df"} },
+  { say: "In a relational database you would add an index. Here you add a table, and write every order into both.", hl: ["wm-t2"], unhl: ["wm-q"], text: {"wm-t2n":"orders_by_day_status","wm-t2k":"PRIMARY KEY ((day, status), ordered_at, order_id)","wm-t2r1":"2026-12-01 │ pending │ 10:40 │ o-991 │ c-12","wm-t2r2":"2026-12-01 │ pending │ 10:38 │ o-990 │ c-71","wm-t2r3":"2026-12-01 │ pending │ 10:31 │ o-989 │ c-04","wm-costt":"cost: one node, one partition — again","wm-v":"duplication is the design, not a smell"}, fill: {"wm-t2k":"#2f6b3f","wm-v":"#2f6b3f","wm-verd":"#e3eedc"} },
+  { say: "The price is paid on write. One order is now two inserts, and a status change is a delete in one partition plus an insert in another — applications own what a relational engine would do for them.", unhl: ["wm-t2"], text: {"wm-costt":"one logical order = 2 writes; a status change = delete + insert","wm-costt2":"and no foreign key, no cascade, no engine checking that the copies agree","wm-v":"you traded engine work for application work, deliberately"}, fill: {"wm-v":"#23362e","wm-verd":"#e8ece2"} },
+  { say: "Now the query nobody planned for: total revenue per country this month. There is no table for it, and no partition key in the request.", hl: ["wm-q"], text: {"wm-qt":"question 3 — the one that arrives after launch","wm-qt2":"SELECT country, sum(total) FROM orders WHERE month = '2026-12' GROUP BY country","wm-v":"no partition key, an aggregate, and a range over everything"}, fill: {"wm-v":"#c53b3b","wm-verd":"#f9e3df"} },
+  { say: "<code>ALLOW FILTERING</code> will run it. It also asks every node for every partition, holds the cluster hostage for the duration, and gets slower every week as the data grows.", unhl: ["wm-q"], text: {"wm-costt":"cost: a full cluster scan — every node, every partition","wm-costt2":"latency grows with total data, not with the answer size","wm-v":"ALLOW FILTERING is a load test you run against production by accident"} },
+  { say: "The honest answers are three: add a table and backfill it, maintain a counter table on write, or push the question to an analytics store that was built for scans.", text: {"wm-qt":"three real options","wm-qt2":"new table + backfill  ·  counter table maintained on write  ·  Spark / Trino / a warehouse","wm-costt":"pick one before the dashboard ships, not after","wm-costt2":" ","wm-v":"a wide-column store answers the questions you designed for, and only those"}, fill: {"wm-v":"#23362e","wm-verd":"#e8ece2"} },
+  { say: "Which is the real selection criterion. If you can enumerate your access patterns today and they are stable, this model is excellent. If you cannot, the first unplanned question costs a migration.", text: {"wm-phase":"the question to ask before choosing: do I know all my queries?","wm-v":"known queries, enormous write volume → yes. Exploratory questions → no."}, fill: {"wm-v":"#2f6b3f","wm-verd":"#e3eedc"} },
+]);
+</script>
+</body>
+</html>

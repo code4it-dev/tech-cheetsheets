@@ -1,0 +1,959 @@
+title: Key-value & document databases
+slug: key-value-document-database
+tagline: Both store a value under a key. The question is how much the engine is allowed to know about the value.
+asof: Dec 2026 · DynamoDB · MongoDB 8 · Azure Cosmos DB · Redis · PostgreSQL JSONB
+description: "Key-value and document database cheatsheet: access paths, single-table design, embedding versus referencing, secondary indexes, document size limits and when a relational database is still the right answer."
+aliases:
+  - Key-value database
+  - key-value store
+  - document database
+  - document store
+  - DynamoDB
+  - MongoDB
+  - Cosmos DB
+  - single-table design
+  - embedding
+  - denormalized document
+  - JSONB
+  - NoSQL
+  - partition key
+  - sort key
+keywords:
+  - key-value
+  - document database
+  - nosql
+  - dynamodb
+  - mongodb
+  - single-table design
+  - data modelling
+  - json
+  - secondary index
+  - redis
+related: [ wide-column-database, eventual-consistency, hot-partitions, redis, database-performance ]
+overview:
+  - "A key-value store is the simplest database that exists: a distributed hash map. You put bytes under a key and get them back by that key, in roughly constant time, at essentially any scale. The engine has no idea what is inside the value and therefore cannot filter, sort or index by anything in it."
+  - "A document store keeps the same key-addressed shape but makes the value transparent: JSON or BSON the engine can parse. That one change buys secondary indexes on nested fields, filters and ranges, partial updates to one field of a large document, and aggregation — while keeping the schema flexible and the document self-contained."
+  - "In practice the two sit on one continuum and the modelling discipline is the same. You decide what belongs inside a single value, because that boundary is simultaneously the unit of atomic write, the unit of read, and the unit that must stay small. Get it right and most requests are one round trip; get it wrong and you are doing joins in application code against a database that cannot help you."
+footnote: "DynamoDB sits in both camps: it is a key-value store whose items the engine partly understands, with indexable attributes but no server-side joins or aggregation. Redis is a key-value store with rich value types. PostgreSQL with JSONB is a relational database that does documents well. The categories are a spectrum, not a taxonomy."
+architecture:
+  svg: key-value-document-database/architecture.svg
+  alt: Key-value, document and relational stores compared by what the engine understands about a value, and the access paths each one offers
+  caption: What the engine can see inside the value decides every access path it can offer you.
+howItWorks:
+  - md: The first animation is about access paths — why the key design decides your costs. The second is the modelling decision that follows from it, and the limit that eventually forces your hand.
+  - note: in a relational DB you model the data; here you model the requests
+  - anim:
+      id: anim-access
+      title: 1 · Three ways to find the same data, and what each one costs
+      svg: key-value-document-database/anim-access.svg
+      alt: A key-value table where a composite key lets one query return a customer and their orders, contrasted with a scan and a secondary index
+      steps:
+        - say: "One table holds several kinds of item, distinguished by their sort key. Customer c#12 has a profile row and two order rows, all sharing a partition key."
+          hl: [ ka-tbl ]
+          text:
+            ka-reqt: "the layout"
+            ka-reqt2: "pk = c#12  ·  sk = PROFILE | ORDER#<date>#<id>"
+        - say: "First request: fetch one known item. A `GetItem` with the full key is a hash lookup — one item read, single-digit milliseconds, and the cost does not change as the table grows."
+          unhl: [ ka-tbl ]
+          hl: [ ka-i1 ]
+          text:
+            ka-reqt: "request 1 — one known item"
+            ka-reqt2: "GetItem(pk = 'c#12', sk = 'PROFILE')"
+            ka-costt: "items read: 1 · O(1), unaffected by table size"
+          fill:
+            ka-i1: "#e3eedc"
+            ka-costt: "#2f6b3f"
+        - say: "Second request: the customer's recent orders. Because the sort key starts with a type prefix and then the date, every order is adjacent to the profile and in date order."
+          unhl: [ ka-i1 ]
+          hl: [ ka-i2, ka-i3 ]
+          text:
+            ka-reqt: "request 2 — a range within one partition"
+            ka-reqt2: "Query(pk = 'c#12', sk begins_with 'ORDER#')"
+            ka-costt: "items read: 2 · one partition, one sequential read"
+          fill:
+            ka-i1: "#fbfcf8"
+            ka-i2: "#e3eedc"
+            ka-i3: "#e3eedc"
+        - say: "That is the whole trick of single-table design: a composite sort key turns what would have been a join into a read of adjacent rows. The profile and its orders come back in one request."
+          text:
+            ka-costt2: "a join replaced by a sort order chosen in advance"
+            ka-v: "one round trip, one partition, no join — because the key was designed for this question"
+          fill:
+            ka-v: "#2f6b3f"
+            ka-verd: "#e3eedc"
+        - say: "Third request, from support: find the customer in Porto. Nothing in the key mentions a city, so the only way to answer is to look at every item."
+          unhl: [ ka-i2, ka-i3 ]
+          hl: [ ka-i4 ]
+          text:
+            ka-reqt: "request 3 — a field that is not in the key"
+            ka-reqt2: "Scan(filter: city = 'Porto')"
+            ka-costt: "items read: every item in the table"
+            ka-costt2: "the filter runs AFTER the read, so you pay for all of it"
+            ka-v: "a scan costs the whole table and gets worse every week"
+          fill:
+            ka-i2: "#fbfcf8"
+            ka-i3: "#fbfcf8"
+            ka-i4: "#f9e3df"
+            ka-costt: "#c53b3b"
+            ka-v: "#c53b3b"
+            ka-verd: "#f9e3df"
+        - say: "The fix is a secondary index: a second copy of the data, keyed by city. Writes now maintain both, and the index answers the question in one lookup."
+          unhl: [ ka-i4 ]
+          hl: [ ka-idx ]
+          text:
+            ka-idxn: "GSI: by-city"
+            ka-idxt: "pk = city, sk = pk"
+            ka-idxt2: "Dublin → c#12"
+            ka-idxt3: "Porto  → c#71"
+            ka-costt: "items read: 1 · via the index"
+            ka-costt2: "cost moved to the write path, where it is predictable"
+          fill:
+            ka-i4: "#fbfcf8"
+            ka-idx: "#e3eedc"
+            ka-costt: "#2f6b3f"
+            ka-v: "#23362e"
+            ka-verd: "#e8ece2"
+        - say: "With two caveats worth knowing before you rely on it. The index is maintained asynchronously, so it can be a little behind the table, and no strong-read flag changes that."
+          text:
+            ka-idxt4: "eventually consistent — always"
+            ka-v: "a write can be visible in the table and not yet in the index"
+          fill:
+            ka-idxt4: "#c53b3b"
+        - say: "And it is a real copy with its own storage and its own write cost. Five indexes on a hot table means every write is six writes."
+          text:
+            ka-idxt5: "own storage, own write cost, own throughput"
+            ka-costt2: "each index multiplies the cost of every write to the base table"
+        - say: "So the ranking is simple and holds in every store of this shape: design the key for the queries you have, add an index for the ones the key cannot serve, and never let a scan into production code."
+          unhl: [ ka-idx ]
+          text:
+            ka-phase: "key first, index second, scan never"
+            ka-reqt: "the ranking"
+            ka-reqt2: "GetItem / Query  ≫  index  ≫  Scan"
+            ka-costt: "O(1) or O(result)   ·   O(result) + lag   ·   O(table)"
+            ka-costt2: " "
+            ka-v: "a scan that is fast in staging is a scan you have not grown yet"
+          fill:
+            ka-v: "#2f6b3f"
+            ka-verd: "#e3eedc"
+  - anim:
+      id: anim-embed
+      title: 2 · Embed or reference, and the day the choice is made for you
+      svg: key-value-document-database/anim-embed.svg
+      alt: A document with an embedded array growing past the size limit, then split into a referenced collection
+      steps:
+        - say: An article document holds its title, body and author. The author is embedded as a small object — copied, not referenced, because it is read on every page view and almost never changes.
+          hl: [ ke-doc ]
+          text:
+            ke-opt: "reading the article page"
+            ke-opt2: "one query, one document, no join"
+        - say: Comments start arriving and go into an embedded array. Rendering the page is still one read, and adding a comment is a single atomic update.
+          text:
+            ke-d3: '  comments: [ {u: "u-9", t: "great post"} ]'
+            ke-docs: "size: 4.2 KB of 16 MB"
+            ke-opt2: "$push adds a comment atomically — no read-modify-write"
+          fill:
+            ke-d3: "#2f6b3f"
+        - say: "This is embedding at its best: the data is always read together, it is written together, and the document is a natural consistency boundary."
+          text:
+            ke-v: "embed what is read together and written together"
+          fill:
+            ke-v: "#2f6b3f"
+            ke-verd: "#e3eedc"
+        - say: The post reaches the front page. Twelve thousand comments later the array is most of the document, and every read of the article pulls all of them over the wire.
+          unhl: [ ke-doc ]
+          hl: [ ke-docs ]
+          text:
+            ke-d3: '  comments: [ …12,000 objects… ]'
+            ke-docs: "size: 9.4 MB of 16 MB"
+            ke-opt2: "every page view transfers 9.4 MB to show 20 comments"
+            ke-v: "the array was never bounded, so the document was never bounded"
+          fill:
+            ke-docs: "#c53b3b"
+            ke-v: "#c53b3b"
+            ke-verd: "#f9e3df"
+        - say: "Then the hard stop. MongoDB's document limit is 16 MB; DynamoDB's item limit is 400 KB. Writes start failing, and the failure arrives on the most popular content you have."
+          text:
+            ke-docs: "size: 16 MB — write rejected"
+            ke-opt: "the write that fails"
+            ke-opt2: "BSONObjectTooLarge — and only on your best-performing article"
+          fill:
+            ke-doc: "#f9e3df"
+        - say: So the comments move to their own collection, each one a small document carrying the article id. The article document goes back to kilobytes and stops growing.
+          unhl: [ ke-docs ]
+          hl: [ ke-ref ]
+          text:
+            ke-d3: "  commentCount: 12000"
+            ke-docs: "size: 4 KB — bounded again"
+            ke-refn: "comments · one document each"
+            ke-r1: '{ articleId: "a-7", u: "u-9", t: "great post" }'
+            ke-r2: '{ articleId: "a-7", u: "u-3", t: "the LSM part…" }'
+            ke-r3: '{ articleId: "a-7", u: "u-8", t: "typo in §2" }'
+            ke-r4: "… index on { articleId: 1, createdAt: -1 }"
+            ke-refs: "unbounded, and that is now fine"
+          fill:
+            ke-doc: "#e3eedc"
+            ke-docs: "#2f6b3f"
+            ke-ref: "#e8ece2"
+            ke-refn: "#23362e"
+        - say: "The page is now two queries instead of one — the article, then the first page of comments. That is the price, and it is a small one next to transferring nine megabytes."
+          unhl: [ ke-ref ]
+          text:
+            ke-opt: "reading the article page, after the split"
+            ke-opt2: "2 queries: the article (4 KB) + 20 comments (2 KB), both indexed"
+            ke-v: "two bounded reads beat one unbounded read, every time"
+          fill:
+            ke-v: "#2f6b3f"
+            ke-verd: "#e3eedc"
+        - say: "And one guarantee was genuinely lost: the article and its comments are no longer written atomically. Updating a comment and the count together now needs a transaction, or a design that tolerates them drifting."
+          text:
+            ke-opt: "what the split cost"
+            ke-opt2: "no atomic write across the two collections — commentCount can drift"
+            ke-v: "the document boundary is the transaction boundary"
+          fill:
+            ke-v: "#23362e"
+            ke-verd: "#e8ece2"
+        - say: "Which gives the rule. Embed when the child is bounded, read with the parent, and written with it. Reference when it is unbounded, read separately, or large — and decide at design time, because migrating later means rewriting every document."
+          text:
+            ke-phase: "ask one question: is this array bounded by something I control?"
+            ke-opt: "the rule"
+            ke-opt2: "bounded + read together + written together → embed. Otherwise → reference."
+            ke-v: "an unbounded embedded array is a size-limit outage with a delay fuse"
+          fill:
+            ke-v: "#2f6b3f"
+            ke-verd: "#e3eedc"
+concepts:
+  - term: Key-value store
+    short: A distributed hash map — put and get bytes by key, with no server-side understanding of the value.
+    see: [ Document store, Primary key, Scan ]
+    detail: |-
+      The minimal database. Because the engine never parses the value, every operation is a hash lookup and performance is flat as the dataset grows. That simplicity is the feature: Redis, Memcached, etcd and DynamoDB in its plain form all hold latency in the low milliseconds at scales where a query planner would be the bottleneck.
+
+      What you give up is every access path except the key. There is no `WHERE`, no ordering, no aggregation. Any other way of finding data is something you build — a second key pointing at the first, or an index in another system.
+
+      #### The family
+
+      | Store | Distinctive |
+      | --- | --- |
+      | Redis | rich value types, in-memory, single-threaded core |
+      | Memcached | cache only, no persistence |
+      | DynamoDB | managed, partitioned, composite keys |
+      | etcd | small, strongly consistent, for config |
+      | RocksDB | an embedded engine, not a server |
+
+      #### How it relates
+
+      - A **document store** is this plus a value the engine can read into.
+  - term: Document store
+    short: Key-value where the value is JSON the engine understands, enabling indexes, filters and partial updates.
+    see: [ Key-value store, Secondary index, Partial update ]
+    detail: |-
+      The same key-addressed storage, with one addition that changes everything: the engine parses the value. It can therefore index `address.city`, filter on `status = 'pending'`, sort by `createdAt`, update a single nested field without rewriting the document, and run aggregation pipelines.
+
+      The schema stays per-document, so two documents in one collection can have different fields — useful during evolution, and a source of silent bugs when nothing validates the shape. Most production deployments add a schema validator precisely to get back the guarantee they gave up.
+
+      #### What the transparency buys
+
+      | Capability | Key-value | Document |
+      | --- | --- | --- |
+      | Get by key | yes | yes |
+      | Filter by a field | no | yes |
+      | Index a nested field | no | yes |
+      | Update one field | rewrite the value | atomic, in place |
+      | Aggregate server-side | no | yes |
+
+      #### How it relates
+
+      - It keeps the **key-value** access path and adds the ones a **secondary index** provides.
+  - term: Primary key
+    short: The partition key alone, or a partition key plus a sort key — and the only access path that is free.
+    see: [ Sort key, Item collection, Scan ]
+    detail: |-
+      A simple primary key is one attribute, hashed to pick a partition: a pure hash map. A composite primary key adds a sort key, so one partition holds many items in a defined order, and a range query over them is one sequential read.
+
+      The choice of partition key is also a load-distribution decision. Everything sharing a partition key lives on the same physical partition, which is what makes the range query cheap and what makes a popular key a bottleneck.
+
+      #### Key shapes
+
+      | Shape | Gets you |
+      | --- | --- |
+      | `pk` only | get and put one item |
+      | `pk` + `sk` | a sorted collection per `pk` |
+      | `pk` + composite `sk` | several item types, hierarchically ordered |
+      | `pk` with a random suffix | load spread, at the cost of fan-out reads |
+
+      #### How it relates
+
+      - The **sort key** is what makes an **item collection** possible, and a bad partition key is where hot partitions start.
+  - term: Sort key
+    short: The second half of a composite key, ordering items inside a partition and enabling range queries.
+    see: [ Primary key, Item collection, Single-table design ]
+    detail: |-
+      Items with the same partition key are stored sorted by sort key, so `begins_with`, `between` and `>` are all cheap, and results arrive in order with no sort step.
+
+      The standard technique is to build the sort key out of several parts, most significant first: `ORDER#2026-12-01#991`. That one string supports "all orders", "orders in December", and "this specific order" from the same index, because each is a prefix of the next.
+
+      #### Prefix patterns
+
+      | Sort key | Supports |
+      | --- | --- |
+      | `PROFILE` | the single profile item |
+      | `ORDER#<iso-date>#<id>` | all orders, by month, by day, one order |
+      | `v<padded-version>` | latest version with a descending read |
+      | `<type>#<id>` | several child types in one partition |
+
+      #### How it relates
+
+      - Hierarchical sort keys are the mechanism behind **single-table design**.
+  - term: Item collection
+    short: All the items sharing one partition key — the unit that is read together and lives together.
+    see: [ Primary key, Sort key, Single-table design ]
+    detail: |-
+      One `Query` returns the whole collection, or a slice of it, in one request. That is how a customer and their orders, or an order and its line items, come back together without a join.
+
+      It is also a physical limit. In DynamoDB an item collection with a local secondary index cannot exceed 10 GB, and in any store an enormous collection concentrates traffic on one partition. "What bounds the size of this collection?" is a question to answer at design time.
+
+      #### Bounds
+
+      | Store | Limit |
+      | --- | --- |
+      | DynamoDB item | 400 KB |
+      | DynamoDB collection with an LSI | 10 GB |
+      | MongoDB document | 16 MB |
+      | Cosmos DB logical partition | 20 GB |
+
+      #### How it relates
+
+      - It is what a **sort key** makes possible and what **single-table design** is built out of.
+  - term: Single-table design
+    short: Putting several entity types in one table, keyed so that each access pattern is one query.
+    see: [ Item collection, Sort key, Secondary index ]
+    detail: |-
+      The native DynamoDB modelling style. Rather than a table per entity, you use one table whose partition key is generic (`pk`) and whose sort key encodes type and ordering. A customer, their orders and those orders' line items all share a partition and come back in a single `Query`.
+
+      It is powerful and genuinely hard. It requires knowing every access pattern in advance, it makes the data unreadable without the documentation, and adding an unforeseen pattern can mean a new index or a backfill. Many teams use several tables and a couple of indexes, which is slower in round trips and much easier to change. Choose deliberately rather than by fashion.
+
+      #### Trade-offs
+
+      | | Single table | Table per entity |
+      | --- | --- | --- |
+      | Round trips | fewest | more |
+      | Cost per request | lowest | higher |
+      | Readability | poor | good |
+      | New access pattern | often a backfill | add a table or index |
+
+      #### How it relates
+
+      - It is **item collections** and hierarchical **sort keys** used systematically.
+  - term: Embedding
+    short: Nesting related data inside the parent document so it is read and written as one unit.
+    see: [ Referencing, Document size limit, Partial update ]
+    detail: |-
+      The default in a document store, and usually correct. One read returns everything the screen needs, one write updates it atomically, and there is no join to plan. Embed when the child is bounded, is read with the parent, and is written with the parent.
+
+      The failure mode is the unbounded array, which the second animation walks through: comments, events, audit entries, anything that grows with time. It works beautifully until it does not, and the failure lands on your most popular documents.
+
+      #### Decide with three questions
+
+      | Question | Embed if |
+      | --- | --- |
+      | Is the child count bounded? | yes, by something you control |
+      | Is it read with the parent? | always or nearly always |
+      | Is it written with the parent? | yes — you want atomicity |
+      | Is it queried on its own? | no |
+
+      #### How it relates
+
+      - The alternative is **referencing**, and the hard limit that forces it is the **document size limit**.
+  - term: Referencing
+    short: Storing related data in its own document or collection and linking by id.
+    see: [ Embedding, Document size limit, Transactions ]
+    detail: |-
+      The normalised option. The child documents are bounded individually, can be queried and paged on their own, and can be written without touching the parent. The costs are an extra query and the loss of atomicity between parent and child.
+
+      Document stores have no server-side join worth relying on — MongoDB's `$lookup` exists but is a left outer join evaluated per document and is not a substitute for a relational engine. Expect to issue two queries and combine in application code.
+
+      #### What it costs and buys
+
+      | Aspect | Effect |
+      | --- | --- |
+      | Reads | one extra round trip |
+      | Writes | independent, no document rewrite |
+      | Atomicity | gone, unless you use a transaction |
+      | Growth | unbounded children are fine |
+
+      #### How it relates
+
+      - It is what **embedding** turns into once an array stops being bounded.
+  - term: Document size limit
+    short: A hard ceiling per document or item — 16 MB in MongoDB, 400 KB in DynamoDB — that an unbounded array will find.
+    see: [ Embedding, Referencing, Item collection ]
+    detail: |-
+      These limits exist because a document is the unit of transfer and of atomic write; an unbounded one would make every read and every write unbounded. Hitting the limit is not a tuning problem, it is a modelling error surfacing late.
+
+      Well before the ceiling, large documents hurt. Every read transfers the whole thing unless you project fields, every write rewrites it unless you use a partial update, and memory pressure rises across the cluster. Treat a few hundred kilobytes as the practical warning line.
+
+      #### Limits
+
+      | Store | Limit |
+      | --- | --- |
+      | MongoDB document | 16 MB |
+      | DynamoDB item | 400 KB |
+      | Cosmos DB item | 2 MB |
+      | Couchbase document | 20 MB |
+      | Practical comfort | under ~100 KB |
+
+      #### How it relates
+
+      - It is the hard stop that converts an **embedding** decision into a **referencing** one.
+  - term: Secondary index
+    short: A second copy of the data keyed differently, so a non-key field becomes a cheap access path.
+    see: [ Scan, Primary key, Partial update ]
+    detail: |-
+      Without one, finding items by a non-key attribute means reading everything. An index is the fix, and it is physically a second table the engine maintains for you: its own storage, its own write cost, and in DynamoDB its own throughput.
+
+      Two gotchas are worth memorising. Global secondary indexes are eventually consistent in every store that has them — you cannot request a strong read on one. And a GSI with a throughput ceiling that is exceeded will throttle writes to the *base table*, which is a surprising way to take an application down.
+
+      #### Index types
+
+      | Type | Key | Consistency |
+      | --- | --- | --- |
+      | DynamoDB GSI | any attributes | eventual only |
+      | DynamoDB LSI | same `pk`, different `sk` | strong available |
+      | MongoDB single-field | one field | synchronous |
+      | MongoDB compound | several, order matters | synchronous |
+      | MongoDB partial | a filtered subset | smaller, cheaper |
+
+      #### How it relates
+
+      - It is the sanctioned alternative to a **scan** for a query the **primary key** cannot serve.
+  - term: Scan
+    short: Reading every item and filtering afterwards — the operation that is fine in staging and fatal in production.
+    see: [ Secondary index, Primary key, Provisioned capacity ]
+    detail: |-
+      A scan reads the whole table and applies the filter after the read, so you pay for every item examined, not every item returned. Its cost grows with the data, which means it passes review on a small table and becomes an incident eighteen months later.
+
+      It is legitimate for one-off migrations, nightly exports and genuinely tiny tables. Everywhere else, a scan in the request path is a missing index.
+
+      #### Cost shape
+
+      | Operation | Cost |
+      | --- | --- |
+      | `GetItem` | 1 item |
+      | `Query` | items matched in the partition |
+      | `Query` on an index | items matched in the index |
+      | `Scan` with a filter | every item in the table |
+
+      #### How it relates
+
+      - A **secondary index** exists precisely to turn one of these into a **query**.
+  - term: Partial update
+    short: Changing one field server-side, without reading and rewriting the whole document.
+    see: [ Document store, Embedding, Optimistic concurrency ]
+    detail: |-
+      `$set`, `$inc`, `$push` in MongoDB and `UpdateExpression` in DynamoDB apply a change in place, atomically, on the server. Besides being far cheaper than rewriting a large document, this closes the lost-update race: two concurrent `$inc` operations both count, whereas two read-modify-write cycles lose one.
+
+      Conditional expressions extend this into a compare-and-set: "decrement stock only if stock is greater than zero" succeeds or fails atomically, with no lock and no transaction.
+
+      #### Operators worth knowing
+
+      | Need | MongoDB | DynamoDB |
+      | --- | --- | --- |
+      | Set a field | `$set` | `SET #a = :v` |
+      | Increment | `$inc` | `ADD #n :one` |
+      | Append to an array | `$push` with `$slice` | `list_append` |
+      | Conditional write | `updateOne` with a filter | `ConditionExpression` |
+
+      #### How it relates
+
+      - It is what makes **embedding** a large document affordable, and the safe alternative to read-modify-write.
+  - term: Optimistic concurrency
+    short: Write only if the version you read is still current — the portable way to avoid lost updates.
+    see: [ Partial update, Transactions, Consistency level ]
+    detail: |-
+      Read a document with its `version`, make changes, and write with a condition that the version is unchanged, incrementing it. If another writer got there first the condition fails, and you re-read and retry. No locks, no coordination, and it works identically in every store on this page.
+
+      Use it whenever a change depends on what you read. The alternative — read, modify, write unconditionally — silently discards a concurrent update, and the discarded one is never reported anywhere.
+
+      #### Pattern
+
+      ```javascript
+      db.carts.updateOne(
+        { _id: id, version: 7 },                     // the version I read
+        { $set: { items: next }, $inc: { version: 1 } }
+      )
+      // matchedCount === 0  →  someone else won; re-read and retry
+      ```
+
+      #### How it relates
+
+      - It is a **partial update** with a condition, and the cheap substitute for a **transaction**.
+  - term: Transactions
+    short: Multi-document atomicity exists in these stores, but it is bounded, costlier, and not the default.
+    see: [ Optimistic concurrency, Embedding, Referencing ]
+    detail: |-
+      MongoDB supports multi-document ACID transactions across collections and shards; DynamoDB offers `TransactWriteItems` for up to 100 items. Both are real, and both are deliberately limited — they cost roughly twice a plain write and do not scale like one.
+
+      The intended design is to make them unnecessary. If the things that must change together live in one document, atomicity comes for free. Reaching for transactions frequently is usually a sign that the document boundary is drawn in the wrong place.
+
+      #### Limits
+
+      | Store | Scope | Cost |
+      | --- | --- | --- |
+      | MongoDB | multi-document, multi-shard | ~2x, plus 60 s default limit |
+      | DynamoDB | up to 100 items, one region | 2x the capacity units |
+      | Cosmos DB | one logical partition | via a stored procedure |
+      | Redis | `MULTI`/`EXEC`, no rollback | cheap, weak |
+
+      #### How it relates
+
+      - Needing one often means **embedding** was the right call and **referencing** was chosen instead.
+  - term: Schema-on-read
+    short: No enforced shape at write time — the document carries its own structure, and the reader copes.
+    see: [ Document store, Schema validation, Partial update ]
+    detail: |-
+      Flexibility is the selling point: add a field to new documents without migrating old ones, and let different versions coexist. It genuinely helps during rapid iteration and for data whose shape varies by nature, such as product attributes across categories.
+
+      The cost is that nothing enforces anything. A typo in a field name creates a new field rather than an error, a value changes type between documents, and the reader discovers it at runtime. Every long-lived collection ends up with a version field and defensive parsing.
+
+      #### Managing it
+
+      | Practice | Why |
+      | --- | --- |
+      | A `schemaVersion` field | lets readers branch, and migrations target |
+      | Schema validation | catches typos and type drift at write time |
+      | A single write path | the shape is enforced in one place |
+      | Lazy migration on read | no big-bang backfill |
+
+      #### How it relates
+
+      - **Schema validation** is how most teams put a floor under it.
+  - term: Schema validation
+    short: An optional, declarative shape check at write time — flexibility with a floor under it.
+    see: [ Schema-on-read, Document store, Embedding ]
+    detail: |-
+      MongoDB's `$jsonSchema` validator rejects documents that do not match a declared shape, with a choice of strict or warning mode. It restores required fields, types and enumerations without restoring the migration pain of a fixed schema, since you can add optional fields freely.
+
+      The usual rollout is to add a validator in warning mode, watch the logs for existing violations, fix them, and then switch to strict. Doing it the other way round rejects writes you did not know you were making.
+
+      #### What it can check
+
+      | Rule | Example |
+      | --- | --- |
+      | Required fields | `required: ["tenantId", "createdAt"]` |
+      | Types | `bsonType: "decimal"` |
+      | Enumerations | `enum: ["pending","shipped"]` |
+      | Ranges and patterns | `minimum`, `pattern` |
+
+      #### How it relates
+
+      - It is the guard rail that makes **schema-on-read** survivable past the first year.
+  - term: TTL
+    short: A per-item expiry the store enforces in the background, deleting data without a cleanup job.
+    see: [ Partial update, Change streams, Provisioned capacity ]
+    detail: |-
+      Set a timestamp attribute and the store removes the item once it passes. It is the correct mechanism for sessions, carts, verification codes, caches and any retention policy.
+
+      Deletion is not instant. DynamoDB typically removes items within 48 hours of expiry and they remain readable until then, so anything security-relevant must also be filtered in the query. MongoDB's TTL monitor runs about every 60 seconds.
+
+      #### Behaviour
+
+      | Store | Mechanism | Delay |
+      | --- | --- | --- |
+      | DynamoDB | TTL attribute, epoch seconds | up to 48 h |
+      | MongoDB | TTL index on a date field | ~60 s |
+      | Cosmos DB | per-item or per-container `ttl` | prompt |
+      | Redis | `EXPIRE` | lazy plus sampled |
+
+      #### How it relates
+
+      - TTL deletions appear in **change streams**, which is how archival pipelines are usually built.
+  - term: Change streams
+    short: An ordered feed of writes you can subscribe to, turning the database into an event source.
+    see: [ TTL, Transactions, Secondary index ]
+    detail: |-
+      DynamoDB Streams, MongoDB change streams and the Cosmos DB change feed all expose inserts, updates and deletes as a durable, resumable, ordered log per partition. They are how you keep a search index in sync, maintain a materialised view, fan out notifications, or replicate to an analytics store — without dual writes.
+
+      Crucially, this gives you the outbox pattern for free: the event is derived from the committed write, so there is no window in which the data changed and the event was lost.
+
+      #### Uses
+
+      | Use | Note |
+      | --- | --- |
+      | Keep OpenSearch in sync | the standard pattern |
+      | Materialised aggregates | counts, rollups |
+      | Notify other services | ordered per partition key |
+      | Archive before TTL deletion | delete events included |
+
+      #### How it relates
+
+      - It makes the outbox pattern unnecessary, because the log is the commit.
+  - term: Provisioned capacity
+    short: Throughput you buy per table or partition — and the thing that throttles when a key gets hot.
+    see: [ Scan, Secondary index, Primary key ]
+    detail: |-
+      DynamoDB's capacity units and Cosmos DB's request units price every read and write. Capacity is shared across partitions, but a single partition has its own ceiling — in DynamoDB, 3,000 read units and 1,000 write units per second — so one popular key can throttle while the table as a whole looks idle.
+
+      On-demand mode removes the planning but not the per-partition limit. Adaptive capacity helps with sustained skew and does nothing for a sudden spike.
+
+      #### Units
+
+      | Operation | Cost |
+      | --- | --- |
+      | Strongly consistent read, 4 KB | 1 RCU |
+      | Eventually consistent read, 4 KB | 0.5 RCU |
+      | Write, 1 KB | 1 WCU |
+      | Transactional write | 2x |
+
+      #### How it relates
+
+      - Per-partition ceilings are why a hot partition shows up as throttling long before the table is full.
+  - term: Consistency level
+    short: Most of these stores default to eventually consistent reads, with a stronger option per request.
+    see: [ Secondary index, Transactions, Optimistic concurrency ]
+    detail: |-
+      DynamoDB reads are eventually consistent unless you pass `ConsistentRead`, which doubles the cost. MongoDB has read and write concerns, with `majority` the safe pairing. Cosmos DB exposes five named levels and defaults to session consistency.
+
+      The rule that catches people everywhere: secondary indexes are eventually consistent, with no override. A write can be visible by primary key and not yet through the index, so a read-after-write flow that goes via an index will intermittently find nothing.
+
+      #### Defaults
+
+      | Store | Default read |
+      | --- | --- |
+      | DynamoDB | eventually consistent |
+      | DynamoDB GSI | eventually consistent, no override |
+      | MongoDB | `local` on the primary |
+      | Cosmos DB | session |
+
+      #### How it relates
+
+      - The models and their costs are covered in detail by eventual consistency.
+  - term: JSONB in PostgreSQL
+    short: Document storage inside a relational database — often the right answer before adopting a document store.
+    see: [ Document store, Schema validation, Secondary index ]
+    detail: |-
+      PostgreSQL stores JSONB in a parsed binary form, indexes it with GIN, and supports containment and path queries. You get documents where documents help, columns and constraints where they help, joins when you need them, and real transactions throughout — in one system you already run.
+
+      The honest limits are write scaling and sharding: one primary takes all the writes, and horizontal scaling means Citus or manual sharding. If that ceiling is far away, this is usually the pragmatic choice.
+
+      ```sql
+      CREATE INDEX ix_prefs ON users USING gin (prefs jsonb_path_ops);
+      SELECT * FROM users WHERE prefs @> '{"plan":"pro"}';
+      ```
+
+      #### When it is enough
+
+      | Situation | Verdict |
+      | --- | --- |
+      | Mixed relational and flexible data | ideal |
+      | Writes within one primary's capacity | ideal |
+      | Need horizontal write scaling | use a document store |
+      | Need global multi-region writes | use a document store |
+
+      #### How it relates
+
+      - It is the option to rule out first, before choosing a **document store** for flexibility alone.
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: if you cannot name the access pattern a key serves, the key is wrong
+  groups:
+    - group: Key-value access (DynamoDB)
+      items:
+        - lang: csharp
+          code: |-
+            // one known item: a hash lookup, flat cost at any table size
+            var profile = await ctx.LoadAsync<Customer>("c#12", "PROFILE");
+
+            // a range within one partition: the orders sit next to the profile
+            var orders = await ctx.QueryAsync<Order>("c#12",
+                QueryOperator.BeginsWith, ["ORDER#"]).GetRemainingAsync();
+
+            // what you must never ship: the filter runs after reading everything
+            // var all = await ctx.ScanAsync<Customer>([new ScanCondition("City", ...)]);
+          what: The first two cost what they return. The third costs the whole table, and passes code review because the table is small today.
+        - lang: python
+          code: |-
+            # composite sort keys answer several questions from one index
+            table.query(
+                KeyConditionExpression=Key("pk").eq("c#12")
+                                       & Key("sk").begins_with("ORDER#2026-12"),
+                ScanIndexForward=False,        # newest first, no sort step
+                Limit=20,
+            )
+          what: "`ORDER#<date>#<id>` supports all orders, one month, or one order — each is a prefix of the next."
+    - group: Conditional and atomic writes
+      items:
+        - lang: csharp
+          code: |-
+            // compare-and-set: decrement only if there is stock. No lock, no transaction.
+            await dynamo.UpdateItemAsync(new UpdateItemRequest
+            {
+                TableName = "inventory",
+                Key = new() { ["pk"] = new AttributeValue("sku#991") },
+                UpdateExpression    = "SET stock = stock - :one",
+                ConditionExpression = "stock >= :one",
+                ExpressionAttributeValues = new() { [":one"] = new AttributeValue { N = "1" } },
+            });
+            // ConditionalCheckFailedException  ->  someone else took the last one
+          what: The condition is evaluated on the server with the write. Read-then-write in application code loses this race regularly under load.
+        - lang: python
+          code: |-
+            # MongoDB: optimistic concurrency, portable to any store on this page
+            res = carts.update_one(
+                {"_id": cart_id, "version": seen_version},
+                {"$set": {"items": new_items}, "$inc": {"version": 1}},
+            )
+            if res.matched_count == 0:
+                raise ConcurrentModification()     # re-read and retry
+          what: Three extra characters of code that turn a silent lost update into an explicit retry.
+        - lang: csharp
+          code: |-
+            // bounded embedded array: push and trim in one atomic operation
+            await events.UpdateOneAsync(
+                Builders<Device>.Filter.Eq(d => d.Id, deviceId),
+                Builders<Device>.Update.PushEach(
+                    d => d.RecentEvents, [newEvent], slice: -50));   // keep the last 50
+          what: "`$push` with `$slice` is how you embed a feed safely: the array has a ceiling built into the write itself."
+    - group: Document queries and indexes
+      items:
+        - lang: python
+          code: |-
+            # compound index: field order decides what it can serve
+            articles.create_index([("articleId", 1), ("createdAt", -1)])
+
+            # served entirely by the index above
+            comments.find({"articleId": "a-7"}).sort("createdAt", -1).limit(20)
+
+            # NOT served: a sort on a field the index does not order by
+            # comments.find({"articleId": "a-7"}).sort("score", -1)
+          what: "An index on (a, b) serves a filter on `a`, and on `a` plus `b` — never on `b` alone. Prefix order is the whole rule."
+        - lang: csharp
+          code: |-
+            // project only what the screen needs: large documents transfer in full otherwise
+            var slim = await articles
+                .Find(a => a.Id == id)
+                .Project<ArticleHeader>(Builders<Article>.Projection
+                    .Include(a => a.Title).Include(a => a.Author).Exclude("_id"))
+                .FirstOrDefaultAsync();
+          what: A projection is the difference between transferring 4 KB and 9 MB on a document that grew an embedded array.
+        - lang: python
+          code: |-
+            # explain() is the only honest answer about whether an index is used
+            articles.find({"tags": "lsm"}).explain()["queryPlanner"]["winningPlan"]
+            # IXSCAN  -> index used
+            # COLLSCAN -> full collection scan, regardless of how fast it feels today
+          what: Run it on a realistically sized collection. On 10,000 documents everything looks fast, including the scans.
+    - group: Schema validation and TTL
+      items:
+        - lang: python
+          code: |-
+            db.command({
+              "collMod": "orders",
+              "validator": {"$jsonSchema": {
+                 "bsonType": "object",
+                 "required": ["tenantId", "status", "createdAt"],
+                 "properties": {
+                   "status":   {"enum": ["pending", "shipped", "cancelled"]},
+                   "tenantId": {"bsonType": "string"},
+                   "total":    {"bsonType": "decimal", "minimum": 0},
+                 }}},
+              "validationAction": "warn",     # start here; read the logs; then "error"
+            })
+          what: Flexible schemas still need a floor. Warning mode first, because strict mode will reject writes you did not know existed.
+        - code: |-
+            # MongoDB: delete sessions 30 days after creation
+            db.sessions.createIndex({ createdAt: 1 }, { expireAfterSeconds: 2592000 })
+
+            # DynamoDB: an epoch-seconds attribute, enabled once per table
+            aws dynamodb update-time-to-live --table-name sessions \
+              --time-to-live-specification "Enabled=true,AttributeName=expiresAt"
+          what: DynamoDB can take up to 48 hours to delete. Expired items are still readable, so filter on the expiry in the query as well.
+    - group: Change streams
+      items:
+        - lang: csharp
+          code: |-
+            // resume from where you stopped: the token is the whole reliability story
+            var options = new ChangeStreamOptions { ResumeAfter = savedToken };
+            using var cursor = await orders.WatchAsync(options, ct);
+
+            await cursor.ForEachAsync(async change =>
+            {
+                await search.IndexAsync(change.FullDocument, ct);
+                await SaveTokenAsync(change.ResumeToken, ct);   // after the work, not before
+            }, ct);
+          what: Saving the token after the side effect gives at-least-once delivery. Saving it first gives silent loss on a crash.
+        - lang: python
+          code: |-
+            # DynamoDB Streams via Lambda: no dual write, no outbox table
+            def handler(event, _):
+                for rec in event["Records"]:
+                    if rec["eventName"] in ("INSERT", "MODIFY"):
+                        index(deserialize(rec["dynamodb"]["NewImage"]))
+                    elif rec["eventName"] == "REMOVE":
+                        # includes TTL deletions - archive them here
+                        drop(rec["dynamodb"]["Keys"])
+          what: The stream is derived from the committed write, so there is no window where the data changed and the event was lost.
+    - group: PostgreSQL JSONB, for comparison
+      items:
+        - code: |-
+            CREATE TABLE users (
+              id        bigint PRIMARY KEY,
+              tenant_id text NOT NULL,            -- columns where the shape is known
+              email     citext UNIQUE NOT NULL,
+              prefs     jsonb NOT NULL DEFAULT '{}'   -- documents where it is not
+            );
+
+            CREATE INDEX ix_users_prefs ON users USING gin (prefs jsonb_path_ops);
+
+            SELECT * FROM users WHERE prefs @> '{"plan":"pro"}';   -- uses the GIN index
+          what: Columns and constraints where the shape is stable, JSONB where it is not — with joins and real transactions over both.
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - Predictable low-millisecond reads by key, regardless of how large the dataset gets.
+      - Horizontal write scaling by partition, with no single primary to outgrow.
+      - A self-contained document is one read and one atomic write for a whole screen.
+      - Flexible schemas let the shape evolve without a migration on every change.
+      - Managed options (DynamoDB, Atlas, Cosmos DB) remove most operational work.
+      - Change streams give an ordered event feed with no dual-write problem.
+  bad:
+    heading: Cons
+    items:
+      - No real joins — related data means a second query and application-side assembly.
+      - Access patterns must be known in advance; an unplanned query means an index or a backfill.
+      - Secondary indexes are extra storage, extra write cost and eventually consistent.
+      - Nothing enforces a schema unless you add validation, so typos become new fields.
+      - Hard size limits per document or item punish unbounded embedded arrays.
+      - Cross-document transactions exist but are limited and roughly twice the cost.
+useCases:
+  - title: Session and token storage
+    body: Keyed by session id, read on every request, written on most, and expiring on their own. Redis or DynamoDB with a TTL is exactly the right shape — no joins, no queries, no cleanup job, and flat latency under any load.
+  - title: A product catalogue with varying attributes
+    body: A book has an ISBN, a shirt has a size, a laptop has a chipset. One document per product with a nested attribute object avoids either fifty sparse columns or an entity-attribute-value table, and category-specific indexes keep the filters fast.
+  - title: User profiles and preferences
+    body: Read by user id on every page load, written rarely, and a natural aggregate. One document holds the profile, settings and feature flags — one read fills the whole screen, and a partial update changes one setting without rewriting the rest.
+  - title: Event and activity history
+    body: Partition by subject, sort by time, add a TTL. Writes are appends, reads are "the last N for this subject", and a change stream feeds the search index — all without a join anywhere in the design.
+  - title: A shopping cart
+    body: One document per cart, items embedded and bounded by what a person will plausibly buy. Adding an item is an atomic `$push`, the whole cart is one read, and a TTL cleans up abandoned ones with no scheduled job.
+when:
+  note: can you name every query up front? yes → here. no → PostgreSQL, and revisit later.
+  good:
+    heading: Use it when…
+    items:
+      - Access is overwhelmingly by a known key, or by a small fixed set of patterns.
+      - The data forms natural self-contained aggregates that are read together.
+      - Write volume or regional spread exceeds what one relational primary can serve.
+      - The shape varies per record and a fixed schema would be mostly null columns.
+      - You want managed operations and predictable latency more than query flexibility.
+  bad:
+    heading: Avoid it when…
+    items:
+      - Queries are ad-hoc or analytical. Use **PostgreSQL**, or a warehouse for reporting.
+      - Many-to-many relationships are central to the domain. Use **a relational database**.
+      - Transactions must routinely span several entities. Use **a relational database**.
+      - Write volume fits comfortably on one primary and you want flexibility. Use **PostgreSQL with JSONB**.
+      - Writes are enormous, append-only and strictly time-ordered. Use **a wide-column database**.
+gotchas:
+  items:
+    - mistake: An unbounded embedded array
+      why: Comments, events and audit entries grow forever. Every read transfers the whole document, every write rewrites it, and eventually a 16 MB or 400 KB limit rejects writes on your most popular record.
+      fix: embed only arrays bounded by something you control, and cap them in the write itself with `$push` plus `$slice`. Move unbounded children to their own collection with an index on the parent id.
+    - mistake: A scan in the request path
+      why: It reads every item and filters afterwards, so cost grows with the table rather than with the result. It is instant on a developer's data and a slow-motion outage a year later.
+      fix: add a secondary index, or change the key design. Ban `Scan` and `COLLSCAN` in review, and check with `explain()` against a realistically sized collection.
+    - mistake: Expecting a strong read from a global secondary index
+      why: GSIs are maintained asynchronously in every store that has them, and no consistency flag applies. A read-after-write that goes through an index will intermittently find nothing.
+      fix: read by primary key when recency matters, and design flows so the write path returns the key it just created rather than searching for it.
+    - mistake: Read-modify-write on a document
+      why: Two concurrent updaters both read version 7, both write their own result, and one change vanishes with no error anywhere.
+      fix: use server-side operators (`$inc`, `$push`, `ADD`) or add a version to the filter and retry when nothing matched. Both are a few characters.
+    - mistake: Choosing single-table design because it is idiomatic
+      why: It is excellent when every access pattern is known and stable, and brutal when they are not. The data becomes unreadable without documentation, and a new pattern can mean a new index plus a backfill.
+      fix: use it when the patterns are genuinely fixed and the request volume justifies it. Otherwise use several tables and a couple of indexes, and accept the extra round trip.
+    - mistake: No schema validation at all
+      why: A typo creates a new field instead of an error, a field changes type between documents, and the reader discovers it in production. The flexibility that helped in month one costs you in year two.
+      fix: add a `$jsonSchema` validator for required fields, types and enums. Start in warning mode, fix what it reports, then switch to strict.
+    - mistake: Treating `$lookup` as a join
+      why: It is a left outer join evaluated per input document, so it can be very slow on large collections and does not behave like a relational join under load.
+      fix: embed what is read together, or do two queries and assemble in code. If joins are central to the domain, this is the wrong database.
+    - mistake: A partition key with no spread
+      why: Everything under one key lives on one physical partition with its own throughput ceiling — about 3,000 reads and 1,000 writes per second in DynamoDB. One popular key throttles while the table looks idle.
+      fix: include something high-cardinality in the partition key, or add a write-sharding suffix and fan out on read. Watch per-partition throttling, not just table-level metrics.
+alternatives:
+  columns:
+    - Store
+    - Best for
+    - Complexity
+    - Cost / license
+    - Key difference vs a document store
+  rows:
+    - self: true
+      cells:
+        - "**Key-value / document**"
+        - known access patterns, self-contained aggregates
+        - Medium
+        - managed, per-request; or SSPL / BSL to self-host
+        - —
+    - cells:
+        - "**PostgreSQL + JSONB**"
+        - mixed relational and flexible data
+        - Low
+        - free
+        - Joins, constraints and transactions; one primary takes all the writes
+    - cells:
+        - "**Wide-column (Cassandra)**"
+        - enormous append-heavy write volume
+        - High
+        - Apache 2.0
+        - Linear write scaling, at the cost of all ad-hoc querying
+    - cells:
+        - "**Redis**"
+        - caching, sessions, counters, queues
+        - Low
+        - BSD / RSAL depending on edition
+        - In-memory first — speed over durability and dataset size
+    - cells:
+        - "**DynamoDB**"
+        - AWS workloads with fixed access patterns
+        - Low to run
+        - per-request or provisioned
+        - Fewer query features than MongoDB, far less operational work
+    - cells:
+        - "**MongoDB / Atlas**"
+        - flexible documents with varied queries
+        - Medium
+        - SSPL, or managed
+        - Richest document query surface; needs index discipline
+    - cells:
+        - "**ClickHouse**"
+        - analytics over events
+        - Medium
+        - Apache 2.0
+        - Columnar, built for scans — the opposite read pattern
+  notes:
+    - "**Pick PostgreSQL with JSONB** first unless you have a concrete reason not to; it covers most \"we need flexible documents\" cases without a second database."
+    - "**Pick DynamoDB** on AWS when the access patterns are fixed and you want capacity planning instead of operations."
+    - "**Pick MongoDB** when the queries are varied and will keep changing, and you are prepared to own index design."
+    - "**Pick Redis** when the data is hot, small and disposable — and never as the system of record without thinking hard about persistence."
+    - "**Pick a wide-column store** when write volume is the binding constraint and the queries are few and fixed."
+resources:
+  - url: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/best-practices.html
+    title: DynamoDB — Best practices for design and architecture
+    why: the official treatment of key design, item collections, single-table modelling and hot partitions.
+  - url: https://www.mongodb.com/docs/manual/data-modeling/
+    title: MongoDB — Data modelling
+    why: embedding versus referencing, with the patterns and anti-patterns named and worked through.
+  - url: https://www.alexdebrie.com/posts/dynamodb-single-table-design/
+    title: Alex DeBrie — Single-table design in DynamoDB
+    why: the clearest explanation of the technique, including an honest section on when not to use it.
+  - url: https://www.postgresql.org/docs/current/datatype-json.html
+    title: PostgreSQL — JSON types
+    why: what you get if you keep documents inside the relational database, including GIN indexing and containment.
+  - url: https://learn.microsoft.com/en-us/azure/cosmos-db/nosql/modeling-data
+    title: Azure Cosmos DB — Modelling data
+    why: a good independent treatment of the same embed-or-reference decision, with request-unit costs attached.
+  - url: https://www.mongodb.com/docs/manual/changeStreams/
+    title: MongoDB — Change streams
+    why: how to turn the database into an ordered event source, including resume tokens and failure handling.

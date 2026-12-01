@@ -1,0 +1,999 @@
+title: Anti-Corruption Layer
+slug: anti-corruption-layer
+tagline: Their model stops at your door. One file knows both languages; nothing else does.
+asof: Dec 2026 · the pattern from Eric Evans' Domain-Driven Design (2003), still unchanged
+description: "Anti-corruption layer cheatsheet: translating between bounded contexts, facade and adapter structure, context mapping, model leakage, contract tests and using the layer as a strangler-fig seam."
+aliases:
+  - Anti-Corruption Layer
+  - anticorruption layer
+  - ACL
+  - ACL pattern
+  - context map
+  - bounded context integration
+  - translation layer
+  - conformist
+  - open-host service
+  - published language
+  - strangler fig
+keywords:
+  - anti-corruption layer
+  - domain-driven design
+  - bounded context
+  - legacy integration
+  - adapter
+  - context mapping
+  - strangler fig
+  - architecture
+  - refactoring
+  - microservices
+related: [ domain-driven-design, modular-monolith, backend-for-frontend, sidecar-pattern, saga-pattern ]
+overview:
+  - "Every integration is a meeting of two models. A legacy mainframe has `CUST_STAT_CD`; you have a `Customer` with a `Status`. A payment provider has its own idea of what a refund is; so does your finance team. Neither model is wrong — they were built for different purposes, by different people, at different times."
+  - "The failure mode is not conflict but seepage. Without a boundary, the easiest thing is to pass their objects around, name your fields after theirs, and adopt their quirks. Within a year their model *is* your model, their outage is your outage, and a change on their side means a change in forty files on yours."
+  - "An **anti-corruption layer** is a deliberate translation boundary. Inside it live a facade (the interface you wish they had), a translator (their model to yours and back) and an adapter (their transport, auth, errors and retries). Outside it, nothing knows the other system exists. It is the most expensive relationship in a context map and the one that preserves the most freedom — including the freedom to replace them later."
+footnote: "The term is Eric Evans'. The structure is ordinary — facade, adapter, mapper — and the discipline is what makes it a pattern rather than a folder: no type from the other system may cross the line, in either direction."
+architecture:
+  svg: anti-corruption-layer/architecture.svg
+  alt: A bounded context protected by an anti-corruption layer that translates between its own domain model and an external system's model
+  caption: Three small pieces, one rule — only this layer knows both languages.
+howItWorks:
+  - md: The first animation shows what happens without the layer, and what changes when you add one. The second is the second payoff, which is usually what finally justifies the cost — the layer is a seam you can migrate through.
+  - note: "\"we'll clean it up later\" — you will not, because by then forty files depend on it"
+  - anim:
+      id: anim-leak
+      title: 1 · Model leakage, and the boundary that stops it
+      svg: anti-corruption-layer/anim-leak.svg
+      alt: A legacy model leaking through application code, contrasted with the same call routed through an anti-corruption layer
+      steps:
+        - say: A new ordering service needs customer status and credit limit, and they live on a mainframe nobody has changed since 1998.
+          hl: [ al-leg ]
+          text:
+            al-l5: "and the SOAP contract is generated from COBOL copybooks"
+        - say: The quickest path works immediately. Generate a client, call it, and use what comes back.
+          unhl: [ al-leg ]
+          hl: [ al-dom ]
+          text:
+            al-d1: "var rec = await _mainframe.GetCustRecAsync(id);"
+            al-d2: 'if (rec.CUST_STAT_CD == "A") { … }'
+            al-d3: "var limit = rec.CR_LIM_AMT / 100m;   // cents, probably"
+            al-d4: " "
+            al-d5: " "
+            al-v: "it compiles, it works, and it ships this afternoon"
+        - say: Two sprints later, `CUSTREC` is in the order service, the pricing service and three test fixtures. Nobody decided this; it just kept being the shortest path.
+          unhl: [ al-dom ]
+          hl: [ al-spread ]
+          text:
+            al-s1: "OrderService.cs      — checks CUST_STAT_CD == \"A\""
+            al-s2: "PricingRules.cs      — divides CR_LIM_AMT by 100"
+            al-s3: "CheckoutController   — returns CUSTREC straight to the browser"
+            al-v: "their model is now your model, in 14 files and a public API response"
+          fill:
+            al-s1: "#c53b3b"
+            al-s2: "#c53b3b"
+            al-s3: "#c53b3b"
+            al-v: "#c53b3b"
+            al-verd: "#f9e3df"
+        - say: "Then the costs arrive together. A fourth status code appears that nobody documented, and `\"X\"` silently means \"not active\" in some places and \"unknown\" in others."
+          text:
+            al-l2: 'CUST_STAT_CD: "X"   ← new, undocumented'
+            al-s1: "OrderService.cs      — treats \"X\" as inactive"
+            al-s2: "PricingRules.cs      — treats \"X\" as active"
+            al-foot: "the same code means two different things in two files, and both compile"
+          fill:
+            al-l2: "#c53b3b"
+        - say: "And the mainframe's habits became yours. Its `RTN_CD` conventions, its cents-or-pounds ambiguity and its nulls are now load-bearing in your business logic."
+          text:
+            al-s3: "every caller repeats the RTN_CD check, slightly differently"
+            al-foot: "when the mainframe is finally replaced, every one of these files changes"
+        - say: Now the same integration with a boundary. One assembly knows the mainframe exists, and it exposes the interface your domain would have designed.
+          unhl: [ al-spread ]
+          hl: [ al-acl ]
+          text:
+            al-acln: "anti-corruption layer"
+            al-a1: "interface ICustomerDirectory {"
+            al-a2: "  Task<Customer> FindAsync(CustomerId id);"
+            al-a3: "}"
+            al-a4: " "
+            al-a5: "MainframeCustomerDirectory : ICustomerDirectory"
+            al-v: "the interface is written in your language, not theirs"
+          fill:
+            al-acl: "#fbf3c4"
+            al-acln: "#23362e"
+            al-v: "#23362e"
+            al-verd: "#e8ece2"
+        - say: "Inside it, the translation is explicit — and the unknown status is now a decision made in one place rather than an accident repeated everywhere."
+          text:
+            al-a1: 'CUST_STAT_CD "A" → Status.Active'
+            al-a2: 'CUST_STAT_CD "S" → Status.Suspended'
+            al-a3: 'CUST_STAT_CD "X" → throw UnknownCustomerStatus(raw)'
+            al-a4: "CR_LIM_AMT       → Money.FromCents(v, EUR)"
+            al-a5: "RTN_CD != 0      → DirectoryUnavailable"
+          fill:
+            al-a3: "#2f6b3f"
+            al-a4: "#2f6b3f"
+        - say: "Your domain code becomes shorter and says what it means. No codes, no cents, no return-code checks — and no knowledge that a mainframe is involved at all."
+          unhl: [ al-acl ]
+          hl: [ al-dom ]
+          text:
+            al-d1: "var customer = await _customers.FindAsync(id);"
+            al-d2: "if (customer.CanOrder(basket.Total)) { … }"
+            al-d3: " "
+            al-s1: "OrderService.cs      — uses Customer"
+            al-s2: "PricingRules.cs      — uses Money"
+            al-s3: "CheckoutController   — returns your own response model"
+            al-v: "one file knows both models; the other 14 know only yours"
+          fill:
+            al-d1: "#2f6b3f"
+            al-d2: "#2f6b3f"
+            al-s1: "#5f6f66"
+            al-s2: "#5f6f66"
+            al-s3: "#5f6f66"
+            al-v: "#2f6b3f"
+            al-verd: "#e3eedc"
+        - say: "So the new status code becomes a one-file change with a failing test, instead of a bug that behaves differently in two services."
+          unhl: [ al-dom ]
+          text:
+            al-phase: "the same undocumented status code, with a boundary in place"
+            al-foot: "one translator, one test, one decision — and nothing downstream changes"
+        - say: "The test for whether you have one is not whether a mapper class exists. It is whether anything outside the layer has ever heard of `CUST_STAT_CD`."
+          text:
+            al-phase: "the rule: no foreign type crosses the line, in either direction"
+            al-v: "a mapping class that returns their DTO is not an anti-corruption layer"
+          fill:
+            al-v: "#23362e"
+            al-verd: "#e8ece2"
+  - anim:
+      id: anim-strangler
+      title: 2 · The same layer, used to replace the system behind it
+      svg: anti-corruption-layer/anim-strangler.svg
+      alt: An anti-corruption layer used as a seam to route traffic gradually from a legacy system to a new implementation
+      steps:
+        - say: The starting point. Every customer lookup goes through one interface, and behind it sits the mainframe.
+          hl: [ as-acl ]
+          text:
+            as-aclt2: "100% → mainframe"
+        - say: "A replacement service is built against the same interface. It does not have to match the mainframe's model — only the one your domain already uses."
+          unhl: [ as-acl ]
+          hl: [ as-new ]
+          text:
+            as-newn: "new service"
+            as-newt: "implements ICustomerDirectory"
+            as-newt2: "its own schema, its own model, your contract"
+            as-st1: "step 1 — build the replacement behind the existing interface"
+          fill:
+            as-new: "#e8ece2"
+            as-newn: "#23362e"
+        - say: "First it runs in shadow mode: every call goes to both, the mainframe's answer is returned, and differences are recorded."
+          unhl: [ as-new ]
+          hl: [ as-acl ]
+          show: [ as-a3 ]
+          text:
+            as-aclt: "call both, return the mainframe's answer"
+            as-aclt2: "100% → mainframe · 100% shadow → new"
+            as-st1: "step 1 — build the replacement behind the existing interface"
+            as-st2: "step 2 — shadow traffic, compare answers, fix the differences"
+            as-newt: "shadowed, not trusted"
+            as-v: "you find the mismatches with production traffic and no production risk"
+          fill:
+            as-v: "#2f6b3f"
+            as-verd: "#e3eedc"
+        - say: Then a slice of real traffic is routed to the new service. A tenant, a region, a percentage — whatever your routing can express.
+          text:
+            as-aclt: "route by tenant"
+            as-aclt2: "95% → mainframe · 5% → new"
+            as-legt: "95% of traffic"
+            as-newt: "5% of traffic — live"
+            as-st3: "step 3 — route a slice for real, with a flag to send it back"
+          fill:
+            as-newt: "#2f6b3f"
+        - say: "The share grows as confidence does, and the rollback is a configuration change rather than a deployment — because the interface never moved."
+          text:
+            as-aclt2: "40% → mainframe · 60% → new"
+            as-legt: "40% of traffic"
+            as-newt: "60% of traffic"
+            as-v: "rollback is a flag, because nothing upstream ever changed"
+        - say: "Eventually the mainframe serves nothing. It can be switched off, and not one line of domain code has changed throughout."
+          unhl: [ as-acl ]
+          hl: [ as-new ]
+          text:
+            as-aclt: "all calls → new service"
+            as-aclt2: "0% → mainframe · 100% → new"
+            as-legt: "0% — decommissioned"
+            as-newt: "100% of traffic"
+            as-st1: "step 4 — remove the legacy adapter and the translator with it"
+            as-v: "the domain never knew which system was behind the interface"
+          fill:
+            as-leg: "#e8ece2"
+            as-legt: "#5f6f66"
+            as-new: "#e3eedc"
+            as-v: "#2f6b3f"
+        - say: "And then the layer itself thins out. With no foreign model left to translate, the translator goes and the facade becomes an ordinary repository interface."
+          unhl: [ as-new ]
+          text:
+            as-aclt: "translator deleted — nothing left to translate"
+            as-aclt2: "the facade becomes a plain port"
+            as-v: "a good anti-corruption layer is designed to be deletable"
+          fill:
+            as-v: "#23362e"
+            as-verd: "#e8ece2"
+        - say: "Which is the argument that usually wins the cost debate. The layer was never only about model purity — it is the seam that makes the system replaceable at all."
+          text:
+            as-phase: "the real return on the layer is optionality"
+            as-foot: "without it, replacing the mainframe means changing every file that mentioned CUSTREC"
+            as-foot2: "with it, it is one implementation of one interface, swapped behind a flag"
+            as-v: "pay for the boundary when you build the integration, not when you regret it"
+          fill:
+            as-v: "#2f6b3f"
+            as-verd: "#e3eedc"
+concepts:
+  - term: Bounded context
+    short: A boundary within which one model and one ubiquitous language are consistent.
+    see: [ Context map, Model leakage, Published language ]
+    detail: |-
+      The idea the whole pattern rests on. "Customer" means something precise inside a context and something subtly different outside it — in sales a prospect, in billing an account, in support a ticket submitter. A bounded context says: inside here, the word means exactly this.
+
+      Problems start where contexts meet, because each side's model is coherent only within its own boundary. An anti-corruption layer is one of several answers to that meeting, and the one that gives up the least.
+
+      #### Signs of a boundary
+
+      | Signal | Likely boundary |
+      | --- | --- |
+      | The same word means different things | yes |
+      | One team owns the whole thing | often |
+      | A separate deployment or schema | often |
+      | A different reason to change | yes |
+
+      #### How it relates
+
+      - A **context map** names the relationships between contexts; this layer is one of those relationship types.
+  - term: Context map
+    short: The explicit picture of which contexts exist and what kind of relationship each pair has.
+    see: [ Bounded context, Conformist, Open-host service ]
+    detail: |-
+      Drawing one is the exercise that turns integration from an accident into a decision. For every pair of contexts that talk, you name the relationship: who is upstream, who is downstream, and which pattern governs the translation.
+
+      The value is in the naming. "We are conformist to the billing system" is a decision somebody can challenge; "we just call their API" is a thing that happened.
+
+      #### Relationship patterns
+
+      | Pattern | Meaning |
+      | --- | --- |
+      | Anti-corruption layer | downstream translates, protecting itself |
+      | Conformist | downstream adopts upstream's model wholesale |
+      | Customer / Supplier | downstream's needs influence upstream |
+      | Shared kernel | a shared subset, co-owned |
+      | Open-host service | upstream publishes a general protocol |
+      | Separate ways | no integration at all |
+
+      #### How it relates
+
+      - **Conformist** is the main alternative to this layer, and the right choice more often than purists admit.
+  - term: Model leakage
+    short: Foreign types, field names and conventions spreading from an integration into your domain code.
+    see: [ Bounded context, Translator, Domain purity ]
+    detail: |-
+      The disease the pattern treats. It happens by small steps, each individually reasonable: pass their DTO one level up, name a property after their field, add a status code to your enum because theirs has one.
+
+      It is measurable. Grep for the foreign type outside the integration assembly; the count is the size of your problem, and it only ever grows.
+
+      #### Symptoms
+
+      | Symptom | Severity |
+      | --- | --- |
+      | Their DTO used in a method signature in the domain | serious |
+      | Their status codes in your business logic | serious |
+      | Their generated client referenced in several projects | serious |
+      | Their field naming in your database | hard to reverse |
+      | Their DTO returned from your public API | you now share their contract |
+
+      #### How it relates
+
+      - A **translator** is what stops it; **domain purity** is the property it protects.
+  - term: Facade
+    short: The interface you wish the other system had, expressed entirely in your own language.
+    see: [ Translator, Adapter, Domain purity ]
+    detail: |-
+      Write this interface before looking at their API. Ask what your domain needs — `FindAsync(CustomerId)`, `ReserveStock(OrderLine)` — and only then work out how to satisfy it. Starting from their API guarantees their shape leaks into yours.
+
+      It lives in your domain or application layer and mentions only your types. The implementation lives in the infrastructure layer, which is the only project that references their client library.
+
+      ```csharp
+      // domain layer: no mention of SOAP, mainframes or CUSTREC
+      public interface ICustomerDirectory
+      {
+          Task<Customer> FindAsync(CustomerId id, CancellationToken ct);
+      }
+      ```
+
+      #### How it relates
+
+      - It is the part your domain sees; the **translator** and **adapter** sit behind it.
+  - term: Translator
+    short: The mapping between their model and yours, including the decisions their model leaves implicit.
+    see: [ Facade, Adapter, Error translation ]
+    detail: |-
+      The heart of the layer, and where the real work is. It is not a field-copying exercise: it is where you decide what an undocumented status code means, which unit an amount is in, what a null represents, and what to do with a value that fits no case in your model.
+
+      Make those decisions loud. A translator that silently maps an unknown value to a default is a bug generator; one that throws a specific, named exception turns the same situation into a clear incident with one cause.
+
+      #### Decisions it makes explicit
+
+      | Their side | Your side |
+      | --- | --- |
+      | `"A"`, `"S"`, `"X"` | `Status.Active`, `Suspended`, or throw |
+      | `150000` | `Money.FromCents(150000, EUR)` |
+      | `null` end date | `Period.OpenEnded` |
+      | `RTN_CD = 7` | `DirectoryUnavailable` |
+      | An empty list | "none" or "unknown"? Decide here. |
+
+      #### How it relates
+
+      - It is what prevents **model leakage**, and the part that most needs its own tests.
+  - term: Adapter
+    short: The transport, authentication, retries and timeouts — the mechanical half of the integration.
+    see: [ Facade, Translator, Resilience at the boundary ]
+    detail: |-
+      SOAP envelopes, OAuth token refresh, connection pools, timeouts, retries, circuit breakers and the vendor SDK all live here. It is unglamorous and it is where most of the lines are.
+
+      Keeping it separate from the translator matters for testing: the translator can be tested with plain objects and no network, and the adapter with a fake server and no domain logic.
+
+      #### What belongs here
+
+      | Concern | Here? |
+      | --- | --- |
+      | HTTP, SOAP, gRPC plumbing | yes |
+      | Authentication and token refresh | yes |
+      | Timeouts, retries, circuit breaker | yes |
+      | Mapping to domain types | no — the translator |
+      | Business rules | no — the domain |
+
+      #### How it relates
+
+      - It is the only place the vendor's client library should be referenced at all.
+  - term: Domain purity
+    short: The property being protected — your model expressed in your language, with no foreign concepts in it.
+    see: [ Model leakage, Facade, Bounded context ]
+    detail: |-
+      Purity here is practical, not aesthetic. A domain free of foreign concepts can be unit-tested without the other system, reasoned about by people who have never read their documentation, and kept working when they change.
+
+      There is a simple check: can you read the domain code and tell which external systems exist? If yes, the boundary is not doing its job.
+
+      #### What it enables
+
+      | Benefit | Why |
+      | --- | --- |
+      | Fast unit tests | no network, no fakes of their protocol |
+      | Their change is local | one file, not forty |
+      | Replaceability | swap the implementation behind the interface |
+      | Onboarding | one model to learn, not two |
+
+      #### How it relates
+
+      - It is the goal; the **facade**, **translator** and **adapter** are the means.
+  - term: Conformist
+    short: Adopting the upstream model as your own, deliberately — the cheaper alternative, and often the right one.
+    see: [ Context map, Anti-corruption layer cost, Separate ways ]
+    detail: |-
+      When the upstream model is good enough, stable, and close to how you think anyway, translating it is pure cost. Being conformist means accepting their model as yours and spending the saved effort elsewhere.
+
+      The word that matters is *deliberately*. Conformist as a decision, recorded in a context map, is sound engineering. Conformist by default, because nobody drew a boundary, is how you end up with `CUST_STAT_CD` in a public API response.
+
+      #### Conformist or translate?
+
+      | Situation | Choose |
+      | --- | --- |
+      | Stripe's payment model, small integration | conformist |
+      | Their model is well designed and stable | conformist |
+      | A legacy model you want to replace | translate |
+      | Core domain, many call sites | translate |
+      | They change frequently and without notice | translate |
+
+      #### How it relates
+
+      - It is the main alternative on a **context map**, and the honest comparison for the **cost** of this layer.
+  - term: Open-host service
+    short: The upstream side of the relationship — publishing a general-purpose protocol so each consumer need not be special-cased.
+    see: [ Published language, Context map, Conformist ]
+    detail: |-
+      Where an anti-corruption layer is what a downstream context builds to defend itself, an open-host service is what a considerate upstream offers so that fewer defences are needed: a stable, documented, versioned interface designed for integration rather than exposing internals.
+
+      If you are the upstream, this is your half of the work. A well-designed open-host service means your consumers' layers can be thin.
+
+      #### Characteristics
+
+      | Property | Why |
+      | --- | --- |
+      | A published, versioned contract | consumers can plan |
+      | Designed for integration, not internals | less translation needed |
+      | Backward compatible by policy | no forced upgrades |
+      | Documented semantics, not just schema | the meaning, not the fields |
+
+      #### How it relates
+
+      - Its contract is usually expressed as a **published language**.
+  - term: Published language
+    short: A shared, documented interchange format for communication between contexts.
+    see: [ Open-host service, Translator, Contract test ]
+    detail: |-
+      A well-documented format — an OpenAPI schema, a protobuf definition, an industry standard like FHIR or ISO 20022 — that neither side's internal model is identical to, but both can translate to and from.
+
+      It does not remove the need for translation; it makes translation stable and shared. Both sides map to the published language rather than to each other's internals, which is what stops N contexts needing N² mappings.
+
+      #### Examples
+
+      | Domain | Published language |
+      | --- | --- |
+      | Healthcare | FHIR |
+      | Payments | ISO 20022 |
+      | Any HTTP API | OpenAPI schema |
+      | Internal events | protobuf or Avro with a registry |
+
+      #### How it relates
+
+      - It is what an **open-host service** publishes, and what a **contract test** verifies against.
+  - term: Error translation
+    short: Converting their failure modes into yours, so callers never handle a foreign exception.
+    see: [ Translator, Resilience at the boundary, Facade ]
+    detail: |-
+      Exceptions leak as readily as data types. A `SoapFaultException` or a vendor SDK error escaping your boundary means every caller now handles their error model, and a change in it ripples everywhere.
+
+      Define a small set of failures your domain understands — not found, temporarily unavailable, rejected, invalid — and map everything onto them. Keep the original as an inner exception for diagnostics, but never make callers inspect it.
+
+      #### A typical mapping
+
+      | Their failure | Yours |
+      | --- | --- |
+      | HTTP 404, `RTN_CD = 4` | `CustomerNotFound` |
+      | HTTP 503, timeout | `DirectoryUnavailable` (retryable) |
+      | HTTP 422, validation fault | `CustomerRejected` with reasons |
+      | Unmapped status value | `UnknownCustomerStatus(raw)` |
+
+      #### How it relates
+
+      - It is part of the **translator**'s job, and what makes **resilience at the boundary** expressible.
+  - term: Resilience at the boundary
+    short: Timeouts, retries, circuit breakers and fallbacks belong in the layer, not scattered through callers.
+    see: [ Adapter, Error translation, Facade ]
+    detail: |-
+      The layer is already the single place that knows about the remote call, so it is the right place for everything that remote calls need. Callers then see a method that either returns a domain object or throws a domain exception, with the retry policy invisible.
+
+      It is also where a fallback belongs when one is acceptable — a cached value, a conservative default, a degraded answer. The decision is a domain one, but the mechanism lives here.
+
+      #### What to put here
+
+      | Concern | Why here |
+      | --- | --- |
+      | Timeout | the only place that knows the remote call |
+      | Retry with backoff and jitter | one policy, not one per caller |
+      | Circuit breaker | shared state per dependency |
+      | Bulkhead | cap concurrency to one dependency |
+      | Cached fallback | degrade in one place |
+
+      #### How it relates
+
+      - Circuit breaker and retry, backoff and jitter are the full treatments; this is where they attach.
+  - term: Contract test
+    short: An automated check that the other system still behaves the way your translator assumes.
+    see: [ Published language, Translator, Fake implementation ]
+    detail: |-
+      The layer isolates you from their changes, but only if you find out about them. A contract test runs against their real or sandbox environment on a schedule and asserts the facts your translator depends on: these fields exist, these codes are the complete set, this error shape means unavailable.
+
+      It is the difference between "their change broke us in production" and "their change broke a nightly test". For a published language, Pact-style consumer-driven contracts formalise this; for a vendor API, a handful of asserted examples is usually enough.
+
+      #### What to assert
+
+      | Assertion | Why |
+      | --- | --- |
+      | Required fields are present | the mapping depends on them |
+      | The set of enum values is unchanged | a new value must be a decision |
+      | Error shapes are unchanged | error translation depends on them |
+      | Units and formats | the cents-or-pounds class of bug |
+
+      #### How it relates
+
+      - It validates the assumptions the **translator** encodes, and keeps a **fake implementation** honest.
+  - term: Fake implementation
+    short: A second implementation of your facade, with no network, used by every test that is not about the integration.
+    see: [ Facade, Contract test, Domain purity ]
+    detail: |-
+      Because the facade is your interface, an in-memory implementation is trivial — and it is the main day-to-day payoff of the pattern. Domain tests become fast and deterministic, and nobody needs a mainframe sandbox to run the suite.
+
+      A fake is better than a mock here: it has behaviour, so tests describe scenarios rather than call sequences, and it does not need rewriting every time the implementation changes.
+
+      ```csharp
+      public sealed class InMemoryCustomerDirectory : ICustomerDirectory
+      {
+          private readonly Dictionary<CustomerId, Customer> _customers = new();
+          public Task<Customer> FindAsync(CustomerId id, CancellationToken ct) =>
+              _customers.TryGetValue(id, out var c) ? Task.FromResult(c)
+                                                    : throw new CustomerNotFound(id);
+      }
+      ```
+
+      #### How it relates
+
+      - It is only possible because the **facade** is written in your language; a **contract test** keeps it honest.
+  - term: Strangler fig
+    short: Replacing a system incrementally behind a stable interface — which an anti-corruption layer already provides.
+    see: [ Facade, Shadow traffic, Anti-corruption layer cost ]
+    detail: |-
+      Named for the fig that grows around a tree until the tree can be removed. The layer is the seam: the facade is already the interface everything depends on, so a new implementation can take over gradually while callers stay unaware.
+
+      This is often what finally justifies the layer's cost. Without it, replacing the system behind an integration means changing every file that mentioned its types; with it, it is one implementation swapped behind a flag.
+
+      #### The sequence
+
+      | Step | What |
+      | --- | --- |
+      | 1 | New implementation of the existing interface |
+      | 2 | Shadow traffic, compare answers |
+      | 3 | Route a slice for real, with a flag |
+      | 4 | Increase the share; rollback is a flag |
+      | 5 | Decommission, delete the old adapter |
+
+      #### How it relates
+
+      - **Shadow traffic** is how step 2 finds the mismatches with no production risk.
+  - term: Shadow traffic
+    short: Sending real calls to both implementations, returning only the trusted one, and recording differences.
+    see: [ Strangler fig, Contract test, Facade ]
+    detail: |-
+      Because both implementations satisfy the same interface, a composite one can call both, return the incumbent's answer and log any mismatch. You get real production inputs — including the strange ones no test covers — with no production risk.
+
+      Run it until the mismatch rate is near zero and the remaining differences are understood. The ones that are not bugs are usually places where the old system's behaviour was never actually correct.
+
+      #### Practicalities
+
+      | Concern | Approach |
+      | --- | --- |
+      | Side effects | shadow reads only, never writes |
+      | Latency | call the shadow without awaiting it |
+      | Cost | sample rather than shadowing everything |
+      | Comparison | compare domain objects, not raw payloads |
+
+      #### How it relates
+
+      - It is step 2 of the **strangler fig**, and only possible because the **facade** has two implementations.
+  - term: Placement
+    short: Whether the layer is a namespace, a library or its own service — and what each choice costs.
+    see: [ Adapter, Facade, Anti-corruption layer cost ]
+    detail: |-
+      The default should be a project or namespace inside the consuming service: cheapest, no extra hop, no deployment. A shared library is right when several services integrate with the same external system and the translation must be identical.
+
+      A separate service is justified when several languages are involved, when the integration needs its own scaling or rate limiting, or when the credentials must not be distributed. The cost is a network hop, a deployment and another thing to monitor — so it should be a decision, not a reflex.
+
+      #### Options
+
+      | Placement | When |
+      | --- | --- |
+      | A namespace in the service | one consumer — the default |
+      | A shared library | several services, same language |
+      | A sidecar | per-pod policy, several languages |
+      | A dedicated service | many consumers, own scaling, credential isolation |
+
+      #### How it relates
+
+      - A sidecar is the deployment pattern when this layer needs to be out-of-process.
+  - term: Bidirectional translation
+    short: Outbound commands need mapping too, and that direction is where the subtle bugs live.
+    see: [ Translator, Error translation, Contract test ]
+    detail: |-
+      Most discussions focus on reading, but writing is the harder direction: your rich domain command has to be flattened into their fields, defaults invented for things your model does not track, and their validation rules anticipated.
+
+      The trap is inventing values silently. If their API requires a field your domain has no concept of, that is a modelling conversation, not a constant in a mapper — and a comment explaining the constant is the minimum.
+
+      #### Outbound issues
+
+      | Issue | Handling |
+      | --- | --- |
+      | Their required field, no domain concept | decide explicitly, document it |
+      | Their stricter validation | validate before sending, map failures back |
+      | Their partial updates | fetch, merge, send, or use their patch semantics |
+      | Idempotency on retries | send an idempotency key if they support one |
+
+      #### How it relates
+
+      - It is the half of the **translator** most likely to be under-tested.
+  - term: Anti-corruption layer cost
+    short: A second model, mapping code, tests and one more hop to debug — real costs, worth naming.
+    see: [ Conformist, Placement, Strangler fig ]
+    detail: |-
+      Being honest about the cost is what makes the pattern credible. Two models exist where one could, every field change touches a mapper, the mapping needs its own tests, and debugging crosses a translation boundary.
+
+      It is worth paying when the integration is to your core domain, when the foreign model is poor or unstable, when there are many call sites, or when you intend to replace the other system. It is not worth paying for a two-endpoint integration with a well-designed API at the edge of your system.
+
+      #### A rough decision table
+
+      | Factor | Toward a layer | Toward conformist |
+      | --- | --- | --- |
+      | Core domain? | yes | no |
+      | Their model quality | poor | good |
+      | Their stability | changes often | stable |
+      | Call sites | many | one or two |
+      | Replacement planned? | yes | no |
+
+      #### How it relates
+
+      - **Conformist** is the alternative being priced; the **strangler fig** is the benefit most often forgotten in the comparison.
+  - term: Backend-for-frontend contrast
+    short: A BFF shapes your model for a client; this layer protects your model from someone else's.
+    see: [ Facade, Placement, Bounded context ]
+    detail: |-
+      Both are translation layers and they are frequently confused. A backend-for-frontend adapts outward — your domain model into a shape convenient for a mobile app or a web client. An anti-corruption layer adapts inward — someone else's model into yours.
+
+      The direction decides who owns the contract. A BFF's contract is owned by you and the client team together; the layer's contract is owned by whoever you are integrating with, which is exactly why you need protection from it.
+
+      #### Compared
+
+      | | Anti-corruption layer | Backend-for-frontend |
+      | --- | --- | --- |
+      | Direction | inbound, defensive | outbound, convenience |
+      | Protects | your domain model | client developer experience |
+      | Contract owner | the other system | you |
+      | Deleted when | the other system is replaced | the client is retired |
+
+      #### How it relates
+
+      - Backend-for-frontend covers the outward-facing counterpart in full.
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: write the interface you wish they had before you read their documentation
+  groups:
+    - group: The facade, in your language
+      items:
+        - lang: csharp
+          code: |-
+            // Domain layer. Note what is absent: SOAP, HTTP, CUSTREC, status codes.
+            public interface ICustomerDirectory
+            {
+                Task<Customer> FindAsync(CustomerId id, CancellationToken ct);
+                Task<CreditDecision> RequestCreditAsync(CustomerId id, Money amount, CancellationToken ct);
+            }
+
+            // Your failures, not theirs
+            public sealed class CustomerNotFound(CustomerId id)      : DomainException;
+            public sealed class DirectoryUnavailable(Exception inner) : DomainException;   // retryable
+          what: Design this from what your domain needs. Starting from their API guarantees their shape ends up in yours.
+        - lang: python
+          code: |-
+            class CustomerDirectory(Protocol):
+                async def find(self, customer_id: CustomerId) -> Customer: ...
+                async def request_credit(self, customer_id: CustomerId, amount: Money) -> CreditDecision: ...
+
+            class CustomerNotFound(DomainError): ...
+            class DirectoryUnavailable(DomainError): ...     # retryable
+          what: A `Protocol` keeps the domain free of any import from the integration package, which is the thing to enforce.
+    - group: The translator
+      items:
+        - lang: csharp
+          code: |-
+            internal static class CustomerTranslator
+            {
+                public static Customer ToDomain(CUSTREC rec) => new(
+                    Id:          new CustomerId(rec.CUST_ID.Trim()),
+                    Status:      MapStatus(rec.CUST_STAT_CD),
+                    CreditLimit: Money.FromCents(rec.CR_LIM_AMT, Currency.EUR));
+
+                private static CustomerStatus MapStatus(string code) => code switch
+                {
+                    "A" => CustomerStatus.Active,
+                    "S" => CustomerStatus.Suspended,
+                    "C" => CustomerStatus.Closed,
+                    // NOT a silent default: an unknown code is a fact we must learn about
+                    _   => throw new UnknownCustomerStatus(code),
+                };
+            }
+          what: The `switch` without a silent default is the whole pattern in one expression. A default here hides their next undocumented value forever.
+        - lang: python
+          code: |-
+            _STATUS = {"A": Status.ACTIVE, "S": Status.SUSPENDED, "C": Status.CLOSED}
+
+            def to_domain(rec: CustRec) -> Customer:
+                try:
+                    status = _STATUS[rec.cust_stat_cd]
+                except KeyError as e:
+                    raise UnknownCustomerStatus(rec.cust_stat_cd) from e   # loudly
+
+                return Customer(
+                    id=CustomerId(rec.cust_id.strip()),
+                    status=status,
+                    credit_limit=Money.from_cents(rec.cr_lim_amt, "EUR"),  # units decided HERE
+                )
+          what: Units, trimming and null handling are decisions. Making them once, here, is the difference between a boundary and a folder named `Mappers`.
+    - group: "The adapter: transport, errors, resilience"
+      items:
+        - lang: csharp
+          code: |-
+            internal sealed class MainframeCustomerDirectory(
+                IMainframeSoapClient client, ResiliencePipeline pipeline) : ICustomerDirectory
+            {
+                public async Task<Customer> FindAsync(CustomerId id, CancellationToken ct)
+                {
+                    try
+                    {
+                        var rec = await pipeline.ExecuteAsync(
+                            async t => await client.GetCustRecAsync(id.Value, t), ct);
+
+                        if (rec.RTN_CD == 4) throw new CustomerNotFound(id);
+                        if (rec.RTN_CD != 0) throw new DirectoryUnavailable(
+                            new MainframeFault(rec.RTN_CD));
+
+                        return CustomerTranslator.ToDomain(rec);     // translate only on success
+                    }
+                    catch (SoapFaultException ex)        // their exception type stops here
+                    {
+                        throw new DirectoryUnavailable(ex);
+                    }
+                }
+            }
+          what: "`SoapFaultException` never escapes this method. If it did, every caller would be coupled to their error model as surely as to their data model."
+        - lang: csharp
+          code: |-
+            // resilience belongs here, once — not in every caller
+            services.AddResiliencePipeline("mainframe", b => b
+                .AddTimeout(TimeSpan.FromSeconds(3))
+                .AddRetry(new RetryStrategyOptions
+                {
+                    BackoffType = DelayBackoffType.Exponential,
+                    UseJitter   = true,
+                    MaxRetryAttempts = 3,
+                    ShouldHandle = new PredicateBuilder().Handle<SoapFaultException>(),
+                })
+                .AddCircuitBreaker(new CircuitBreakerStrategyOptions
+                {
+                    FailureRatio = 0.5, MinimumThroughput = 10,
+                    BreakDuration = TimeSpan.FromSeconds(15),
+                }));
+          what: One policy per dependency, in the layer that owns it. Callers see a method that returns a `Customer` or throws a domain exception.
+    - group: Enforcing the boundary
+      items:
+        - lang: csharp
+          code: |-
+            // an architecture test, so the boundary is enforced by CI and not by memory
+            [Fact]
+            public void Legacy_types_never_escape_the_integration_assembly()
+            {
+                var result = Types.InAssembly(typeof(Order).Assembly)      // the domain
+                    .Should()
+                    .NotHaveDependencyOn("Acme.Mainframe.Generated")       // their client
+                    .GetResult();
+
+                Assert.True(result.IsSuccessful, string.Join(", ", result.FailingTypeNames ?? []));
+            }
+          what: Boundaries decay through small, reasonable-looking commits. A failing build is the only enforcement that survives a deadline.
+        - code: |-
+            # the cheap version: a grep in CI, and it catches the same thing
+            ! grep -rn "CUSTREC\|CUST_STAT_CD\|Acme.Mainframe" \
+                  --include="*.cs" src/Domain src/Application
+
+            # if this exits non-zero, the boundary has already leaked
+          what: Ten seconds of CI. Run it from the first commit of the integration, because retrofitting it means fixing fourteen files first.
+    - group: Testing
+      items:
+        - lang: csharp
+          code: |-
+            // 1. the translator, with no network at all
+            [Theory]
+            [InlineData("A", CustomerStatus.Active)]
+            [InlineData("S", CustomerStatus.Suspended)]
+            public void Maps_known_status_codes(string code, CustomerStatus expected) =>
+                Assert.Equal(expected, CustomerTranslator.ToDomain(Rec(code)).Status);
+
+            [Fact]
+            public void Rejects_unknown_status_codes() =>
+                Assert.Throws<UnknownCustomerStatus>(() => CustomerTranslator.ToDomain(Rec("X")));
+          what: Separating translation from transport is what makes this a plain unit test. The second case is the one that earns its keep.
+        - lang: python
+          code: |-
+            # 2. a contract test against their sandbox, nightly - not in the unit suite
+            @pytest.mark.contract
+            async def test_status_codes_are_still_the_set_we_mapped():
+                rec = await real_client.get_cust_rec(SANDBOX_CUSTOMER_ID)
+                assert rec.cust_stat_cd in _STATUS, (
+                    f"new status code {rec.cust_stat_cd!r} - the translator needs a decision")
+          what: The layer protects you from their changes only if you learn about them. This turns a production incident into a nightly failure.
+        - lang: csharp
+          code: |-
+            // 3. a fake for everything else, so domain tests need no sandbox
+            public sealed class InMemoryCustomerDirectory : ICustomerDirectory
+            {
+                private readonly Dictionary<CustomerId, Customer> _customers = new();
+                public void Add(Customer c) => _customers[c.Id] = c;
+
+                public Task<Customer> FindAsync(CustomerId id, CancellationToken ct) =>
+                    _customers.TryGetValue(id, out var c)
+                        ? Task.FromResult(c)
+                        : throw new CustomerNotFound(id);
+            }
+          what: A fake with behaviour beats a mock with expectations — tests describe scenarios instead of call sequences, and survive refactoring.
+    - group: Using it as a strangler seam
+      items:
+        - lang: csharp
+          code: |-
+            // shadow mode: both implementations, one trusted answer, differences recorded
+            internal sealed class ShadowingCustomerDirectory(
+                ICustomerDirectory incumbent, ICustomerDirectory candidate,
+                IDiffRecorder diffs) : ICustomerDirectory
+            {
+                public async Task<Customer> FindAsync(CustomerId id, CancellationToken ct)
+                {
+                    var trusted = await incumbent.FindAsync(id, ct);
+
+                    _ = Task.Run(async () =>                  // never block the caller
+                    {
+                        try
+                        {
+                            var shadow = await candidate.FindAsync(id, CancellationToken.None);
+                            if (shadow != trusted) diffs.Record(id, trusted, shadow);
+                        }
+                        catch (Exception ex) { diffs.RecordFailure(id, ex); }
+                    }, CancellationToken.None);
+
+                    return trusted;
+                }
+            }
+          what: Reads only — never shadow a write. The comparison is on domain objects, so it ignores differences that do not matter.
+        - lang: csharp
+          code: |-
+            // then route a slice for real; the rollback is a flag, not a deployment
+            internal sealed class RoutingCustomerDirectory(
+                ICustomerDirectory legacy, ICustomerDirectory modern,
+                IFeatureFlags flags) : ICustomerDirectory
+            {
+                public Task<Customer> FindAsync(CustomerId id, CancellationToken ct) =>
+                    flags.IsEnabled("customers.use-new-service", id.Value)
+                        ? modern.FindAsync(id, ct)
+                        : legacy.FindAsync(id, ct);
+            }
+          what: Not one line of domain code changes across the whole migration, because the interface it depends on never moved.
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - Foreign concepts stay in one place, so their change is a one-file change.
+      - The domain stays testable with fast, in-memory fakes and no sandbox.
+      - Error handling is uniform — callers see your failures, never a vendor exception.
+      - Undocumented values and unit ambiguities become explicit decisions with tests.
+      - It is the seam that makes replacing the other system possible without rewriting callers.
+      - Resilience policy lives with the dependency rather than being repeated in every caller.
+  bad:
+    heading: Cons
+    items:
+      - Two models where one would do, plus mapping code that must be maintained.
+      - The mapping needs its own tests, including the outbound direction people forget.
+      - One more hop when debugging, and an extra place a bug can hide.
+      - Over-applied, it adds ceremony to integrations that would have been fine conformist.
+      - It can become a dumping ground for business logic that belongs in the domain.
+      - You still have to learn their model — the layer hides it from the code, not from you.
+useCases:
+  - title: Integrating with a legacy mainframe
+    body: Status codes, packed decimals, return codes and forty years of accumulated convention. The layer turns `CUSTREC` into a `Customer` once, and the rest of the system never learns that COBOL is involved — including when the mainframe is finally replaced.
+  - title: Wrapping a payment provider
+    body: The provider's model of a refund, a dispute and a payout is theirs, and it changes with their API versions. A layer means a version bump is one project's problem, and switching provider does not touch the order domain at all.
+  - title: Consuming another team's service
+    body: An upstream team owns a model shaped by their needs, not yours. Translating at the boundary means their refactoring does not become your sprint, and the context map records the relationship explicitly instead of by accident.
+  - title: Strangling a monolith
+    body: New services call the monolith through a facade written in the new model. As functionality moves across, the implementation behind the facade changes from a call into the monolith to a local one, with no caller aware of the difference.
+  - title: Normalising several vendors
+    body: Three shipping carriers, three APIs, three vocabularies. One `IShippingCarrier` interface and three adapters mean the domain has one concept of a shipment, and adding a fourth carrier is a new class rather than a new branch everywhere.
+when:
+  note: core domain + a model you dislike + more than two call sites = build the layer
+  good:
+    heading: Use it when…
+    items:
+      - The integration touches your core domain, where model clarity pays off daily.
+      - The other model is poor, legacy, or shaped by concerns irrelevant to you.
+      - They change their contract without much warning, or on their own schedule.
+      - You intend to replace or migrate away from the other system eventually.
+      - Several places in your code need the data, so leakage would spread quickly.
+  bad:
+    heading: Avoid it when…
+    items:
+      - The integration is small and peripheral, with one or two call sites. Use **their client directly**, deliberately.
+      - Their model is well designed and genuinely close to yours. Be **conformist**, and record the decision.
+      - You control both sides and can change the upstream model. Use **an open-host service** and fix it at the source.
+      - The relationship is trivially stable, such as an internal utility. Use **the simplest thing**.
+      - You would only be renaming fields with no decisions involved. Use **a mapper**, and do not call it architecture.
+gotchas:
+  items:
+    - mistake: A mapper that still returns their types
+      why: A class called `CustomerMapper` whose methods return `CUSTREC` has moved the coupling, not removed it. Callers still depend on the foreign model, so their change still ripples.
+      fix: the rule is that no foreign type crosses the boundary in either direction. Enforce it with an architecture test or a grep in CI, from the first commit.
+    - mistake: A silent default for unknown values
+      why: "`_ => CustomerStatus.Inactive` means their next undocumented status code is treated as inactive, forever, with no error and no log line. You find out from a customer."
+      fix: throw a specific exception naming the raw value. An unknown value is information you need, and failing loudly is how you get it.
+    - mistake: Business logic creeping into the translator
+      why: It is a convenient place for "while we are here" rules, and over time the layer holds domain decisions that nobody looks for there, in a project most people never open.
+      fix: keep it to translation and transport. If a rule is a business rule, it belongs in the domain even when the data came from outside.
+    - mistake: Only translating inbound
+      why: Outbound mapping is harder and is routinely under-tested. Their required fields get invented values, their validation rules are discovered in production, and retries duplicate commands.
+      fix: test both directions, document every value you invent, and use their idempotency mechanism if they have one.
+    - mistake: No contract test
+      why: The layer protects your code from their changes but does not tell you about them. A new enum value or a renamed field is discovered when a translator throws in production.
+      fix: run a nightly test against their sandbox asserting the facts your translator depends on — fields, enum sets, error shapes, units.
+    - mistake: Building one for every integration
+      why: Applied uniformly, the pattern adds a second model and a test suite to integrations that would have been two lines. The ceremony has a real cost in reading and changing code.
+      fix: decide per relationship and write it in the context map. Conformist is a legitimate, common, correct answer for peripheral integrations with good APIs.
+    - mistake: Letting their exceptions escape
+      why: A `SoapFaultException` or an SDK error reaching callers couples them to the vendor's error model just as firmly as a DTO would, and it is easy to miss because the type is not in any signature.
+      fix: catch at the boundary and map onto a small set of domain failures, keeping the original as an inner exception for diagnostics.
+    - mistake: Making it a separate service by default
+      why: A network hop, a deployment, a dashboard and a new failure mode, where a namespace would have been enough. Distribution is not what makes it an anti-corruption layer.
+      fix: start as a project inside the consuming service. Extract it when several services or languages genuinely need the same translation.
+alternatives:
+  columns:
+    - Approach
+    - Best for
+    - Complexity
+    - Cost
+    - Key difference vs an anti-corruption layer
+  rows:
+    - self: true
+      cells:
+        - "**Anti-corruption layer**"
+        - core-domain integration with a foreign model
+        - Medium
+        - a second model plus mapping tests
+        - —
+    - cells:
+        - "**Conformist**"
+        - peripheral integrations, good upstream models
+        - Very low
+        - free now, coupling later
+        - Adopts their model deliberately; no translation to maintain
+    - cells:
+        - "**Open-host service**"
+        - when you own the upstream
+        - Medium
+        - designing a public contract
+        - Fixes the problem at the source, so consumers need less defence
+    - cells:
+        - "**Published language**"
+        - many contexts exchanging data
+        - Medium
+        - agreeing a shared format
+        - Everyone maps to one format instead of to each other
+    - cells:
+        - "**Shared kernel**"
+        - two teams, genuinely shared concepts
+        - Medium
+        - co-ownership and coordination
+        - A shared model subset, which couples release cycles
+    - cells:
+        - "**Separate ways**"
+        - integration that is not worth it
+        - None
+        - duplicated effort
+        - No integration at all — sometimes the right answer
+    - cells:
+        - "**Backend-for-frontend**"
+        - adapting outward to clients
+        - Medium
+        - one per client type
+        - Shapes your model for a consumer; does not defend it from one
+  notes:
+    - "**Pick conformist** for peripheral integrations with well-designed APIs, and write down that you chose it."
+    - "**Pick an open-host service** when you own the upstream — fixing it once is cheaper than every consumer defending themselves."
+    - "**Pick a published language** when more than two contexts exchange the same data, to avoid N² mappings."
+    - "**Pick separate ways** when the integration's cost exceeds its value; a little duplication beats a lot of coupling."
+    - "**Pick a BFF** when the problem is client convenience rather than model protection — they are different directions."
+resources:
+  - url: https://www.domainlanguage.com/ddd/reference/
+    title: Eric Evans — Domain-Driven Design Reference
+    why: the pattern in its original words, alongside the other context-mapping relationships, free as a PDF.
+  - url: https://learn.microsoft.com/en-us/azure/architecture/patterns/anti-corruption-layer
+    title: Microsoft — Anti-corruption Layer pattern
+    why: a short, practical write-up with deployment options and the migration use case.
+  - url: https://martinfowler.com/bliki/StranglerFigApplication.html
+    title: Martin Fowler — Strangler Fig Application
+    why: the migration strategy this layer enables, and why incremental replacement beats a rewrite.
+  - url: https://github.com/ddd-crew/context-mapping
+    title: DDD Crew — Context mapping
+    why: all the relationship patterns on one page, with guidance on choosing between them.
+  - url: https://martinfowler.com/articles/consumerDrivenContracts.html
+    title: Martin Fowler — Consumer-Driven Contracts
+    why: how to find out that the other side changed, before production does.
+  - url: https://alistair.cockburn.us/hexagonal-architecture/
+    title: Alistair Cockburn — Hexagonal Architecture
+    why: ports and adapters, the structural idea this pattern uses to keep the domain free of foreign types.
