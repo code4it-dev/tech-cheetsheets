@@ -15,15 +15,18 @@ The site is headless. **You write content, never HTML**: one `content/<slug>.yam
 content/<slug>.yaml        the whole page: text, tables, code, animation steps. No HTML.
 content/<slug>/*.svg       its diagrams, one file each
 templates/page.html        the single page template — the only place page markup lives
-scripts/render.mjs         content -> cheatsheets/<slug>.html
+templates/home.html        the home page, minus its generated cards
+scripts/build.mjs          the build: clean _site/, copy assets, render, index
+scripts/render.mjs         content -> _site/cheatsheets/<slug>.html
 scripts/build-index.mjs    search index, home cards, "Related pages", Prism classes, asset hashes
+scripts/verify.mjs         checks the built site; `npm run check` builds then runs it
 assets/notebook.css        shared "Field notebook" theme
 assets/site.js             top bar, search, cross-links, key-concept panel
 assets/player.js           createAnimation(): step-by-step SVG animation player
-cheatsheets/*.html         generated — never edit by hand
+_site/                     the built site — generated, not in git, safe to delete
 ```
 
-Never edit anything in `cheatsheets/`: `npm run build` overwrites it. Never inline CSS or the player into a page.
+**Only sources are committed.** The HTML is built, never checked in, so never add a file under `_site/` to a commit and never hand-edit one: the next build throws it away. Never inline CSS or the player into a page.
 
 ## Workflow
 
@@ -31,9 +34,9 @@ Never edit anything in `cheatsheets/`: `npm run build` overwrites it. Never inli
 2. **Check freshness.** For fast-moving tech, do one quick web search to confirm the current version and relevant alternatives. Put it in `asof`. Never invent version numbers or URLs; if unsure, omit.
 3. **Write the content.** Copy `template.yaml` (this folder) to `content/<slug>.yaml` (slug = lowercase-hyphenated, e.g. `db-sharding`) and fill it in. Read `content/kubernetes.yaml` first if you need an example of the expected depth. Draw each diagram as its own `content/<slug>/*.svg`.
 4. **Fill the metadata.** `description`, `aliases` (other names the page is mentioned by — other pages that use one of those words get an automatic link here), `keywords` (5–10 tags feeding search, the home cards and relatedness), and optionally `related` (slugs related even though neither page mentions the other).
-5. **Link to the rest of the site.** Mention other cheatsheets by name where it's natural (alternatives, when not to use, use cases): `site.js` turns the first mention per section into a link, and the build adds the page to "Related pages". Check `search-index.json` for existing pages and their aliases.
-6. **Build.** `npm run build`. It must render your page and list it with a non-zero term count and its related pages. Commit the generated files so the site works locally.
-7. **Check it.** Serve the repo root with `python -m http.server 8000` (search needs HTTP, not `file://`) and open `/cheatsheets/<slug>.html`. Step through every animation to the end, including those inside concept panels, and check that moving elements land on their targets. Click a few key concepts and a related-term chip. Search for one glossary term and confirm the result opens its panel.
+5. **Link to the rest of the site.** Mention other cheatsheets by name where it's natural (alternatives, when not to use, use cases): `site.js` turns the first mention per section into a link, and the build adds the page to "Related pages". Check `_site/search-index.json` after a build for existing pages and their aliases.
+6. **Build and check.** `npm run check`. It must render your page, list it with a non-zero term count and its related pages, and report no problems. Commit nothing from `_site/`.
+7. **Look at it.** `npm run serve` (builds, then serves `_site/` on :8000 — search needs HTTP, not `file://`) and open `/cheatsheets/<slug>.html`. Step through every animation to the end, including those inside concept panels, and check that moving elements land on their targets. Click a few key concepts and a related-term chip. Search for one glossary term and confirm the result opens its panel.
 8. **Reply** with the content path, the local URL, and a 2-line summary. Do not commit or push unless asked; pushing to `main` deploys the site.
 
 ## Writing content, not markup

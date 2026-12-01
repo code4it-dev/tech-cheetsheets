@@ -1,19 +1,17 @@
 #!/usr/bin/env node
-/* content/<slug>.yaml + content/<slug>/*.svg + templates/page.html  ->  cheatsheets/<slug>.html
-   Run before scripts/build-index.mjs, which adds "Related pages", Prism classes and asset
-   hashes. Slugs with no content file are left alone, so hand-written pages still work.
+/* content/<slug>.yaml + content/<slug>/*.svg + templates/page.html  ->  _site/cheatsheets/<slug>.html
+   Run from scripts/build.mjs, before scripts/build-index.mjs, which adds "Related pages",
+   Prism classes and asset hashes.
      node scripts/render.mjs            every page that has a content file
      node scripts/render.mjs redis      just one
 */
-import { readFileSync, writeFileSync, readdirSync, existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import YAML from 'yaml';
 import { marked } from 'marked';
+import { CONTENT, TEMPLATES, SITE_SHEETS } from './lib/paths.mjs';
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const CONTENT = join(ROOT, 'content');
-const TEMPLATE = readFileSync(join(ROOT, 'templates', 'page.html'), 'utf8').replace(/\r\n/g, '\n');
+const TEMPLATE = readFileSync(join(TEMPLATES, 'page.html'), 'utf8').replace(/\r\n/g, '\n');
 const LINE_NUMBER_MIN = 5;   // keep in step with build-index.mjs
 const NOTE_STYLE = ' style="margin:-6px 0 14px"';
 
@@ -223,18 +221,20 @@ const only = process.argv[2];
 const files = readdirSync(CONTENT).filter(f => f.endsWith('.yaml')).filter(f => !only || f === `${only}.yaml`);
 if (!files.length) { console.error(only ? `no content/${only}.yaml` : 'no content/*.yaml'); process.exit(1); }
 
+mkdirSync(SITE_SHEETS, { recursive: true });
+
 let failed = 0;
 for (const f of files) {
   try {
     const page = YAML.parse(readFileSync(join(CONTENT, f), 'utf8'));
-    const out = join(ROOT, 'cheatsheets', `${page.slug}.html`);
-    // build-index.mjs owns the Related block; keep it so an intermediate state still renders.
-    const old = existsSync(out) ? readFileSync(out, 'utf8').replace(/\r\n/g, '\n') : '';
+    const out = join(SITE_SHEETS, `${page.slug}.html`);
+    // build-index.mjs owns the Related block. Re-rendering one page on its own would drop
+    // it, so carry over whatever the last full build left there.
+    const old = existsSync(out) ? readFileSync(out, 'utf8') : '';
     const keep = old.match(/\n?[ \t]*<!-- RELATED:START[\s\S]*?<!-- RELATED:END -->/);
     let html = render(page);
     if (keep) html = html.replace(/\n(\s*)<\/main>/, `${keep[0]}\n$1</main>`);
-    // .gitattributes puts every working tree on CRLF; match it so a rebuild is a no-op.
-    writeFileSync(out, html.replace(/\r\n|\n/g, '\r\n'));
+    writeFileSync(out, html);
   } catch (e) { failed++; console.error(`  FAIL ${f}: ${e.message}`); }
 }
 console.log(`rendered ${files.length - failed}/${files.length} page(s)`);

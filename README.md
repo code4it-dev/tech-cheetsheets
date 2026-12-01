@@ -10,33 +10,41 @@ Live site: https://code4it-dev.github.io/tech-cheetsheets/
 
 ## Run locally
 
-The search box loads `search-index.json`, so serve the folder over HTTP:
-
 ```bash
-python -m http.server 8000
+npm ci
+npm run serve
 ```
 
-Then open http://localhost:8000.
+That builds the site into `_site/` and serves it on http://localhost:8000. Rerun it after
+editing a page: the build is a second or two.
 
 ## How the site is built
 
-The site is headless: the page layout lives in one template, the content in HTML-free files.
+The site is headless. The repository holds only sources — the HTML is generated, never
+committed, and `_site/` is rebuilt from scratch on every build.
 
 ```
 content/<slug>.yaml        the whole page: text, tables, code, animation steps
 content/<slug>/*.svg       its diagrams, one file each
-templates/page.html        the single page template
-scripts/render.mjs         content -> cheatsheets/<slug>.html
+templates/page.html        the page template
+templates/home.html        the home page, minus its generated cards
+assets/                    the theme, the search box, the animation player
+scripts/build.mjs          the build: clean _site/, copy assets, render, index
+scripts/render.mjs         content -> _site/cheatsheets/<slug>.html
 scripts/build-index.mjs    search index, home cards, "Related pages", syntax highlighting
-cheatsheets/*.html         generated - do not edit
+scripts/verify.mjs         checks the built site
+_site/                     the built site. Not in git, safe to delete.
 ```
 
-```bash
-npm ci
-npm run build
-```
+| | |
+|---|---|
+| `npm run build` | build `_site/` |
+| `npm run check` | build it, then check it — what CI runs |
+| `npm run serve` | build it and serve it on :8000 |
 
-`npm run check` rebuilds and fails if the committed HTML is out of date.
+`npm run check` is the gate: every page must render with the sections the theme expects,
+every animation must have its steps, every local link must resolve, and the search index
+must cover every page.
 
 ## Add or edit a cheatsheet
 
@@ -46,10 +54,10 @@ Pages are generated with Claude Code using the project skill in `.claude/skills/
 /tech-cheatsheet postgresql
 ```
 
-By hand: copy `.claude/skills/tech-cheatsheet/template.yaml` to `content/<slug>.yaml`, draw the diagrams into `content/<slug>/`, and run `npm run build`.
+By hand: copy `.claude/skills/tech-cheatsheet/template.yaml` to `content/<slug>.yaml`, draw the diagrams into `content/<slug>/`, and run `npm run serve`.
 
 ## Deploy
 
-Every push to `main` runs `.github/workflows/deploy.yml`, which rebuilds the index and publishes the site to GitHub Pages.
+Every push to `main` runs `.github/workflows/deploy.yml`, which builds the site and publishes `_site/` to GitHub Pages. Pull requests run `.github/workflows/check.yml`, which builds and checks it, and attaches the built site to the run so you can download and open it.
 
 One-time setup: in the repository on GitHub, open **Settings → Pages** and set **Source** to **GitHub Actions**.
