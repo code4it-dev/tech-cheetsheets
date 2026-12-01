@@ -233,7 +233,8 @@ for (const f of files) {
     const keep = old.match(/\n?[ \t]*<!-- RELATED:START[\s\S]*?<!-- RELATED:END -->/);
     let html = render(page);
     if (keep) html = html.replace(/\n(\s*)<\/main>/, `${keep[0]}\n$1</main>`);
-    writeFileSync(out, html);
+    // .gitattributes puts every working tree on CRLF; match it so a rebuild is a no-op.
+    writeFileSync(out, html.replace(/\r\n|\n/g, '\r\n'));
   } catch (e) { failed++; console.error(`  FAIL ${f}: ${e.message}`); }
 }
 console.log(`rendered ${files.length - failed}/${files.length} page(s)`);
