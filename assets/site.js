@@ -22,6 +22,7 @@
   bar.innerHTML = `
     <div class="topbar-inner">
       <a class="brand" href="${root}/">Tech <span>cheatsheets</span></a>
+      <a class="barlink" href="${root}/graph.html">Map</a>
       <div class="search" role="search">
         <input id="site-search" type="search" placeholder="Search a technology or a term" autocomplete="off" spellcheck="false"
                aria-label="Search cheatsheets" aria-controls="search-results" aria-expanded="false">

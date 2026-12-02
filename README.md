@@ -5,6 +5,7 @@ One-page, animated cheatsheets on backend and infrastructure technologies, in a 
 - Click any key concept to open a deep-dive panel (common values, related terms, sometimes a diagram or animation).
 - Mentions of other cheatsheets become links, and every page ends with generated "Related pages".
 - Press `/` anywhere to search pages, sections and concepts.
+- The **map** draws every page and what links it to the others; search a concept there to see what it touches.
 
 Live site: https://code4it-dev.github.io/tech-cheetsheets/
 
@@ -28,6 +29,7 @@ content/<slug>.yaml        the whole page: text, tables, code, animation steps
 content/<slug>/*.svg       its diagrams, one file each
 templates/page.html        the page template
 templates/home.html        the home page, minus its generated cards
+templates/graph.html       the map; assets/graph.js draws it from the search index
 assets/                    the theme, the search box, the animation player
 scripts/build.mjs          the build: clean _site/, copy assets, render, index
 scripts/render.mjs         content -> _site/cheatsheets/<slug>.html

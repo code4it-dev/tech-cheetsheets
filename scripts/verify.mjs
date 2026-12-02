@@ -52,15 +52,26 @@ for (const slug of built) {
 
 /* 3. every local link and asset resolves inside _site */
 const LOCAL = /(?:href|src)="([^"#][^"]*)"/g;
-for (const [slug, html] of [...pages, ['index.html', readFileSync(join(SITE, 'index.html'), 'utf8')]]) {
-  const file = slug === 'index.html' ? join(SITE, 'index.html') : join(SITE_SHEETS, `${slug}.html`);
-  const where = slug === 'index.html' ? 'index.html' : `cheatsheets/${slug}.html`;
+const topLevel = ['index.html', 'graph.html'].map(name => {
+  const file = join(SITE, name);
+  if (!existsSync(file)) { fail(name, 'not built'); return null; }
+  return { where: name, file, html: readFileSync(file, 'utf8') };
+}).filter(Boolean);
+
+for (const { where, file, html } of [
+  ...[...pages].map(([slug, html]) => ({ where: `cheatsheets/${slug}.html`, file: join(SITE_SHEETS, `${slug}.html`), html })),
+  ...topLevel,
+]) {
   for (const [, raw] of html.matchAll(LOCAL)) {
     if (/^(https?:|mailto:|data:|\/\/)/.test(raw)) continue;
     const target = resolve(dirname(file), raw.split(/[?#]/)[0]);
     if (!existsSync(target)) fail(where, `dead link: ${raw}`);
   }
 }
+
+/* The map is drawn entirely from the index, so it needs the script and nothing else. */
+const map = topLevel.find(t => t.where === 'graph.html');
+if (map && !/assets\/graph\.js/.test(map.html)) fail('graph.html', 'does not load assets/graph.js');
 
 /* 4. the search index covers every page */
 const index = JSON.parse(readFileSync(join(SITE, 'search-index.json'), 'utf8'));
@@ -71,9 +82,30 @@ for (const p of index.pages) {
   if (!existsSync(join(SITE, p.url))) fail('search-index.json', `${p.slug} points at a missing page`);
 }
 
+/* 5. "see also" targets that name nothing. Not fatal — these are content slips, and the
+   panel simply shows no chip — but they are also edges the map cannot draw. */
+const warnings = [];
+{
+  const norm = s => s.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, ' ').trim();
+  const pageNames = new Set();
+  for (const p of index.pages) { pageNames.add(norm(p.title)); for (const a of p.aliases || []) pageNames.add(norm(a)); }
+  for (const p of index.pages) {
+    const own = new Set(p.terms.map(t => norm(t.term)));
+    for (const t of p.terms)
+      for (const s of t.see || [])
+        if (!own.has(norm(s)) && !pageNames.has(norm(s)))
+          warnings.push(`${p.slug}: "${t.term}" points at "${s}", which is neither a concept on that page nor a page`);
+  }
+}
+
 if (problems.length) {
   console.error(`\n${problems.length} problem(s):`);
   for (const p of problems) console.error(`  ${p}`);
   process.exit(1);
 }
-console.log(`_site/ checks out: ${built.length} pages, ${index.pages.reduce((n, p) => n + p.terms.length, 0)} key concepts, every link resolves.`);
+if (warnings.length) {
+  console.warn(`\n${warnings.length} dangling "see also" target(s) — the map cannot draw these edges:`);
+  for (const w of warnings.slice(0, 10)) console.warn(`  ${w}`);
+  if (warnings.length > 10) console.warn(`  … and ${warnings.length - 10} more`);
+}
+console.log(`\n_site/ checks out: ${built.length} pages, ${index.pages.reduce((n, p) => n + p.terms.length, 0)} key concepts, every link resolves.`);
