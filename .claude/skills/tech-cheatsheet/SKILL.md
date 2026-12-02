@@ -16,6 +16,7 @@ content/<slug>.yaml        the whole page: text, tables, code, animation steps. 
 content/<slug>/*.svg       its diagrams, one file each
 templates/page.html        the single page template — the only place page markup lives
 templates/home.html        the home page, minus its generated cards
+templates/graph.html       the map of pages and concepts
 scripts/build.mjs          the build: clean _site/, copy assets, render, index
 scripts/render.mjs         content -> _site/cheatsheets/<slug>.html
 scripts/build-index.mjs    search index, home cards, "Related pages", Prism classes, asset hashes
@@ -23,6 +24,7 @@ scripts/verify.mjs         checks the built site; `npm run check` builds then ru
 assets/notebook.css        shared "Field notebook" theme
 assets/site.js             top bar, search, cross-links, key-concept panel
 assets/player.js           createAnimation(): step-by-step SVG animation player
+assets/graph.js            the map, drawn from search-index.json
 _site/                     the built site — generated, not in git, safe to delete
 ```
 
@@ -67,7 +69,7 @@ Clicking a key-concept card opens a side panel (a bottom sheet on phones) with t
 
 - **What it is**, more precisely, and how it works under the hood.
 - **Common values** where numbers exist (sizes, defaults, timeouts, typical settings), as a small Markdown table. Example: for Kubernetes `vCPU`, a table of typical CPU requests per workload type.
-- **How it relates** to other terms: name them in the text and list them in `see` (exact term names from the same page).
+- **How it relates** to other terms: name them in the text and list them in `see`. Each entry must be the exact name of another concept **on the same page**, or the title of another cheatsheet — those are the chips in the panel and the edges on the map, and a name that matches neither simply disappears. `npm run check` lists the ones that do.
 - A short code or config snippet in a fenced block when it helps.
 - Use `####` for sub-headings. The panel styles headings, paragraphs, lists, tables and code.
 

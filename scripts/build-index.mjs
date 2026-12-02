@@ -99,7 +99,7 @@ function tagCodeBlocks(html) {
    assets for minutes, so a reader who already has the site can get fresh HTML with a
    stale notebook.css or site.js — which looks like the feature simply not working.
    Stamping the content hash into the URL makes every asset change a new URL. */
-const LOCAL_ASSETS = ['notebook.css', 'site.js', 'player.js'];
+const LOCAL_ASSETS = ['notebook.css', 'site.js', 'player.js', 'graph.js'];
 // Hash the content, not the bytes: a CRLF working tree on Windows and an LF checkout on
 // CI hold the same asset and must stamp the same URL, or every build looks out of date.
 const assetHash = Object.fromEntries(LOCAL_ASSETS.map(name => [
@@ -110,7 +110,7 @@ const assetHash = Object.fromEntries(LOCAL_ASSETS.map(name => [
 
 function stampAssets(html) {
   return html.replace(
-    /(assets\/(notebook\.css|site\.js|player\.js))(\?v=[a-f0-9]+)?/g,
+    /(assets\/(notebook\.css|site\.js|player\.js|graph\.js))(\?v=[a-f0-9]+)?/g,
     (_m, path, name) => `${path}?v=${assetHash[name]}`);
 }
 
@@ -156,11 +156,18 @@ const pages = files.map(file => {
     sections: chunks.filter(c => c.id !== 'overview').map(c => ({ id: c.id, title: c.title })),
     chunks,
     // <div class="term"><b>name</b><span>short definition</span>[<template class="term-detail">deep dive</template>]</div>
-    terms: [...html.matchAll(/<div class="term"[^>]*><b>([\s\S]*?)<\/b><span>([\s\S]*?)<\/span>(?:<template class="term-detail"[^>]*>([\s\S]*?)<\/template>)?<\/div>/g)]
-      .map(m => ({
-        id: 'term-' + slugify(tidy(m[1])), term: tidy(m[1]), def: tidy(m[2]),
-        ...(m[3] ? { detail: tidy(m[3].replace(/<(svg|script)\b[\s\S]*?<\/\1>/g, ' ')).slice(0, 1500) } : {}),
-      })),
+    terms: [...html.matchAll(/<div class="term"[^>]*><b>([\s\S]*?)<\/b><span>([\s\S]*?)<\/span>(?:<template class="term-detail"([^>]*)>([\s\S]*?)<\/template>)?<\/div>/g)]
+      .map(m => {
+        // data-see names the other terms on this page a concept points at: the edges of
+        // the concept graph, and the chips in the key-concept panel.
+        const see = decodeEnt((m[3] || '').match(/data-see="([^"]*)"/)?.[1] ?? '')
+          .split(',').map(s => s.trim()).filter(Boolean);
+        return {
+          id: 'term-' + slugify(tidy(m[1])), term: tidy(m[1]), def: tidy(m[2]),
+          ...(see.length ? { see } : {}),
+          ...(m[4] ? { detail: tidy(m[4].replace(/<(svg|script)\b[\s\S]*?<\/\1>/g, ' ')).slice(0, 1500) } : {}),
+        };
+      }),
   };
 });
 const bySlug = new Map(pages.map(p => [p.slug, p]));
@@ -229,7 +236,8 @@ const index = {
   pages: [...pages].sort((a, b) => a.title.localeCompare(b.title)).map(p => ({
     slug: p.slug, url: p.url, title: p.title, aliases: p.aliases, tagline: p.tagline, asOf: p.asOf,
     description: p.description, tags: p.tags, sections: p.sections, terms: p.terms,
-    related: p.related.map(r => r.slug),
+    // why each page is related, so a reader of the index (the graph page) can say so too
+    related: p.related.map(r => ({ slug: r.slug, why: r.why })),
   })),
 };
 write(join(SITE, 'search-index.json'), JSON.stringify(index, null, 2) + '\n');
@@ -244,6 +252,10 @@ const cards = index.pages.map(p => `      <a class="sheet-card" data-slug="${p.s
 const home = readFileSync(join(TEMPLATES, 'home.html'), 'utf8').replace(/\r\n/g, '\n');
 write(join(SITE, 'index.html'), stampAssets(home
   .replace(/(<!-- CARDS:START -->)[\s\S]*?(\s*<!-- CARDS:END -->)/, `$1\n${cards}$2`)));
+
+// 3d. The map. It holds no generated markup: assets/graph.js draws it from the index above.
+const graph = readFileSync(join(TEMPLATES, 'graph.html'), 'utf8').replace(/\r\n/g, '\n');
+write(join(SITE, 'graph.html'), stampAssets(graph));
 
 console.log(`Built ${pages.length} cheatsheet(s):`);
 for (const p of pages) console.log(`  ${p.title}: ${p.terms.length} terms, related → ${p.related.map(r => r.slug).join(', ') || 'none'}`);
