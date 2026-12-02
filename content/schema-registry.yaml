@@ -1,0 +1,805 @@
+title: Schema Registry
+slug: schema-registry
+tagline: The producer and the consumer never meet. The registry is the only place they can agree on what a message means.
+asof: Dec 2026 · Confluent Schema Registry, Apicurio Registry, AWS Glue Schema Registry; Avro, Protobuf and JSON Schema
+description: "Schema Registry cheatsheet: subjects, schema ids and the wire format, compatibility modes, where the check belongs in your pipeline, and the failure modes of a registry at runtime — animated."
+aliases:
+  - Schema Registry
+  - Confluent Schema Registry
+  - Apicurio Registry
+  - schema id
+  - subject
+keywords:
+  - schema registry
+  - avro
+  - protobuf
+  - json schema
+  - kafka
+  - compatibility
+  - subject
+  - serialization
+  - event-driven
+  - governance
+related:
+  - kafka
+  - event-store
+  - enterprise-integration-patterns
+  - outbox-pattern
+  - anti-corruption-layer
+overview:
+  - "In a request/response system the contract is enforced by the call: the client gets a `400` immediately and someone notices. In an event-driven system the producer writes to a topic and walks away. The consumer may be a different team, deployed on a different day, reading a message produced three months ago from a replayed partition. Nothing in that path checks that both sides mean the same thing by `total`."
+  - "A **schema registry** is the service that holds that agreement. Producers register the schema they write with, get back a numeric **id**, and put only those few bytes on the wire. Consumers read the id, fetch the exact schema the message was written with, and decode against their own. The registry also refuses to accept a new version that would break the readers already out there — which turns a production incident into a failed build."
+  - "Confluent Schema Registry is the usual implementation, with Apicurio and AWS Glue as the common alternatives; Avro, Protobuf and JSON Schema are all supported. Mechanically it is a small HTTP service over a compacted Kafka topic, and the hard part is never the service — it is agreeing which compatibility mode you are prepared to live with."
+footnote: "This page is about the registry itself. The rules for changing a schema without breaking anyone, and the deployment order they imply, are the subject of their own page."
+
+architecture:
+  svg: schema-registry/architecture.svg
+  alt: A producer and consumer exchanging bytes through a broker while both resolve schemas by id against a schema registry
+  caption: Data flows through the broker; meaning flows through the registry — and the broker never learns either.
+
+howItWorks:
+  - note: the broker stores bytes. without the registry, nobody can say what those bytes meant.
+  - md: "The first animation follows one record from object to bytes and back, which is where the schema id earns its keep. The second is the part that actually prevents outages: what happens when somebody tries to change the schema."
+  - anim:
+      id: anim-produce
+      title: 1 · One record, from object to bytes and back
+      svg: schema-registry/anim-produce.svg
+      alt: A record being serialised with a schema id, stored as bytes on the broker and decoded by a consumer that fetches the writer schema by id
+      steps:
+        - say: The order service has an `Order` object and wants to publish it. So far this is an ordinary serialisation problem.
+          hl: [ sp-prod ]
+          text:
+            sp-prodt: "Order { ord-991, 42.50, … }"
+        - say: The Avro serializer does not start with the bytes. It starts by asking the registry whether the schema it is about to write is already known, under the subject `orders-value`.
+          unhl: [ sp-prod ]
+          hl: [ sp-ser ]
+          text:
+            sp-sert: looking up orders-value
+        - say: "It is: registered as version 1, id 41. The serializer caches that mapping in memory, so this lookup happens once per process, not once per message."
+          hl: [ sp-reg ]
+          text:
+            sp-r2: v1 → id 41  ✓ cached
+            sp-sert: id 41, cached locally
+          fill:
+            sp-r2: "#2f6b3f"
+        - say: "Now it writes the framing. Byte zero is the magic byte `0x00`, which says \"this is the Confluent wire format\" — and which is the reason a plain Avro file does not deserialise here."
+          unhl: [ sp-reg ]
+          show: [ sp-c1 ]
+          text:
+            sp-b1: "0x00"
+          fill:
+            sp-c1: "#f9e3df"
+        - say: "Bytes one to four are the schema id, big-endian: 41 becomes `00 00 00 29`. Four bytes, once per message, instead of the entire schema."
+          text:
+            sp-b2: 00 00 00 29
+          fill:
+            sp-c2: "#fbf3c4"
+        - say: Then the Avro payload — values only, in schema order, with no field names at all. That is where the size saving comes from, and also why the bytes are meaningless without the schema.
+          text:
+            sp-b3: 1c 6f 72 64 2d 39 39 31 85 eb 51 b8 1e 45 45 40 …
+            sp-sert: serialised
+          fill:
+            sp-c3: "#e3eedc"
+        - say: The broker stores exactly those bytes. It does not parse them, does not know a registry exists, and will happily store a record whose schema was deleted an hour ago.
+          unhl: [ sp-ser ]
+          hl: [ sp-broker ]
+          text:
+            sp-brokert: 1 record · opaque
+            sp-phase: the broker is not part of the agreement — it only moves the bytes
+        - say: Billing polls the record. Its deserializer reads byte zero, confirms the magic byte, and pulls out id 41.
+          unhl: [ sp-broker ]
+          hl: [ sp-des ]
+          text:
+            sp-dest: magic ok · id 41
+        - say: "It asks the registry for schema 41 — the *writer's* schema, which may be older than its own — and caches it too. This is why a registry outage does not stop a steady-state consumer, but does stop a restarted one."
+          hl: [ sp-reg ]
+          text:
+            sp-r3: GET /schemas/ids/41
+            sp-dest: fetched writer schema
+          fill:
+            sp-r3: "#2f6b3f"
+        - say: "Avro then resolves writer against reader: fields are matched by name, missing ones take the reader's default, and unknown ones are skipped. Billing gets an object built to *its* schema, not the producer's."
+          unhl: [ sp-reg ]
+          text:
+            sp-objt: "Order { orderId=ord-991, total=42.5, placedAt=… }"
+            sp-dest: resolved against billing's schema
+            sp-const: processing
+          fill:
+            sp-objt: "#2f6b3f"
+        - say: "Two consequences worth keeping. The id is immutable and global, so a message is self-describing forever. And the bytes alone are not: lose the registry's `_schemas` topic and you have a petabyte of unreadable Avro."
+          unhl: [ sp-des ]
+          hl: [ sp-reg ]
+          text:
+            sp-phase: the id makes the message self-describing · the registry makes the id mean something
+            sp-note: back up the _schemas topic like you back up the data. it IS the data.
+  - anim:
+      id: anim-compat
+      title: 2 · What happens when you change the schema
+      svg: schema-registry/anim-compat.svg
+      alt: A proposed schema version being checked for backward compatibility, rejected without a default, then accepted, with the four compatibility modes compared
+      steps:
+        - say: Version 1 is in production. Three fields, id 41, and every message currently on the topic — and in every replayable partition — was written with it.
+          hl: [ sc-v1 ]
+        - say: A team needs multi-currency support, so they add a `currency` field and try to register the result as version 2.
+          unhl: [ sc-v1 ]
+          show: [ sc-nf ]
+          hl: [ sc-v2 ]
+          text:
+            sc-v2t: POST /subjects/orders-value/versions
+        - say: "The subject is set to BACKWARD, so the registry asks one question: can a consumer using *this new schema* read data written with the old one?"
+          unhl: [ sc-v2 ]
+          hl: [ sc-verdict ]
+          text:
+            sc-q: "mode BACKWARD — can a v2 reader read v1 data?"
+            sc-res: checking…
+        - say: "No. A v1 message has no `currency` bytes at all, and the new field has no default, so the reader has nothing to put there. The register call fails with `409 Conflict`."
+          text:
+            sc-a: v1 data has no currency field
+            sc-b: the new field has no default → nothing to read
+            sc-res: 409 — incompatible
+            sc-note: this is the registry doing its job. it is a Tuesday, not an incident.
+          fill:
+            sc-res: "#c53b3b"
+            sc-resbox: "#f9e3df"
+        - say: "The fix is one line: give the field a default. Now a v2 reader meeting a v1 message fills in `EUR` and carries on."
+          text:
+            sc-nf: currency string = "EUR"
+            sc-a: v1 data has no currency field
+            sc-b: reader substitutes the default → readable
+            sc-res: 200 — registered as v2, id 42
+          fill:
+            sc-nf: "#2f6b3f"
+            sc-res: "#2f6b3f"
+            sc-resbox: "#e3eedc"
+        - say: "And here is what that promise actually bought: with BACKWARD you upgrade consumers first. They can read both versions, so producers can switch whenever they like."
+          unhl: [ sc-verdict ]
+          hl: [ sc-m1g ]
+          text:
+            sc-v2t: id 42 · registered
+            sc-m1b2: deploy consumers first
+            sc-phase: each mode is a deployment order, written as a constraint
+          fill:
+            sc-m1b2: "#2f6b3f"
+            sc-m1b: "#e3eedc"
+        - say: FORWARD is the mirror image — old readers must cope with new data — so you upgrade producers first. It is the right mode when you do not control the consumers and cannot make them move.
+          unhl: [ sc-m1g ]
+          hl: [ sc-m2g ]
+          text:
+            sc-m2b2: deploy producers first
+          fill:
+            sc-m2b2: "#2f6b3f"
+            sc-m2b: "#e3eedc"
+        - say: FULL demands both, which is strict enough that only additive changes with defaults survive — and in exchange it is the only mode where deployment order does not matter at all.
+          unhl: [ sc-m2g ]
+          hl: [ sc-m3g ]
+          text:
+            sc-m3b2: deploy in any order
+          fill:
+            sc-m3b2: "#2f6b3f"
+            sc-m3b: "#e3eedc"
+        - say: "NONE registers anything you send it. The registry still gives you ids, lookup and history — it has simply stopped having an opinion, which is occasionally right and usually an accident."
+          unhl: [ sc-m3g ]
+          hl: [ sc-m4g ]
+          text:
+            sc-m4b2: you are on your own
+          fill:
+            sc-m4b2: "#c53b3b"
+            sc-m4b: "#f9e3df"
+        - say: "One more switch matters more than the mode itself. By default each check compares against the *latest* version only, so five individually-compatible releases can add up to one that cannot read version 1. The `_TRANSITIVE` variants check against every previous version."
+          unhl: [ sc-m4g ]
+          hl: [ sc-m1g, sc-m2g, sc-m3g ]
+          text:
+            sc-phase: BACKWARD vs BACKWARD_TRANSITIVE — the difference shows up five releases later
+            sc-note: replay reaches the oldest record in the topic. so should your compatibility check.
+
+concepts:
+  - term: Schema
+    short: The declared structure of a message — field names, types, defaults — written in Avro, Protobuf or JSON Schema.
+    see: [ Subject, Schema id, Serialization format ]
+    detail: |-
+      A schema is a document, registered as text, that says what a message contains. Field names, types, nesting, which fields are optional, and what a reader should assume when a field is absent.
+
+      The important property is that it is written down somewhere both sides can reach, rather than implied by whichever class happened to be serialised. "The schema is the C# record" works until a second team, in a second language, needs to read the topic.
+
+      Two schemas matter at read time, not one. The **writer's schema** is the one the producer used and is identified by the id in the message. The **reader's schema** is whatever the consumer was compiled against. The decoder's job is to bridge them.
+
+      #### Minimum contents
+
+      | Element | Why it matters |
+      | --- | --- |
+      | Field name | how writer and reader fields are matched |
+      | Type | how bytes are interpreted |
+      | Default | what a reader does when the field is absent |
+      | Doc / description | the only documentation anyone will read |
+
+      #### How it relates
+
+      - A schema only becomes enforceable once it is registered under a subject.
+  - term: Subject
+    short: The named scope under which versions of a schema live — usually one per topic and message part.
+    see: [ Schema, Subject naming strategy, Compatibility mode ]
+    detail: |-
+      Compatibility is checked within a subject, never across subjects. A subject holds an ordered list of versions, each with its own global id, and carries its own compatibility setting.
+
+      The default naming strategy is `TopicName`, which gives `<topic>-key` and `<topic>-value`. Choosing the wrong strategy is one of the more annoying mistakes to undo, because the subject name is baked into every producer that has already published.
+
+      #### The three strategies
+
+      | Strategy | Subject | Use when |
+      | --- | --- | --- |
+      | `TopicNameStrategy` | `orders-value` | one message type per topic (the default) |
+      | `RecordNameStrategy` | `com.acme.OrderPlaced` | several types per topic, versioned by type |
+      | `TopicRecordNameStrategy` | `orders-com.acme.OrderPlaced` | several types, versioned per topic |
+
+      #### How it relates
+
+      - A compatibility mode is set per subject, so the subject is also the unit of governance.
+  - term: Schema id
+    short: The global, immutable integer that identifies one exact registered schema — and the only thing that travels with the message.
+    see: [ Wire format, Schema, Subject ]
+    detail: |-
+      Ids are global across the whole registry, not per subject, and they never change. Registering an identical schema twice returns the same id. A version number, by contrast, is local to a subject and can differ from the id entirely — `orders-value v2` might be id 42 while `payments-value v2` is id 17.
+
+      Because the id is in the message, a record is self-describing for as long as the registry remembers that id. That is also the catch: the bytes alone are not.
+
+      #### Id versus version
+
+      | | Schema id | Version |
+      | --- | --- | --- |
+      | Scope | global | per subject |
+      | On the wire | yes | no |
+      | Stable | forever | yes, within the subject |
+      | Used by | deserializers | humans and tooling |
+
+      #### How it relates
+
+      - The id is what makes the wire format cheap: four bytes instead of an entire schema document.
+  - term: Wire format
+    short: A magic byte, a four-byte schema id, then the binary payload — the five bytes that make the whole scheme work.
+    see: [ Schema id, Serialization format, Deserializer ]
+    figure:
+      svg: schema-registry/figure-wire.svg
+      alt: "The Confluent wire format: a magic byte, a four-byte big-endian schema id, then the binary payload, compared with the same record as JSON"
+    detail: |-
+      Byte zero is `0x00`, the format marker. Bytes one to four are the schema id, big-endian. Everything after that is the payload in the chosen format.
+
+      ::figure::
+
+      Two practical consequences. A consumer that reads the topic with a plain Avro or Protobuf decoder will fail on the first byte, which is the most common "it works in the test and not in the cluster" moment. And anything that rewrites message bytes — a naive mirroring tool, a transformation that re-encodes — must preserve or re-resolve the id, because ids are not portable between registries.
+
+      #### Bytes
+
+      | Offset | Content |
+      | --- | --- |
+      | 0 | magic byte `0x00` |
+      | 1–4 | schema id, big-endian int |
+      | 5+ | Avro / Protobuf / JSON payload |
+
+      #### How it relates
+
+      - The deserializer's first job is to read this header before it can do anything else.
+  - term: Serialization format
+    short: Avro, Protobuf or JSON Schema — the three the registry supports, with genuinely different trade-offs.
+    see: [ Schema, Wire format, Schema references ]
+    detail: |-
+      Avro was designed for exactly this: the writer's schema travels with the data, resolution against a reader's schema is part of the specification, and defaults are a first-class concept. It is the path of least resistance in the Kafka ecosystem.
+
+      Protobuf is the better choice when the same contract is also used for gRPC, when you need code generation across many languages, or when field numbering gives you a clearer evolution story. JSON Schema is the pragmatic choice when human readability matters more than bytes, at a real cost in size and speed.
+
+      #### Comparison
+
+      | | Avro | Protobuf | JSON Schema |
+      | --- | --- | --- | --- |
+      | Payload size | smallest | small | largest |
+      | Field matching | by name | by number | by name |
+      | Defaults | first-class | implicit zero values | per keyword |
+      | Reuse across RPC | awkward | natural | awkward |
+
+      #### How it relates
+
+      - The format decides what "compatible" even means — Protobuf's rules are about field numbers, Avro's about names and defaults.
+  - term: Compatibility mode
+    short: The rule the registry enforces when a new version is registered, and therefore the deployment order it commits you to.
+    see: [ Subject, Transitive compatibility, Serializer ]
+    detail: |-
+      The mode is set per subject and is really a statement about deployment order, not about schemas. BACKWARD means new readers can read old data, so consumers go first. FORWARD means old readers can read new data, so producers go first. FULL means both, so order stops mattering. NONE means the registry keeps records and stops having an opinion.
+
+      BACKWARD is the sensible default for most Kafka topics, because replay means old data is never really behind you. Choose FORWARD when external consumers exist that you cannot make upgrade.
+
+      #### Modes
+
+      | Mode | Guarantee | Upgrade first |
+      | --- | --- | --- |
+      | `BACKWARD` | new reader reads old data | consumers |
+      | `FORWARD` | old reader reads new data | producers |
+      | `FULL` | both | either |
+      | `NONE` | nothing | good luck |
+
+      #### How it relates
+
+      - Every mode has a `_TRANSITIVE` variant, and the difference between them is the subtlest trap on this page.
+  - term: Transitive compatibility
+    short: Checking a new version against every previous version, not just the most recent one.
+    see: [ Compatibility mode, Subject, Replay ]
+    detail: |-
+      Plain `BACKWARD` compares version 6 against version 5. Each step is individually fine, and after five releases version 6 may be completely unable to read version 1 — which is sitting in the partition you are about to replay.
+
+      `BACKWARD_TRANSITIVE` compares against all of them. It is stricter, it will occasionally block a change you wanted, and for any topic with long retention it is almost always the correct setting.
+
+      #### The difference
+
+      | Setting | Compares against |
+      | --- | --- |
+      | `BACKWARD` | the latest version only |
+      | `BACKWARD_TRANSITIVE` | every registered version |
+      | `FORWARD` / `FULL` | same distinction applies |
+
+      #### How it relates
+
+      - Pick the transitive variant whenever retention is long enough that replay can reach the oldest schema.
+  - term: Serializer
+    short: The producer-side component that resolves the schema to an id, caches it, and writes the framed payload.
+    see: [ Wire format, Auto-registration, Schema id ]
+    detail: |-
+      On the first message for a subject it calls the registry; after that it works from an in-memory cache, so the steady-state cost is zero. Which means a registry outage is invisible to a running producer and fatal to one that has just restarted — a failure mode that only ever shows up during a deploy, which is also when you are least pleased to see it.
+
+      It is the serializer, not the broker, that enforces anything. Configure it explicitly rather than inheriting defaults.
+
+      #### Settings worth setting
+
+      | Setting | Recommended |
+      | --- | --- |
+      | `auto.register.schemas` | `false` in production |
+      | `use.latest.version` | `true` with explicit registration |
+      | `schema.registry.url` | several, comma-separated |
+      | Cache size | default is usually fine |
+
+      #### How it relates
+
+      - Turning off auto-registration is what moves the compatibility check from runtime to your pipeline.
+  - term: Deserializer
+    short: The consumer-side component that reads the id, fetches the writer's schema, and resolves it against the reader's.
+    see: [ Wire format, Schema, Registry availability ]
+    detail: |-
+      It must fetch the *writer's* schema — the one named by the id — even though it already has its own. Resolution is what makes evolution work: fields are matched, absent ones take the reader's defaults, unknown ones are skipped.
+
+      Like the serializer it caches aggressively, so a cold consumer meeting an unknown id during a registry outage is the realistic failure. Decide in advance what a message it cannot decode should do: fail the poll, or go to a dead-letter topic with the raw bytes kept.
+
+      #### Failure modes
+
+      | Symptom | Cause |
+      | --- | --- |
+      | "Unknown magic byte" | the message was not written by this format |
+      | 404 on `/schemas/ids/N` | wrong registry, or the schema was deleted |
+      | Field missing after upgrade | reader's schema has no default |
+      | Hangs on startup | registry unreachable, cache empty |
+
+      #### How it relates
+
+      - A poison message here is still a poison message: bound the attempts and move it aside.
+  - term: Auto-registration
+    short: Letting the producer register whatever schema it is holding, on first use — convenient in development and a liability in production.
+    see: [ Serializer, Governance in CI, Compatibility mode ]
+    detail: |-
+      With `auto.register.schemas=true` the first message a new build sends defines the contract. A refactor that renames a field quietly becomes version 3 of the subject, and the first you hear about it is a consumer failing in another team's service.
+
+      Worse, the check happens at the worst possible moment: during a rollout, from inside a running pod, where the only available response is to crash. Registering from the pipeline moves the same check to a pull request.
+
+      #### Where to register
+
+      | Stage | Verdict |
+      | --- | --- |
+      | CI, on the pull request | best — compatibility is a review comment |
+      | Deploy step, before rollout | good — fails before any traffic |
+      | Producer at runtime | development only |
+      | Nowhere, mode NONE | a filing cabinet |
+
+      #### How it relates
+
+      - This single flag is the difference between a registry that governs and a registry that merely records.
+  - term: Governance in CI
+    short: Running the compatibility check against the real registry as a build step, so a breaking change fails a pull request.
+    see: [ Auto-registration, Compatibility mode, Transitive compatibility ]
+    detail: |-
+      Both Confluent's Maven and Gradle plugins expose a `test-compatibility` goal that validates local schema files against the registered versions without registering anything. Run it on every pull request, and register from the deploy pipeline once the change is merged.
+
+      Keep schemas in version control beside the code that produces them, so a schema change is a reviewable diff with an author and a reason — which is most of what "governance" turns out to mean in practice.
+
+      #### A workable pipeline
+
+      | Step | Action |
+      | --- | --- |
+      | Pull request | `test-compatibility` against the real registry |
+      | Merge | register the new version |
+      | Deploy | roll out in the order the mode requires |
+      | Runtime | `auto.register.schemas=false` |
+
+      #### How it relates
+
+      - A rejected build is the cheapest possible version of a rejected register.
+  - term: Schema references
+    short: One schema embedding another by name and version, so shared types are defined once.
+    see: [ Subject, Serialization format, Schema ]
+    detail: |-
+      A reference lets `OrderPlaced` point at a separately registered `Address` or `Money` rather than copying it. The registry resolves references at registration and keeps the dependency, so the shared type has one definition, one version history and one compatibility check.
+
+      The price is coupling: changing a widely-referenced type now has to satisfy every subject that uses it. That is usually the right trade, but it does mean shared types deserve stricter compatibility settings than leaf messages.
+
+      #### When to use one
+
+      | Situation | Reference? |
+      | --- | --- |
+      | `Money`, `Address`, `CustomerRef` | yes |
+      | An enum used by several events | yes |
+      | A field only this event has | no |
+      | Several message types on one topic | yes, with a union |
+
+      #### How it relates
+
+      - A referenced type is its own subject, with its own versions and its own compatibility mode.
+  - term: Registry availability
+    short: What breaks when the registry is down — which is less than people fear, and at a worse moment than they expect.
+    see: [ Serializer, Deserializer, Registry storage ]
+    detail: |-
+      Steady state is fine. Both sides cache, so a registry outage is invisible to processes that are already running and have seen the schemas they need.
+
+      The damage is concentrated at startup and at change. A producer that restarts cannot register or look up; a consumer that meets an unfamiliar id cannot fetch it. Which means a registry outage looks like nothing at all until you deploy, and then looks like a total failure.
+
+      Run more than one node behind a load balancer, point clients at all of them, and treat the registry as a tier-one dependency of your deploys even though it is not one of your request path.
+
+      #### Blast radius
+
+      | Situation | Effect |
+      | --- | --- |
+      | Running producer, cached | none |
+      | Running consumer, known ids | none |
+      | Restarting producer | cannot publish |
+      | Consumer meets a new id | cannot decode |
+
+      #### How it relates
+
+      - The cache is why this is survivable; the cache is also why you will discover it mid-rollout.
+  - term: Registry storage
+    short: The registry's own data — usually a compacted Kafka topic — which is as valuable as the messages it describes.
+    see: [ Registry availability, Schema id, Wire format ]
+    detail: |-
+      Confluent Schema Registry keeps everything in the compacted `_schemas` topic and treats it as the source of truth; the service itself is stateless and rebuilds from it. Apicurio can use Kafka or a SQL database, and Glue uses its own store.
+
+      The consequence is blunt: lose that topic and every Avro message you have ever stored becomes an unreadable byte array. Back it up, set replication like you mean it, and never point two unrelated environments at the same registry — ids are global, and a staging registration can and will collide with production's numbering.
+
+      #### Operational rules
+
+      | Rule | Why |
+      | --- | --- |
+      | Back up `_schemas` | it is as critical as the data |
+      | Replication factor ≥ 3 | it is a single point of truth |
+      | One registry per environment | ids are global |
+      | Never hard-delete a schema | messages referencing it become unreadable |
+
+      #### How it relates
+
+      - Soft-delete removes a schema from listings while keeping the id resolvable, which is almost always what you actually wanted.
+  - term: Broker-side validation
+    short: Making the broker itself reject records whose schema id is unknown or does not belong to the topic.
+    see: [ Governance in CI, Wire format, Auto-registration ]
+    detail: |-
+      By default the broker is a bystander: it stores whatever bytes arrive, including plain JSON published by a script that had never heard of the registry. Confluent Server can validate on produce, checking that the id exists and matches the subject.
+
+      It is a genuine last line of defence against rogue producers, and a poor first one — the error reaches a running producer at runtime, which is exactly the lateness you were trying to avoid. Use it to catch what bypasses your pipeline, not instead of a pipeline.
+
+      #### Layers
+
+      | Layer | Catches | Cost of failing here |
+      | --- | --- | --- |
+      | CI | the change you were about to make | a red build |
+      | Deploy-time register | an unreviewed schema | a failed deploy |
+      | Broker validation | a rogue producer | a runtime error |
+      | Consumer | everything else | an incident |
+
+      #### How it relates
+
+      - Each layer is later and more expensive than the one above it.
+  - term: Replay
+    short: Re-reading old partitions, which is what makes long-dead schema versions suddenly relevant again.
+    see: [ Transitive compatibility, Compatibility mode, Schema id ]
+    detail: |-
+      In a request/response system yesterday's payloads are gone. In an event-driven one they are a `seek(0)` away, and a consumer rebuilt from the start of a two-year topic will meet every schema version you have ever registered, in order.
+
+      That is the real argument for transitive compatibility, for never hard-deleting schemas, and for treating retention as the horizon your compatibility promise must cover. If you keep three years of events, your current reader must be able to read a three-year-old record.
+
+      #### What replay demands
+
+      | Requirement | Reason |
+      | --- | --- |
+      | Transitive compatibility | version 1 is still out there |
+      | No hard deletes | the id must still resolve |
+      | Defaults on every added field | old records lack them |
+      | Retention-aware policy | the promise spans the retention |
+
+      #### How it relates
+
+      - Replay is why a registry is not optional once a topic outlives a single release cycle.
+
+commands:
+  heading: Essential configuration & code
+  tocLabel: Config & code
+  note: turn off auto-registration in production. that one flag is most of the value.
+  groups:
+    - group: The registry over HTTP
+      items:
+        - code: |-
+            # what is registered, and under what rules
+            curl -s localhost:8081/subjects
+            curl -s localhost:8081/subjects/orders-value/versions
+            curl -s localhost:8081/subjects/orders-value/versions/latest | jq .
+            curl -s localhost:8081/schemas/ids/42 | jq .          # exactly what a consumer fetches
+
+            # the compatibility setting, globally and per subject
+            curl -s localhost:8081/config
+            curl -s localhost:8081/config/orders-value
+          what: The id endpoint is the one to reach for when debugging — it shows precisely the schema a message was written with.
+        - code: |-
+            # ask "would this break anyone?" without registering anything
+            curl -s -X POST localhost:8081/compatibility/subjects/orders-value/versions/latest \
+                 -H 'Content-Type: application/vnd.schemaregistry.v1+json' \
+                 -d @- <<'JSON'
+            {"schema":"{\"type\":\"record\",\"name\":\"Order\",\"fields\":[…]}"}
+            JSON
+            # → {"is_compatible": true}
+
+            # tighten a subject so replay stays safe
+            curl -s -X PUT localhost:8081/config/orders-value \
+                 -d '{"compatibility":"BACKWARD_TRANSITIVE"}'
+          what: The dry-run check is what your CI job should call. Per-subject settings override the global default.
+    - group: Producing with a schema
+      items:
+        - lang: csharp
+          code: |-
+            // .NET — Confluent.SchemaRegistry.Serdes.Avro
+            using var registry = new CachedSchemaRegistryClient(
+                new SchemaRegistryConfig { Url = "http://registry:8081" });
+
+            using var producer = new ProducerBuilder<string, Order>(config)
+                .SetValueSerializer(new AvroSerializer<Order>(registry, new AvroSerializerConfig
+                {
+                    AutoRegisterSchemas = false,   // the pipeline registers; the app never does
+                    UseLatestVersion    = true,
+                }).AsSyncOverAsync())
+                .Build();
+
+            await producer.ProduceAsync("orders", new Message<string, Order>
+            {
+                Key = order.OrderId, Value = order,
+            });
+          what: "`AutoRegisterSchemas = false` plus `UseLatestVersion = true` is the production pairing: the app uses the registered contract and cannot invent a new one."
+        - lang: python
+          code: |-
+            # Python — confluent-kafka
+            from confluent_kafka.schema_registry import SchemaRegistryClient
+            from confluent_kafka.schema_registry.avro import AvroSerializer
+
+            registry = SchemaRegistryClient({"url": "http://registry:8081"})
+
+            serializer = AvroSerializer(
+                registry,
+                schema_str=open("schemas/order.avsc").read(),
+                conf={"auto.register.schemas": False, "use.latest.version": True},
+            )
+          what: Same two settings, same reason. The schema file lives in the repository so a change to it is a reviewable diff.
+    - group: Consuming, and failing safely
+      items:
+        - lang: csharp
+          code: |-
+            // the deserializer fetches the WRITER's schema by id and resolves it against yours
+            using var consumer = new ConsumerBuilder<string, Order>(config)
+                .SetValueDeserializer(new AvroDeserializer<Order>(registry).AsSyncOverAsync())
+                .Build();
+
+            try
+            {
+                var cr = consumer.Consume(ct);
+                await Handle(cr.Message.Value);
+            }
+            catch (SerializationException ex)          // unknown magic byte, missing id, bad bytes
+            {
+                await deadLetter.SendRawAsync(cr, ex); // keep the ORIGINAL bytes, not the parsed object
+                consumer.Commit(cr);                   // and let the partition move on
+            }
+          what: Always dead-letter the raw bytes. A message you could not decode is exactly the one you will want to decode later, once you know which schema it needed.
+    - group: Schema evolution, in files
+      items:
+        - lang: json
+          code: |-
+            // adding a field — BACKWARD-safe only because of the default
+            {
+              "type": "record", "name": "Order", "namespace": "com.acme.orders",
+              "fields": [
+                { "name": "orderId",  "type": "string" },
+                { "name": "total",    "type": "double" },
+                { "name": "placedAt", "type": "long", "logicalType": "timestamp-millis" },
+                { "name": "currency", "type": "string", "default": "EUR" }
+              ]
+            }
+          what: "The `default` is the entire difference between a registered version and a `409`. A nullable field is `[\"null\",\"string\"]` with `\"default\": null`."
+        - code: |-
+            # Protobuf — compatibility is about field NUMBERS, not names
+            message Order {
+              string order_id  = 1;
+              double total     = 2;
+              int64  placed_at = 3;
+              string currency  = 4;   // new: a fresh number, never a reused one
+              reserved 5, 6;          // numbers of fields you removed — never hand them out again
+              reserved "legacy_total";
+            }
+          what: "Renaming a Protobuf field is harmless; reusing a number is catastrophic. `reserved` is how you stop a future colleague from doing it."
+    - group: Checking compatibility in the build
+      items:
+        - lang: yaml
+          code: |-
+            # Maven — fail the pull request, not the deploy
+            - name: Schema compatibility
+              run: mvn io.confluent:kafka-schema-registry-maven-plugin:test-compatibility
+
+            # on merge, register from the pipeline
+            - name: Register
+              if: github.ref == 'refs/heads/main'
+              run: mvn io.confluent:kafka-schema-registry-maven-plugin:register
+          what: "The same check the registry would run, moved to where a human is already looking: a pull request."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - Turns a breaking change from a production incident into a failed build.
+      - Messages are self-describing through their id, so old records stay readable years later.
+      - Five bytes of framing replaces repeating every field name on every message.
+      - Producers and consumers can be written in different languages and deployed on different days.
+      - Gives a single place to see what a topic actually contains, and how it has changed.
+      - The compatibility mode makes the required deployment order explicit instead of folklore.
+      - Caching means it adds no steady-state latency to produce or consume.
+  bad:
+    heading: Cons
+    items:
+      - Another service to run, secure, back up and keep available — and its data is as critical as the messages.
+      - Restarting producers and cold consumers fail hard when it is unreachable, which is always mid-deploy.
+      - Schema ids are global and not portable, so cross-cluster replication needs care.
+      - The default per-subject check is non-transitive, which quietly breaks replay several releases later.
+      - Auto-registration makes it trivial to bypass every guarantee it offers.
+      - Binary payloads are no longer readable with `kafkacat` and an eyeball.
+      - Compatibility rules differ by format, so Avro intuitions mislead on Protobuf and the reverse.
+
+useCases:
+  - title: Two teams, one topic
+    body: Orders publishes; billing, analytics and fulfilment consume, each on its own release cadence. The registry is the only artefact all four teams share, and a BACKWARD subject means orders can ship a new field on a Tuesday without asking anyone.
+  - title: Rebuilding a read model from the start of a topic
+    body: A projection is rebuilt from a two-year retention. The consumer meets every schema version ever registered, in order, and decodes each correctly because the writer's schema is fetched by id — provided compatibility was transitive.
+  - title: Polyglot consumers
+    body: The producer is C#, one consumer is Python and another is Java. Nobody shares a DTO library. Avro schemas in the registry are the contract, and each language generates its own types from them.
+  - title: An external data product
+    body: A topic is exposed to partners who upgrade on their own schedule and cannot be coordinated. FORWARD compatibility lets you keep evolving the producer while every existing partner build keeps working.
+  - title: Catching the refactor that would have broken production
+    body: A developer renames `total` to `amount`. The CI compatibility check fails the pull request with the exact reason, three days before the change would have reached a consumer that is still looking for `total`.
+
+when:
+  note: the moment a second team reads your topic, the schema stopped being yours.
+  good:
+    heading: Use it when…
+    items:
+      - Events outlive the deployment that produced them, which is every durable topic.
+      - More than one team or language reads the same stream.
+      - You replay topics to rebuild state, so old versions stay reachable.
+      - Payload size matters and repeating field names on every message does not appeal.
+      - You want breaking changes caught in a pull request rather than a pager.
+  bad:
+    heading: Avoid it when…
+    items:
+      - The queue is internal, short-lived and consumed by the same deployment that produced it. Use **a shared type in the same repository**.
+      - There is exactly one producer and one consumer, always deployed together. Use **a versioned package**.
+      - The payload is genuinely free-form. Use **an envelope with a type field** and validate in the handler.
+      - You cannot operate another stateful service. Use **a schema file in a shared repository** with a CI check — most of the benefit, none of the runtime.
+      - The transport is synchronous HTTP. Use **OpenAPI and contract testing**.
+
+gotchas:
+  items:
+    - mistake: Leaving auto-registration on in production
+      why: The first message from a new build silently defines the contract, so a refactor becomes version 3 of the subject and the first symptom is another team's consumer failing.
+      fix: "`auto.register.schemas=false`, `use.latest.version=true`, and register from the deploy pipeline after a CI compatibility check."
+    - mistake: Using non-transitive compatibility on a long-retention topic
+      why: Each release is compatible with the one before it, and after five releases the current reader cannot read version 1 — which is exactly what a replay starts with.
+      fix: set `BACKWARD_TRANSITIVE` on any subject whose retention outlives a release cycle. It is stricter on purpose.
+    - mistake: Adding a field without a default
+      why: There are no bytes for that field in any existing record, so a reader has nothing to fall back on and the register call fails — or worse, succeeds under NONE and fails at read time.
+      fix: 'every added field gets a default. For an optional field in Avro that means the union `["null","T"]` with a null default.'
+    - mistake: Reusing a Protobuf field number
+      why: Protobuf matches by number, not name. Giving number 5 to a new field of a different type means old data decodes into the new field as garbage, with no error anywhere.
+      fix: "`reserved` the numbers and names of everything you remove. Never recycle a number, however tempting."
+    - mistake: Hard-deleting a schema
+      why: Every message carrying that id becomes permanently undecodable, including the ones already on disk. The registry will not stop you.
+      fix: soft-delete, which hides the version from listings while keeping the id resolvable. Reserve hard delete for a schema registered by mistake and never used.
+    - mistake: Sharing one registry across environments
+      why: Ids are global. Staging registers id 57, production registers a different schema as id 57, and a replicated message decodes into the wrong type without any error.
+      fix: one registry per environment, and an explicit id-translation step in any cross-cluster replication.
+    - mistake: Treating the registry as a non-critical service
+      why: Caching hides it completely until the moment you restart a producer or a consumer meets a new id — in other words until you deploy, which is when you need it most.
+      fix: run multiple nodes, list them all in client config, back up the `_schemas` topic, and include the registry in the deploy runbook.
+    - mistake: Forgetting that the key has a subject too
+      why: Keys are serialised as well, under `<topic>-key`, and a key schema that changes breaks partitioning and compaction in ways that are very hard to read from a stack trace.
+      fix: keep keys boringly simple — a string or a small record that never changes — and apply the same governance to the key subject.
+
+alternatives:
+  columns:
+    - Approach
+    - Best for
+    - Enforcement
+    - Payload
+    - Key difference vs a schema registry
+  rows:
+    - self: true
+      cells:
+        - "**Schema Registry**"
+        - durable, multi-team event streams
+        - at register time
+        - binary + 5-byte id
+        - —
+    - cells:
+        - "**Shared DTO library**"
+        - one team, one language
+        - compile time
+        - whatever it serialises
+        - Simple and strict, but forces lockstep releases and one language
+    - cells:
+        - "**Schemas in a git repo + CI**"
+        - teams without a registry to operate
+        - pull request
+        - any
+        - Same discipline, no runtime service — and no id, so messages are not self-describing
+    - cells:
+        - "**Plain JSON, no schema**"
+        - prototypes, internal short-lived queues
+        - none
+        - verbose text
+        - Nothing to maintain, and nothing to stop a breaking change either
+    - cells:
+        - "**JSON + a version field**"
+        - simple evolution, human-readable payloads
+        - in the handler
+        - verbose text
+        - Versioning by hand: readable and easy to start, with branching logic forever
+    - cells:
+        - "**Protobuf files, no registry**"
+        - gRPC-first organisations
+        - compile time
+        - compact binary
+        - Strong typing without the id, so consumers must already have the right `.proto`
+    - cells:
+        - "**AsyncAPI**"
+        - documenting and governing event APIs
+        - review and tooling
+        - any
+        - Describes the whole channel, not just the payload; complements a registry rather than replacing it
+  notes:
+    - "**Pick a shared DTO library** when one team owns both ends and always ships them together."
+    - "**Pick schemas in git with a CI check** when you want the governance but cannot run another stateful service."
+    - "**Pick JSON with a version field** for a small internal queue where readability beats everything."
+    - "**Pick Protobuf without a registry** when the same contracts already serve gRPC and every consumer builds from the `.proto`."
+    - "**Pick AsyncAPI alongside** a registry when you also need to document channels, not only payloads."
+
+resources:
+  - url: https://docs.confluent.io/platform/current/schema-registry/index.html
+    title: Confluent — Schema Registry documentation
+    why: the reference implementation, including the wire format and the full compatibility matrix.
+  - url: https://docs.confluent.io/platform/current/schema-registry/fundamentals/schema-evolution.html
+    title: Confluent — Schema evolution and compatibility
+    why: exactly which changes are allowed under each mode, per format.
+  - url: https://avro.apache.org/docs/current/specification/
+    title: Apache Avro — Specification
+    why: schema resolution between writer and reader, which is where defaults actually do their work.
+  - url: https://protobuf.dev/programming-guides/proto3/#updating
+    title: Protocol Buffers — Updating a message type
+    why: the field-number rules, and why `reserved` exists.
+  - url: https://www.apicur.io/registry/docs/
+    title: Apicurio Registry
+    why: an open-source alternative with pluggable storage and the same client interfaces.
+  - url: https://www.asyncapi.com/docs
+    title: AsyncAPI
+    why: describing the whole event API — channels, bindings and payloads — around the schemas.

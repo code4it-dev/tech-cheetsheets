@@ -232,6 +232,77 @@ howItWorks:
             bc-v: backpressure propagates the signal — load shedding decides what to drop
           fill:
             bc-good: "#2f6b3f"
+  - heading: Backpressure across a queue
+    id: across-a-queue
+  - md: "Everything above assumes the signal can travel. Put a durable broker in the middle — Kafka, RabbitMQ, Service Bus, SQS — and it cannot: the broker accepts and acknowledges the producer's message whatever the consumer is doing. That is the point of a broker, and it is also why queue-based systems need a different mechanism."
+  - anim:
+      id: anim-broker
+      title: 3 · What a broker does to the signal
+      svg: backpressure/anim-broker.svg
+      alt: A durable broker absorbing a producer-consumer mismatch as lag, blocking the backpressure signal from reaching the producer
+      steps:
+        - say: A producer publishes 1,000 orders a second; a consumer group of three handles 1,000 a second. Lag is zero and everything is boring, which is the correct state.
+          hl: [ bk-prod, bk-cons ]
+        - say: Now the consumer's database slows down and the group drops to 400 a second. The mismatch is 600 a second — exactly the situation the first animation was about.
+          unhl: [ bk-prod ]
+          text:
+            bk-cr: 400 / s
+            bk-cs: 3 consumers · DB is slow
+          fill:
+            bk-cr: "#c53b3b"
+        - say: The consumer would like to push back. In a direct call it could — a blocked write, a full channel, a closed flow-control window.
+          show: [ bk-sig ]
+          unhl: [ bk-cons ]
+        - say: But the signal stops at the broker. The broker already accepted and acknowledged every message; it has no obligation to the consumer's pace and no channel back to the producer. Decoupling is the feature, and this is its bill.
+          move: { bk-sig: [ -190, 0 ] }
+          show: [ bk-block ]
+          hl: [ bk-broker ]
+          text:
+            bk-phase: the signal reaches the broker and dies there
+            bk-r1: "producer: accepted, acknowledged, completely unaffected"
+        - say: So the mismatch becomes lag instead. 600 messages a second pile up on disk, spread across the partitions — no out-of-memory crash, which is genuinely better, but also no symptom anyone will notice.
+          unhl: [ bk-broker ]
+          hide: [ bk-sig, bk-block ]
+          text:
+            bk-g0: lag 12,000
+            bk-g1: lag 11,400
+            bk-g2: lag 12,600
+            bk-r2: total lag 36,000 · oldest message 60 s · retention 7 d
+          fill:
+            bk-g0: "#c53b3b"
+            bk-g1: "#c53b3b"
+            bk-g2: "#c53b3b"
+        - say: Watch the second number rather than the first. 36,000 messages means nothing on its own; "the oldest unprocessed order was placed 60 seconds ago" is a customer-facing fact, and it keeps its meaning when throughput changes.
+          hl: [ bk-broker ]
+          text:
+            bk-phase: lag in messages is a number · lag in seconds is a promise being broken
+            bk-r2: total lag 36,000 · oldest message 60 s · and climbing 1 s per second
+        - say: "The first response is the one the broker makes possible: add consumers. Lag is the perfect autoscaling signal, and KEDA scales on exactly this — up to the partition count, which is the real ceiling."
+          unhl: [ bk-broker ]
+          hl: [ bk-cons ]
+          text:
+            bk-cr: 1,000 / s
+            bk-cs: 8 consumers · scaled on lag
+            bk-r2: total lag draining · oldest message 60 s → 4 s
+          fill:
+            bk-cr: "#2f6b3f"
+        - say: If scaling is not possible — the database is the bottleneck, or you are already at one consumer per partition — then the only component that can still help is the producer, and the broker hid the problem from it. You have to carry the signal yourself.
+          unhl: [ bk-cons ]
+          hl: [ bk-prod ]
+          text:
+            bk-pr: 400 / s
+            bk-ps: throttled on observed lag
+            bk-phase: no path back? then build one — the producer is still the only cure
+            bk-r1: "producer: throttled or shedding, because something read the lag and told it to"
+          fill:
+            bk-pr: "#c53b3b"
+        - say: And remember the broker is bounded too, just generously. Retention expiry, a max queue length or a full disk are all the same unbounded-queue failure from the first animation, arriving days later and usually as silent data loss.
+          unhl: [ bk-prod ]
+          hl: [ bk-broker ]
+          text:
+            bk-phase: a broker does not remove the bound — it moves it to retention
+            bk-r2: lag growing 600 / s · in 7 days the oldest unread order is deleted unread
+            bk-note: choose the overflow policy before the disk chooses it for you
 concepts:
   - term: Backpressure
     short: The signal that a consumer cannot keep up, propagated upstream so the producer slows down instead of the queue growing.
@@ -595,6 +666,128 @@ concepts:
       #### How it relates
 
       - "Does it drain?" is a better health check than any absolute depth threshold.
+  - term: Broker as a boundary
+    short: A durable queue accepts and acknowledges regardless of consumer health, so the backpressure signal stops there and becomes lag.
+    see: [ Consumer lag, End-to-end backpressure, Queue as a shock absorber ]
+    detail: |-
+      In a synchronous chain the signal travels: a full queue blocks a write, a closed window stops a send, and the pressure arrives at whoever can slow down. A broker deliberately breaks that chain — the producer's `send` completes as soon as the broker has the message on disk, whatever the consumer is doing. That decoupling is the reason you chose a broker, so this is a bill rather than a bug.
+
+      The consequence is that nothing in the system will tell you about the mismatch. There is no blocked write, no timeout, no out-of-memory. There is only a number on the broker that somebody has to be watching.
+
+      #### Where the signal stops
+
+      | Hop | Signal available |
+      | --- | --- |
+      | HTTP call | status, timeout, closed window |
+      | In-process channel | blocked or failed write |
+      | gRPC stream | flow-control window |
+      | Durable broker | none — only lag, after the fact |
+
+      #### How it relates
+
+      - Everything the end-to-end backpressure idea promises ends at the first durable queue in the path.
+  - term: Consumer lag
+    short: How far behind the consumer is — the substitute signal once a broker has absorbed the mismatch.
+    see: [ Broker as a boundary, Lag-based autoscaling, Queue latency ]
+    detail: |-
+      Three different numbers get called "lag", and only one of them is actionable on its own.
+
+      Lag in messages is what the broker reports and what dashboards usually show; it means nothing without a drain rate. Lag in seconds — the age of the oldest unprocessed message — is the one to alert on, because it is already expressed in the unit your SLO uses and it stays meaningful when throughput changes. Lag growth rate tells you whether you are recovering or falling behind, which is the question during an incident.
+
+      By Little's Law the three are the same fact: `age = lag / throughput`.
+
+      #### Which number to use
+
+      | Metric | Use for |
+      | --- | --- |
+      | Lag in messages | autoscaling target |
+      | Age of oldest message | alerting, SLOs |
+      | Lag growth rate | incident triage |
+      | Lag per partition | finding the stuck one |
+
+      #### How it relates
+
+      - Age of the oldest message is queue latency under another name, measured from the broker instead of from the queue.
+  - term: Lag-based autoscaling
+    short: Adding consumers automatically when lag grows — the broker's own answer to a mismatch, bounded by partition count.
+    see: [ Consumer lag, Broker as a boundary, Producer-side throttling ]
+    detail: |-
+      CPU is a poor scaling signal for a consumer, because a consumer blocked on a slow database is not busy. Lag is the right one: it measures the backlog directly, and KEDA, Service Bus rules and SQS scaling policies all take it as a target.
+
+      Two limits are worth knowing before you rely on it. In Kafka the partition count is a hard ceiling — a fourth consumer on three partitions sits idle — so the ceiling was chosen when the topic was created. And scaling consumers only helps when the consumers are the bottleneck; if the shared database is the constraint, more consumers make it worse.
+
+      #### Typical targets
+
+      | Setting | Typical |
+      | --- | --- |
+      | Target lag per consumer | 1,000–10,000 messages |
+      | Max replicas | = partition count (Kafka) |
+      | Scale-down cooldown | 5 min, to avoid flapping |
+      | Scale to zero | fine for batch, not for latency-sensitive work |
+
+      #### How it relates
+
+      - When scaling hits its ceiling, the only remaining lever is back at the producer.
+  - term: Producer-side throttling
+    short: Reading the lag and slowing or shedding at the producer — rebuilding, by hand, the signal the broker removed.
+    see: [ Broker as a boundary, Lag-based autoscaling, Load shedding ]
+    detail: |-
+      Once consumers cannot scale any further, the producer is the only component that can change the arrival rate — and it is precisely the component the broker insulated. So you build the feedback loop explicitly: publish the lag as a metric, have the producer read it, and slow down or refuse work when it crosses a threshold.
+
+      This is worth doing only where the producer genuinely has a choice. A batch job can wait; an ingestion pipeline can slow its fetch; a user-facing API cannot, and should shed by priority instead. And add hysteresis — a producer that reacts to every lag sample oscillates.
+
+      #### Levers, in order
+
+      | Lever | When |
+      | --- | --- |
+      | Scale consumers | first, always |
+      | Pause batch producers | lag over threshold |
+      | Shed low-priority publishes | lag high, work optional |
+      | Reject at the edge | lag high, work mandatory |
+
+      #### How it relates
+
+      - At this point you are no longer doing flow control but choosing what to abandon, which is load shedding.
+  - term: Poison message
+    short: One record a consumer can never process, which stalls its partition and turns a code bug into unbounded lag.
+    see: [ Head-of-line blocking, Consumer lag, Dead-letter queue ]
+    detail: |-
+      An ordered partition is a strict FIFO, so a record that throws on every attempt is never acknowledged and nothing behind it moves. Lag on that one partition climbs forever while the others look perfectly healthy — which is why a per-partition lag panel matters more than a total.
+
+      It is head-of-line blocking with an infinite retry loop attached, and the retry loop is often worse than the stall: a consumer that crashes and rebalances on every poll takes the whole group with it.
+
+      #### Defences
+
+      | Defence | Note |
+      | --- | --- |
+      | Attempt limit per message | 3–5, then move it aside |
+      | Dead-letter queue | with the original error attached |
+      | Per-partition lag alert | finds the stuck one |
+      | Deserialize defensively | malformed payloads are the usual cause |
+
+      #### How it relates
+
+      - Without an attempt limit, one bad record produces exactly the unbounded queue the whole page is about.
+  - term: Dead-letter queue
+    short: The side channel that lets a consumer give up on a message, so one failure cannot hold up every message behind it.
+    see: [ Poison message, Lossy backpressure, Consumer lag ]
+    detail: |-
+      After N failed attempts the message is moved to a separate queue with its error and attempt count, and the consumer acknowledges the original so the partition advances. It converts an unbounded stall into a bounded, visible failure — and a dead-letter queue nobody alerts on is just a slower way to lose data.
+
+      Most brokers provide it directly: Service Bus and SQS have native dead-letter queues, RabbitMQ has dead-letter exchanges, and Kafka consumers implement it by producing to a `*.DLT` topic.
+
+      #### Settings
+
+      | Setting | Typical |
+      | --- | --- |
+      | Max delivery attempts | 3–5 |
+      | Retry delay | exponential, with jitter |
+      | DLQ retention | longer than the main topic |
+      | Alert | depth > 0, every time |
+
+      #### How it relates
+
+      - This is lossy backpressure applied to one message instead of to a rate.
 commands:
   heading: Essential code patterns
   tocLabel: Code patterns
@@ -710,6 +903,58 @@ commands:
             enqueue_rejected_total                   # backpressure is engaging
             concurrency_limit / concurrency_in_use   # how close to the wall
           what: Depth alone pages too early or far too late. Sojourn time is the metric that corresponds to the user's experience.
+    - group: Across a broker
+      items:
+        - lang: csharp
+          code: |-
+            // Azure Service Bus — prefetch is the credit window, concurrency is the bound
+            var processor = client.CreateProcessor(queueName, new ServiceBusProcessorOptions
+            {
+                PrefetchCount          = 20,   // 0 means "fetch one at a time"; large values hide lag in your heap
+                MaxConcurrentCalls     = 8,    // the real concurrency limit
+                MaxAutoLockRenewalDuration = TimeSpan.FromMinutes(5),
+            });
+
+            // and give up rather than stall the queue forever
+            if (args.Message.DeliveryCount >= 5)
+                await args.DeadLetterMessageAsync(args.Message, "max-attempts", lastError);
+          what: Prefetch bounds what the broker pushes at you; the delivery-count check is what stops one poison message holding up everything behind it.
+        - lang: python
+          code: |-
+            # Kafka — stop fetching rather than buffering, and bound the batch
+            consumer = Consumer({
+                "max.poll.records": 100,          # bound the batch
+                "max.poll.interval.ms": 300_000,  # exceed it and the group rebalances without you
+            })
+
+            if local_queue.qsize() > HIGH_WATER:
+                consumer.pause(consumer.assignment())    # lag grows in the broker, where it is safe
+            elif local_queue.qsize() < LOW_WATER:
+                consumer.resume(consumer.assignment())   # two marks, so it does not flap
+          what: "Pausing is the only honest backpressure a consumer has: it refuses to fetch, and the backlog stays on the broker's disk instead of in your heap."
+        - lang: yaml
+          code: |-
+            # KEDA — scale on lag, never on CPU: a consumer blocked on a slow DB is not busy
+            triggers:
+              - type: kafka
+                metadata:
+                  topic: orders
+                  consumerGroup: orders-worker
+                  lagThreshold: "1000"      # target messages of lag per replica
+            maxReplicaCount: 12             # a Kafka ceiling: one consumer per partition
+            cooldownPeriod: 300             # do not flap
+          what: Lag measures the backlog directly. Remember the partition count caps this — replicas beyond it sit idle.
+        - lang: promql
+          code: |-
+            # alert on the age of the oldest unprocessed message, not on the count
+            max by (topic) (kafka_consumergroup_lag_seconds{group="orders-worker"}) > 60
+
+            # and find the stuck partition before it becomes an incident
+            topk(3, kafka_consumergroup_lag{group="orders-worker"})
+
+            # a dead-letter queue with anything in it is always worth looking at
+            sum(servicebus_deadletter_message_count) > 0
+          what: "Messages of lag is a number; seconds of lag is a promise being broken. Alert on the second one."
 prosCons:
   good:
     heading: Pros

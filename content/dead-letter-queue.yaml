@@ -1,0 +1,822 @@
+title: Dead-letter queue
+slug: dead-letter-queue
+tagline: Somewhere to put the one message you cannot process, so the million behind it can keep moving.
+asof: Dec 2026 · Azure Service Bus, Amazon SQS, RabbitMQ and Kafka patterns; examples in C# and Python
+description: "Dead-letter queue cheatsheet: poison messages, delivery counts, transient versus permanent failures, retry topics, the context a dead-lettered message needs, and the triage and redrive loop that makes a DLQ worth having — animated."
+aliases:
+  - Dead-letter queue
+  - DLQ
+  - dead letter
+  - dead-letter exchange
+  - dead-letter topic
+  - poison message
+  - redrive
+keywords:
+  - dead letter queue
+  - dlq
+  - poison message
+  - retry
+  - messaging
+  - kafka
+  - service bus
+  - sqs
+  - rabbitmq
+  - error handling
+related:
+  - backpressure
+  - idempotency
+  - retry-backoff-jitter
+  - kafka
+  - outbox-pattern
+overview:
+  - "A queue is a strict line. If the consumer cannot process the message at the head, nothing behind it moves — and the usual reflex, retrying, makes that permanent: a message with a null field will fail on attempt one and attempt ten thousand in exactly the same way, while a million perfectly good messages queue up behind it."
+  - "A **dead-letter queue** is the escape hatch. After a bounded number of attempts the message is moved to a separate queue, with the reason and the error attached, and acknowledged on the original — so the line advances. One message is parked for a human; everything else carries on."
+  - "Most brokers do this natively: Service Bus and SQS have built-in dead-letter queues, RabbitMQ has dead-letter exchanges, and Kafka consumers implement it by producing to a `.DLT` topic. The mechanics take an afternoon. What takes discipline is everything around it — classifying failures honestly, attaching enough context to diagnose the message months later, alerting on it, and actually draining it."
+footnote: "Brokers also dead-letter for reasons that have nothing to do with your handler: a TTL expiring, a queue hitting its length limit, a message being explicitly rejected, or a header exceeding a size limit. Always read the reason before assuming a bug."
+
+architecture:
+  svg: dead-letter-queue/architecture.svg
+  alt: A consumer with three outcomes — acknowledge, retry with backoff, or dead-letter with context — and the triage loop that drains the dead-letter queue
+  caption: Three outcomes, not two — and the triage loop on the left is the half that usually never gets built.
+
+howItWorks:
+  - note: a dead-letter queue nobody drains is a landfill with an alert attached.
+  - md: "The first animation is the failure the pattern exists for: one unprocessable message holding up a healthy partition. The second is the part that makes it worth having — deciding what to do with what lands in there."
+  - anim:
+      id: anim-poison
+      title: 1 · One bad message, and four good ones behind it
+      svg: dead-letter-queue/anim-poison.svg
+      alt: A poison message stalling a partition through repeated retries until the delivery limit moves it to a dead-letter queue and the queue drains
+      steps:
+        - say: "Five payments in the partition. The one at the head, `pay-7781`, has a null `cardToken` — a producer bug from last Tuesday that nobody noticed."
+          hl: [ pz-q ]
+        - say: The consumer picks it up and throws immediately. Attempt one.
+          unhl: [ pz-q ]
+          hl: [ pz-cons ]
+          text:
+            pz-att: attempt 1 of 5
+            pz-err: NullReferenceException · cardToken
+          fill:
+            pz-err: "#c53b3b"
+        - say: "It retries with backoff, as it should — most failures are transient. But this one is not: the message will contain exactly the same null on attempt two, attempt three and attempt five hundred."
+          text:
+            pz-att: attempt 3 of 5
+            pz-loop: retrying with backoff · nothing about the message changes
+        - say: "Meanwhile, look at the other four. They are fine. They are also completely stuck, because a partition is a strict line and nothing moves past a head that is never acknowledged."
+          unhl: [ pz-cons ]
+          hl: [ pz-q ]
+          text:
+            pz-m2: pay-7782 · blocked
+            pz-m3: pay-7783 · blocked
+            pz-m4: pay-7784 · blocked
+            pz-m5: pay-7785 · blocked
+            pz-r1: lag 4 · oldest message 94 s
+            pz-r2: four healthy payments, held up by one that will never succeed
+          fill:
+            pz-r1: "#c53b3b"
+        - say: "This is the whole failure mode. Without a limit it is an infinite retry loop that is also a denial of service against your own queue — and lag grows forever on a consumer that looks busy."
+          text:
+            pz-phase: infinite retries plus strict ordering equals an unbounded queue
+            pz-r1: lag 4 · oldest message 5 m 20 s · still climbing
+        - say: "So bound it. On attempt five the limit is reached, and the broker moves the message to the dead-letter queue — with the reason, the error and the original bytes."
+          unhl: [ pz-q ]
+          hl: [ pz-cons ]
+          show: [ pz-toDlq, pz-d1, pz-dm1, pz-dm2, pz-dm3 ]
+          text:
+            pz-att: attempt 5 of 5 — giving up
+            pz-loop: delivery limit reached · moving it aside
+            pz-dt: 1 message
+            pz-m1: "head · pay-7781 · moved to DLQ"
+          fill:
+            pz-m1: "#5f6f66"
+            pz-b1: "#e8ece2"
+        - say: "The crucial half: the original is acknowledged on the main queue. Dead-lettering without acknowledging would simply redeliver it, and you would have built a message duplicator."
+          unhl: [ pz-cons ]
+          hl: [ pz-q ]
+          text:
+            pz-m1: "(acknowledged · partition advances)"
+            pz-phase: move it, then acknowledge it — the second part is what unblocks the line
+        - say: The four healthy payments now process in milliseconds, because there was never anything wrong with them.
+          text:
+            pz-m2: pay-7782 · processed ✓
+            pz-m3: pay-7783 · processed ✓
+            pz-m4: pay-7784 · processed ✓
+            pz-m5: pay-7785 · processed ✓
+            pz-r1: lag 0 · oldest message 0 s
+            pz-r2: back to normal, with exactly one message set aside
+          fill:
+            pz-r1: "#2f6b3f"
+            pz-b2: "#e3eedc"
+            pz-b3: "#e3eedc"
+            pz-b4: "#e3eedc"
+            pz-b5: "#e3eedc"
+        - say: "And notice what you did not do: discard it. The payload is intact, the failure is recorded, and an alert has fired. The payment still exists and can be replayed once the producer bug is fixed."
+          unhl: [ pz-q ]
+          hl: [ pz-dlq ]
+          text:
+            pz-phase: the point is not to lose the message — it is to stop it blocking the queue
+            pz-dt: 1 message · alert fired
+        - say: "The cost, stated honestly: `pay-7781` is now out of order relative to everything else for that customer. For a payment that may matter a great deal, which is why some systems quarantine the whole key instead of one message."
+          unhl: [ pz-dlq ]
+          text:
+            pz-phase: dead-lettering trades strict ordering for forward progress
+            pz-note: if order matters for the key, park the key — not just the message
+  - anim:
+      id: anim-redrive
+      title: 2 · What to do with what lands in there
+      svg: dead-letter-queue/anim-redrive.svg
+      alt: Three dead-lettered messages triaged by cause, with only some of them safe to redrive, and the idempotency and ordering caveats
+      steps:
+        - say: "An alert fires: the dead-letter queue went from zero to three. The first move is to read the messages without consuming them — every broker supports peeking."
+          hl: [ rd-dlq ]
+          text:
+            rd-t1: 1 · peek, do not consume — you may need them again
+            rd-o: three messages, and they are not the same kind of problem
+        - say: "`pay-7781` failed on a null `cardToken`. That is our code: it assumed a field that is in fact optional. A redrive today fails exactly the same way."
+          unhl: [ rd-dlq ]
+          hl: [ rd-r1 ]
+          text:
+            rd-c1: our bug — fix the code first
+            rd-t2: 2 · fix the handler, deploy, THEN redrive
+          fill:
+            rd-c1: "#c53b3b"
+            rd-b1: "#f9e3df"
+        - say: "`pay-7790` references customer 9912, which has never existed. No code change helps — the data itself is wrong, so either the producer republishes a corrected message or you decide, explicitly, to drop it."
+          unhl: [ rd-r1 ]
+          hl: [ rd-r2 ]
+          text:
+            rd-c2: bad data — the producer owns this one
+            rd-t3: 3 · bad data is never fixed by replaying it
+          fill:
+            rd-c2: "#c53b3b"
+            rd-b2: "#f9e3df"
+        - say: "`pay-7802` hit a 503 from the ledger service, which was down for twenty minutes, and burned all five attempts in ninety seconds. That failure was transient after all — the retry budget was simply too short for the outage."
+          unhl: [ rd-r2 ]
+          hl: [ rd-r3 ]
+          text:
+            rd-c3: transient — safe to redrive as-is
+            rd-t4: 4 · and widen the retry window so this stops arriving here
+          fill:
+            rd-c3: "#2f6b3f"
+            rd-b3: "#e3eedc"
+        - say: "Three messages, three different answers. This is why an automatic \"redrive everything\" button is a trap: it fixes one of these, loops forever on another, and quietly hides the third."
+          unhl: [ rd-r3 ]
+          text:
+            rd-o: one redrive now · one after a deploy · one that must not be redriven at all
+            rd-phase: classify by cause before you touch anything
+        - say: "Redriving means republishing to the original queue with the original payload and headers, plus a `redrive-count` so a message cannot ping-pong between the two queues forever."
+          hl: [ rd-r3 ]
+          text:
+            rd-t5: 5 · republish with original headers + redrive-count
+            rd-o: "pay-7802 → back on the main queue, attempt budget reset"
+          fill:
+            rd-o: "#2f6b3f"
+        - say: "Before you do, check idempotency. The handler may have charged the card and then failed while writing the ledger row, so a naive replay charges it twice. Every redrive assumes a keyed, idempotent handler — or it is a second incident."
+          unhl: [ rd-r3 ]
+          text:
+            rd-t6: 6 · the handler must be idempotent, or redrive doubles the side effects
+            rd-o: a partial success is the normal case, not the rare one
+          fill:
+            rd-o: "#c53b3b"
+        - say: "And remember where it lands: at the tail. A redriven message arrives after everything published since it failed, so for an ordered key the replay may apply a stale update over a newer one."
+          text:
+            rd-o: redriven messages arrive late — for ordered keys, that can be worse than losing them
+            rd-phase: redrive is safe for independent messages and dangerous for sequenced ones
+        - say: "Last, the meta-point. A dead-letter queue that grows steadily is not a dead-letter queue problem. Track causes rather than depth: the same `NullReference` forty times is one bug, and the dashboard should say so."
+          text:
+            rd-phase: group by cause · a DLQ is a bug report with a payload attached
+            rd-o: depth tells you something is wrong · cause tells you what
+            rd-note: budget the triage. an undrained DLQ is data loss on a delay.
+          fill:
+            rd-o: "#23362e"
+
+concepts:
+  - term: Dead-letter queue
+    short: A separate queue holding messages a consumer could not process, so the main queue can keep moving.
+    see: [ Poison message, Max delivery count, Redrive ]
+    detail: |-
+      The message is moved, the original is acknowledged, and the line advances. That is the whole mechanism — the value is entirely in what you attach to the message and what you do with it afterwards.
+
+      Most brokers provide it natively. Service Bus gives every queue and subscription a `$DeadLetterQueue` sub-queue; SQS takes a redrive policy pointing at another queue; RabbitMQ routes through a dead-letter exchange. Kafka has no built-in concept, so consumers implement it by producing to a `.DLT` topic — which means you also own the acknowledgement, the context and the retention.
+
+      #### Where it lives
+
+      | Broker | Mechanism |
+      | --- | --- |
+      | Azure Service Bus | native `$DeadLetterQueue` per entity |
+      | Amazon SQS | redrive policy → another queue |
+      | RabbitMQ | dead-letter exchange + routing key |
+      | Kafka | application-level `<topic>.DLT` |
+
+      #### How it relates
+
+      - Without an attempt limit there is nothing to trigger it, so the two are always configured together.
+  - term: Poison message
+    short: A message that fails every time it is processed, no matter how often you retry.
+    see: [ Dead-letter queue, Transient vs permanent, Max delivery count ]
+    detail: |-
+      A malformed payload, a null field the handler assumed was present, a reference to something deleted, a schema the consumer cannot decode. The defining property is that nothing about retrying changes the outcome, because nothing about the message changes.
+
+      In an ordered queue it is worse than a single failure: it is a stall. The retry loop consumes capacity, lag grows without bound, and the consumer looks perfectly busy while achieving nothing at all.
+
+      #### Usual causes
+
+      | Cause | Fix |
+      | --- | --- |
+      | Missing or null required field | tolerate it, or dead-letter early |
+      | Undecodable payload | validate at the boundary |
+      | Reference to a deleted entity | decide: drop, or compensate |
+      | Deterministic bug in the handler | fix the code, then redrive |
+
+      #### How it relates
+
+      - It is head-of-line blocking with an infinite retry loop attached.
+  - term: Transient vs permanent
+    short: The classification that decides whether retrying is a cure or a waste — and the one most handlers never make explicitly.
+    see: [ Poison message, Retry topic, Max delivery count ]
+    detail: |-
+      A transient failure is one where the same input will succeed later: a timeout, a 503, a deadlock, a throttled dependency. A permanent one will never succeed: bad data, a missing reference, a validation failure, a deserialisation error.
+
+      Retrying a permanent failure wastes the attempt budget and the time; dead-lettering a transient one creates triage work for something that would have fixed itself. Make the distinction in code rather than letting a catch-all `Exception` treat everything the same way.
+
+      ```csharp
+      catch (Exception ex) when (ex is TimeoutException or HttpRequestException)
+      { throw; }                              // transient — let the retry policy run
+      catch (ValidationException ex)
+      { await DeadLetterAsync(msg, "invalid-payload", ex); }   // permanent — do not retry at all
+      ```
+
+      #### Classification
+
+      | Failure | Kind |
+      | --- | --- |
+      | Timeout, 503, deadlock, throttling | transient |
+      | Validation, deserialisation, missing reference | permanent |
+      | 401 / 403 | permanent, until configuration changes |
+      | Out of memory | transient, and also a different problem |
+
+      #### How it relates
+
+      - A permanent failure should be dead-lettered on the first attempt, not after five identical ones.
+  - term: Max delivery count
+    short: The number of attempts before a message is given up on — the single setting that turns an infinite loop into a bounded failure.
+    see: [ Dead-letter queue, Poison message, Retry topic ]
+    detail: |-
+      Three to five is the usual range. Too low and a brief dependency blip fills the dead-letter queue with messages that would have succeeded; too high and a poison message stalls the partition for a long time while the retries accomplish nothing.
+
+      Count attempts in a way that survives a crash. A consumer that dies mid-message must not reset the counter, or a crash-looping handler retries forever. Brokers track this for you; an application-level implementation has to store it, usually in a header.
+
+      #### Typical settings
+
+      | Broker | Setting | Default |
+      | --- | --- | --- |
+      | Service Bus | `MaxDeliveryCount` | 10 |
+      | SQS | `maxReceiveCount` in the redrive policy | none — must be set |
+      | RabbitMQ | `x-delivery-limit` (quorum queues) | unset |
+      | Kafka | your own header | yours to build |
+
+      #### How it relates
+
+      - Pair it with the retry window: five attempts over ninety seconds will not survive a twenty-minute outage.
+  - term: Retry topic
+    short: A separate queue with a delay, so retries wait without blocking the main queue.
+    see: [ Max delivery count, Transient vs permanent, Dead-letter queue ]
+    detail: |-
+      In-place retry blocks the partition for the whole backoff. The alternative is to publish the failed message to a delayed queue — `orders.retry.5s`, `orders.retry.1m`, `orders.retry.10m` — acknowledge the original immediately, and let a consumer on each retry topic try again later. After the last tier, dead-letter.
+
+      It keeps the main queue fast and gives a much longer effective retry window, which is what you want for a dependency outage. The price is that ordering is gone for anything that goes down this path, so it suits independent messages far better than sequenced ones.
+
+      #### Tiers
+
+      | Topic | Delay | Then |
+      | --- | --- | --- |
+      | `orders.retry.5s` | 5 s | next tier |
+      | `orders.retry.1m` | 1 min | next tier |
+      | `orders.retry.10m` | 10 min | dead-letter |
+
+      #### How it relates
+
+      - This is how you survive a twenty-minute outage without either blocking the queue or dead-lettering everything.
+  - term: Failure context
+    short: The reason, error, attempt count and origin attached to a dead-lettered message — the difference between a bug report and a byte array.
+    see: [ Dead-letter queue, Redrive, Monitoring ]
+    detail: |-
+      A dead-lettered message without context is almost useless three weeks later. The payload alone does not say which handler failed, why, how many times, or whether anyone has already looked at it.
+
+      Attach the reason, the exception type and message, the attempt count, the source topic, partition and offset, the trace id, and the time. Keep the original payload byte-for-byte — a re-serialised payload may no longer reproduce the failure, which is precisely what you need it to do.
+
+      #### What to attach
+
+      | Field | Why |
+      | --- | --- |
+      | `dead-letter-reason` | broker's own category |
+      | Exception type and message | the first thing anyone reads |
+      | Attempt count | distinguishes flaky from fatal |
+      | Source topic / partition / offset | where to replay it |
+      | Trace id | links to the full story |
+      | Original payload, unmodified | so it still reproduces |
+
+      #### How it relates
+
+      - Triage is only possible if the context survived; without it, redrive-and-hope is the only option left.
+  - term: Redrive
+    short: Replaying dead-lettered messages back onto the main queue, after the cause has been addressed.
+    see: [ Failure context, Idempotency on replay, Ordering loss ]
+    detail: |-
+      Republish with the original payload and headers, plus a `redrive-count` so a message cannot bounce between the two queues indefinitely. SQS has a built-in redrive; on Service Bus and Kafka it is a small tool you write once and keep.
+
+      The sequencing matters more than the mechanism. Fix first, redrive second. A redrive before the fix just moves the same failures back and forth and makes the dashboard meaningless.
+
+      #### Rules
+
+      | Rule | Why |
+      | --- | --- |
+      | Fix the cause first | otherwise it comes straight back |
+      | Redrive by cause, not all at once | they are different problems |
+      | Add a redrive counter | stop infinite ping-pong |
+      | Rate-limit it | 50,000 at once is a self-inflicted spike |
+      | Require idempotent handlers | partial success is the normal case |
+
+      #### How it relates
+
+      - It is safe only when handlers are keyed, because a dead-lettered message may have half-succeeded.
+  - term: Idempotency on replay
+    short: A redriven message may have already done half its work, so the handler must be safe to run twice.
+    see: [ Redrive, Partial failure, Dead-letter queue ]
+    detail: |-
+      The common shape of a failure is not "nothing happened". It is: charged the card, wrote the ledger row, then timed out publishing the confirmation. The message lands in the dead-letter queue having already moved real money.
+
+      So every handler that can be redriven must be keyed on a stable message id, with the result stored, so a second run returns the first result instead of repeating the side effects. Without that, the redrive tool is a double-charge tool.
+
+      #### Minimum pieces
+
+      | Piece | Detail |
+      | --- | --- |
+      | Stable message id | from the producer, not generated on receipt |
+      | Processed-ids store | id → result, with a TTL |
+      | Check before side effects | not after |
+      | Atomic commit | side effect and id recorded together |
+
+      #### How it relates
+
+      - This is the same mechanism that makes at-least-once delivery and ordinary retries safe.
+  - term: Partial failure
+    short: A handler that did some of its work before failing, which is what makes dead-lettering and replay genuinely hard.
+    see: [ Idempotency on replay, Redrive, Transient vs permanent ]
+    detail: |-
+      Multi-step handlers fail in the middle. The dead-lettered message then represents an inconsistent state rather than an unprocessed one, and nobody triaging it can tell which steps ran by looking at the payload.
+
+      Two defences. Record progress — the handler writes which steps completed, so a replay resumes rather than restarts. Or make each step individually idempotent, so repeating all of them is harmless. The second is usually simpler and nearly always cheaper.
+
+      #### Approaches
+
+      | Approach | Trade-off |
+      | --- | --- |
+      | Idempotent steps | simplest; needs keys everywhere |
+      | Recorded progress | precise; more state to maintain |
+      | Saga with compensations | for long multi-service flows |
+      | One transaction | ideal, and rarely available |
+
+      #### How it relates
+
+      - This is the reason a redrive button is dangerous without a keyed handler behind it.
+  - term: Ordering loss
+    short: A dead-lettered message leaves the sequence, and a redriven one rejoins at the end — which for some keys is worse than dropping it.
+    see: [ Quarantine by key, Redrive, Poison message ]
+    detail: |-
+      Dead-lettering is explicitly a trade: forward progress in exchange for strict ordering. For independent messages — send an email, index a document — nobody notices. For a sequence of updates to one entity it can be serious: a dead-lettered "address changed" redriven an hour later overwrites the newer address that arrived in the meantime.
+
+      When order matters, detect it and park the whole key rather than the single message, or make handlers version-aware so a stale update is recognised and discarded.
+
+      #### Does order matter here?
+
+      | Message kind | Dead-letter freely? |
+      | --- | --- |
+      | Independent command (send email) | yes |
+      | Idempotent upsert with a version | yes |
+      | State transition in a sequence | no — quarantine the key |
+      | Financial ledger entry | no — stop and escalate |
+
+      #### How it relates
+
+      - Optimistic concurrency with a version number makes a late replay safe to detect and reject.
+  - term: Quarantine by key
+    short: Parking every message for one entity rather than a single message, so that entity's sequence stays intact.
+    see: [ Ordering loss, Dead-letter queue, Redrive ]
+    detail: |-
+      When one message for customer 9912 fails permanently, continuing to process later messages for that same customer applies updates out of order to a state that is already wrong. Quarantining the key means recording that 9912 is blocked and diverting all its subsequent messages to the same holding area.
+
+      Other keys are unaffected, so the queue keeps moving. The cost is extra state — a set of blocked keys consulted on every message — and a release step once the entity is fixed.
+
+      #### Trade-off
+
+      | | Per message | Per key |
+      | --- | --- | --- |
+      | Throughput | unaffected | unaffected for other keys |
+      | Ordering for the key | broken | preserved |
+      | State needed | none | a blocked-key set |
+      | Good for | independent work | entity state machines |
+
+      #### How it relates
+
+      - It is the answer whenever ordering loss would be more damaging than a short delay.
+  - term: Monitoring
+    short: Alerting on a dead-letter queue, and grouping by cause rather than staring at a depth number.
+    see: [ Failure context, Redrive, Triage ]
+    detail: |-
+      Depth greater than zero is worth looking at for most queues. Depth growing is always an incident. But depth alone says nothing useful — forty messages might be forty bugs or one bug forty times, and those need completely different responses.
+
+      So group by cause: exception type, reason, source topic. A dashboard showing "`NullReferenceException` × 40 from `payments`" is a bug report. One showing "40" is a number.
+
+      Also alert on the age of the oldest dead-lettered message, which is the metric that catches a queue nobody is draining.
+
+      #### Alerts
+
+      | Signal | Action |
+      | --- | --- |
+      | Depth > 0 | look today |
+      | Depth growing | page |
+      | Oldest message age > 7 days | nobody is draining it |
+      | A new exception type | a new bug, worth looking at now |
+
+      #### How it relates
+
+      - Without an alert, the dead-letter queue is a place messages go to be forgotten.
+  - term: Triage
+    short: The human process of reading, classifying and resolving dead-lettered messages — the half of the pattern that is usually missing.
+    see: [ Monitoring, Redrive, Retention ]
+    detail: |-
+      Peek, group by cause, classify as our bug / bad data / transient, act, and record the decision. Give it an owner and a rhythm — a rotation, a weekly slot, something — because a dead-letter queue is only a safety net while somebody is holding it.
+
+      Deciding to drop a message is a legitimate outcome, and much better than leaving it to expire silently. Write down what was dropped and why.
+
+      #### A workable loop
+
+      | Step | Output |
+      | --- | --- |
+      | Peek and group | causes, with counts |
+      | Classify | bug / data / transient |
+      | Act | fix, ask the producer, or drop |
+      | Redrive | per cause, rate-limited |
+      | Record | what was dropped, and why |
+
+      #### How it relates
+
+      - Without this loop the dead-letter queue converts an immediate failure into a delayed one.
+  - term: Retention
+    short: How long dead-lettered messages survive — which must be longer than the main queue, and longer than a holiday.
+    see: [ Triage, Monitoring, Dead-letter queue ]
+    detail: |-
+      Dead-lettered messages need more time than live ones, because a human has to look at them. Default TTLs are frequently shorter than the time it takes anyone to notice, so messages expire out of the dead-letter queue unread — silent data loss, from the component you built to prevent silent data loss.
+
+      Fourteen to thirty days is a reasonable starting point. Also check the capacity limit: a dead-letter queue that fills can start rejecting, and on some brokers that pushes the failure back onto the main queue.
+
+      #### Settings to check
+
+      | Setting | Guidance |
+      | --- | --- |
+      | TTL / retention | 14–30 days, longer than the main queue |
+      | Size / message limit | alert well before it is reached |
+      | Dead-letter on expiry | enable it, so expiry is visible |
+      | Archive before delete | for anything financial or regulated |
+
+      #### How it relates
+
+      - A short retention plus no alert means the pattern loses exactly the messages it was built to keep.
+  - term: Other dead-letter reasons
+    short: Brokers dead-letter for reasons unrelated to your handler — TTL expiry, queue limits, explicit rejection, size limits.
+    see: [ Failure context, Retention, Dead-letter queue ]
+    detail: |-
+      It is easy to assume everything in there is a poison message. Often it is not. Service Bus dead-letters on `TTLExpiredException`, `MaxDeliveryCountExceeded`, `HeaderSizeExceeded` and session errors. RabbitMQ dead-letters on rejection, TTL and queue length. SQS has only the receive-count path, but TTL simply deletes.
+
+      Read the reason first. A queue full of `TTLExpired` is a capacity or consumer-availability problem, and no amount of fixing the handler will help.
+
+      #### Reasons and what they mean
+
+      | Reason | Actually means |
+      | --- | --- |
+      | `MaxDeliveryCountExceeded` | the handler kept failing |
+      | `TTLExpired` | the consumer could not keep up |
+      | `MaxQueueLengthExceeded` | overload, not a bug |
+      | `HeaderSizeExceeded` | a producer problem |
+      | Explicit rejection | your code decided, deliberately |
+
+      #### How it relates
+
+      - A rising count of TTL expiries is a backpressure problem wearing a dead-letter queue's clothes.
+  - term: DLQ as a signal
+    short: A steadily growing dead-letter queue is not a messaging problem but a producer, data or code problem showing up late.
+    see: [ Monitoring, Triage, Transient vs permanent ]
+    detail: |-
+      A healthy dead-letter queue is empty most of the time and spikes when something specific breaks. One that always has a few hundred messages has become a place where known failures are stored rather than fixed, and everyone has stopped reading the alert.
+
+      Treat recurring causes as bugs with tickets. "Forty `NullReference` on `cardToken`" is a producer validation gap, not forty messages to replay — and the fix belongs upstream.
+
+      #### What the shape tells you
+
+      | Pattern | Diagnosis |
+      | --- | --- |
+      | Empty, occasional spike | healthy |
+      | Slow constant growth | a known bug nobody owns |
+      | Large spike, one cause | an incident — go and look |
+      | Many distinct causes | the validation boundary is too far downstream |
+
+      #### How it relates
+
+      - Validating at the producer or the edge is what keeps most of these messages from ever existing.
+
+commands:
+  heading: Essential configuration & code
+  tocLabel: Config & code
+  note: dead-letter early for permanent failures. retrying bad data five times just wastes ninety seconds.
+  groups:
+    - group: Native dead-lettering
+      items:
+        - lang: csharp
+          code: |-
+            // Azure Service Bus — every queue already has a $DeadLetterQueue
+            var processor = client.CreateProcessor("payments", new ServiceBusProcessorOptions
+            {
+                MaxConcurrentCalls = 8,
+                PrefetchCount      = 20,
+            });
+
+            processor.ProcessMessageAsync += async args =>
+            {
+                try { await Handle(args.Message); await args.CompleteMessageAsync(args.Message); }
+                catch (ValidationException ex)          // permanent: do not waste the attempts
+                {
+                    await args.DeadLetterMessageAsync(args.Message,
+                        deadLetterReason: "invalid-payload",
+                        deadLetterErrorDescription: ex.Message);
+                }
+                catch (Exception) { await args.AbandonMessageAsync(args.Message); }  // transient: retry
+            };
+          what: "Three outcomes, explicitly: complete, dead-letter, abandon. Abandon increments the delivery count, and the broker dead-letters at `MaxDeliveryCount` on its own."
+        - lang: json
+          code: |-
+            // Amazon SQS — the redrive policy IS the dead-letter configuration
+            {
+              "RedrivePolicy": {
+                "deadLetterTargetArn": "arn:aws:sqs:eu-west-1:123:payments-dlq",
+                "maxReceiveCount": 5
+              },
+              "MessageRetentionPeriod": 1209600
+            }
+          what: "`maxReceiveCount` counts receives, not failures: a consumer that crashes before deleting still burns an attempt. Give the DLQ the full 14 days of retention."
+        - lang: yaml
+          code: |-
+            # RabbitMQ — a dead-letter exchange, plus a delivery limit on quorum queues
+            arguments:
+              x-dead-letter-exchange: "payments.dlx"
+              x-dead-letter-routing-key: "payments.failed"
+              x-delivery-limit: 5          # quorum queues only
+              x-message-ttl: 600000        # expiry ALSO dead-letters — read the reason
+          what: "Without `x-delivery-limit`, a `nack` with requeue loops forever. TTL expiry routes to the same exchange, so the reason header matters."
+    - group: Kafka, where you build it yourself
+      items:
+        - lang: csharp
+          code: |-
+            // no native DLQ: you own the attempt count, the context and the commit
+            const int MaxAttempts = 5;
+
+            var attempt = GetHeaderInt(cr.Message.Headers, "x-attempt") + 1;
+
+            try { await Handle(cr.Message.Value); }
+            catch (Exception ex) when (IsTransient(ex) && attempt < MaxAttempts)
+            {
+                await _retry.ProduceAsync($"payments.retry.{Delay(attempt)}", WithAttempt(cr, attempt));
+            }
+            catch (Exception ex)
+            {
+                await _dlt.ProduceAsync("payments.DLT", WithFailureContext(cr, ex, attempt));
+            }
+            finally { consumer.StoreOffset(cr); }   // the partition advances either way
+          what: The `finally` is the critical line. Producing to the DLT without committing the offset reprocesses the same message forever — a duplicator rather than a safety net.
+        - lang: python
+          code: |-
+            # the same decision, Python side
+            TRANSIENT = (TimeoutError, ConnectionError)
+
+            def handle(msg, attempt: int) -> None:
+                try:
+                    process(msg.value())
+                except TRANSIENT as ex:
+                    if attempt < MAX_ATTEMPTS:
+                        produce(f"payments.retry.{DELAYS[attempt]}", msg, attempt=attempt + 1)
+                    else:
+                        produce("payments.DLT", msg, reason="retries-exhausted", error=repr(ex))
+                except Exception as ex:                      # permanent: straight to the DLT
+                    produce("payments.DLT", msg, reason="permanent", error=repr(ex))
+                finally:
+                    consumer.store_offsets(msg)
+          what: Permanent failures skip the retry tiers entirely. Retrying a validation error five times produces five identical stack traces and ninety wasted seconds.
+    - group: The context that makes it diagnosable
+      items:
+        - lang: csharp
+          code: |-
+            static Message<string, byte[]> WithFailureContext(
+                ConsumeResult<string, byte[]> cr, Exception ex, int attempt) => new()
+            {
+                Key   = cr.Message.Key,
+                Value = cr.Message.Value,                       // byte for byte — never re-serialised
+                Headers = new Headers
+                {
+                    { "x-original-topic",     Utf8(cr.Topic) },
+                    { "x-original-partition", Utf8(cr.Partition.Value.ToString()) },
+                    { "x-original-offset",    Utf8(cr.Offset.Value.ToString()) },
+                    { "x-exception-type",     Utf8(ex.GetType().FullName!) },
+                    { "x-exception-message",  Utf8(ex.Message) },
+                    { "x-attempt",            Utf8(attempt.ToString()) },
+                    { "x-failed-at",          Utf8(DateTimeOffset.UtcNow.ToString("O")) },
+                    { "x-trace-id",           Utf8(Activity.Current?.TraceId.ToString() ?? "") },
+                },
+            };
+          what: Keep the payload unmodified so it still reproduces the failure. Everything else goes in headers, where a triage tool can read it without decoding the body.
+    - group: Redrive, carefully
+      items:
+        - lang: csharp
+          code: |-
+            // fix first, then replay — by cause, rate-limited, with a counter
+            await foreach (var m in _dlq.PeekAsync(ct))         // peek, not receive
+            {
+                if (Header(m, "x-exception-type") != targetCause) continue;
+
+                var redrives = int.Parse(Header(m, "x-redrive-count") ?? "0");
+                if (redrives >= 2) { _log.Warning("giving up on {Id}", m.MessageId); continue; }
+
+                await _main.SendAsync(Rebuild(m, redriveCount: redrives + 1), ct);
+                await _dlq.CompleteAsync(m, ct);                // only after the send succeeded
+                await _throttle.WaitAsync(ct);                  // do not spike your own consumer
+            }
+          what: "Send, then complete — in that order. The reverse loses the message if the send fails, which is the one outcome this whole pattern exists to prevent."
+    - group: Watching it
+      items:
+        - lang: promql
+          code: |-
+            # depth tells you something is wrong; cause tells you what
+            sum by (queue) (servicebus_deadletter_message_count) > 0
+
+            topk(5, sum by (exception_type, source_topic) (
+              rate(dlq_messages_total[1h])
+            ))
+
+            # the metric that catches a queue nobody is draining
+            max by (queue) (dlq_oldest_message_age_seconds) > 7 * 86400
+          what: Group by exception type. "Forty messages" is a number; "`NullReferenceException` × 40 from `payments`" is a bug report with an owner.
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - One unprocessable message stops blocking everything behind it in the queue.
+      - The message is kept, with its payload intact, instead of being discarded or retried forever.
+      - Converts an unbounded retry loop into a bounded, visible, alertable failure.
+      - Gives failures a single place to be inspected, grouped and counted.
+      - Supported natively by most brokers, so there is little to build.
+      - Makes recovery possible — fix the cause, then replay what was parked.
+  bad:
+    heading: Cons
+    items:
+      - Ordering is lost for anything that goes through it, and a redrive rejoins at the tail.
+      - Useless without a triage process, which is work nobody is assigned.
+      - A message may have partially succeeded, so replay needs idempotent handlers.
+      - Short retention silently loses the very messages it was built to keep.
+      - Easy to treat as a graveyard, where known bugs accumulate instead of being fixed.
+      - Needs context attached at the moment of failure, or the message is undiagnosable later.
+
+useCases:
+  - title: A producer bug emitting null fields
+    body: A release starts publishing payments with a null `cardToken`. Each one fails deterministically; after five attempts they move to the dead-letter queue with the exception attached. Healthy payments keep flowing, a single alert groups all 312 under one cause, and they are redriven once the producer is fixed.
+  - title: A downstream outage longer than the retry budget
+    body: The ledger service is down for twenty minutes while the consumer retries for ninety seconds. Messages land in the dead-letter queue marked transient, and a redrive after recovery processes all of them — plus a widened retry window so it does not happen again.
+  - title: Schema drift between teams
+    body: A producer registers an incompatible schema and the consumer can no longer decode. Dead-lettering the raw bytes keeps the data while the schema is corrected, and the original payload still reproduces the failure exactly.
+  - title: Entity deleted between publish and consume
+    body: An order references a customer deleted minutes earlier. Retrying cannot help, so the handler dead-letters on the first attempt with a clear reason, and triage decides whether to compensate or to drop it deliberately.
+  - title: Protecting an ordered stream
+    body: Payments for one customer must stay in order. Instead of dead-lettering a single message, the consumer quarantines that customer's key so the whole sequence waits together — while every other customer keeps processing.
+
+when:
+  note: if every message is independent, dead-letter freely. if they form a sequence, park the key.
+  good:
+    heading: Use it when…
+    items:
+      - The queue is ordered and one stuck message blocks everything behind it.
+      - Some failures are genuinely permanent, so retrying can never succeed.
+      - Losing a message is unacceptable, but blocking the queue is worse.
+      - Someone can realistically look at what lands there.
+      - You need a record of what failed and why, for audit or for debugging.
+  bad:
+    heading: Avoid it when…
+    items:
+      - Nobody will ever drain it. Use **explicit discarding with a metric** — at least that is honest.
+      - Messages are low-value and replaceable, such as telemetry. Use **drop and count**.
+      - The whole stream must stay strictly ordered. Use **quarantine by key**, or stop the consumer and escalate.
+      - Failures are almost always transient. Use **a longer retry window or retry topics** first.
+      - The failure is upstream data quality. Use **validation at the producer** — these messages should not exist.
+
+gotchas:
+  items:
+    - mistake: No maximum delivery count
+      why: The message is retried forever, the partition never advances, lag grows without bound and the consumer looks perfectly busy while achieving nothing.
+      fix: set an explicit attempt limit — three to five — on every queue. On Kafka, where there is no native setting, track attempts in a header and enforce it yourself.
+    - mistake: Dead-lettering without acknowledging the original
+      why: The broker redelivers the message, your consumer dead-letters it again, and you have built a duplicator that fills the dead-letter queue with copies of one message.
+      fix: produce to the dead-letter destination first, then commit or complete the original. Both, in that order, every time.
+    - mistake: Retrying permanent failures
+      why: A validation error produces five identical stack traces, ninety seconds of wasted capacity and a partition blocked throughout, with the same outcome as the first attempt.
+      fix: classify in the catch block. Validation and deserialisation failures dead-letter immediately; timeouts and 503s go to the retry path.
+    - mistake: Dead-lettering the payload with no context
+      why: Three weeks later nobody can tell which handler failed, why, how often, or whether anybody has already looked at it — so the only available action is redrive-and-hope.
+      fix: attach the reason, exception type and message, attempt count, source topic, partition, offset, timestamp and trace id, and keep the payload byte-for-byte.
+    - mistake: A default retention that is too short
+      why: The dead-letter queue inherits a TTL shorter than the time it takes anyone to notice, so messages expire unread — silent data loss from the component built to prevent silent data loss.
+      fix: 14–30 days, longer than the main queue, with an alert on the age of the oldest message so you know when nobody is draining it.
+    - mistake: A redrive-everything button
+      why: It replays our bugs (which fail again), bad data (which can never succeed) and transient failures (which would) all at once, and 50,000 messages at once is a self-inflicted traffic spike.
+      fix: redrive by cause, after the fix, rate-limited, with a redrive counter so nothing ping-pongs between the queues forever.
+    - mistake: Redriving into a non-idempotent handler
+      why: The message may have charged the card before failing on the next step, so the replay charges it twice — turning a recovery into a second incident.
+      fix: key every handler on a stable message id with a processed-ids store, checked before any side effect, and commit the side effect and the id together.
+    - mistake: Treating the queue as storage
+      why: A dead-letter queue with a steady few hundred messages means known failures are being stored rather than fixed, and everyone has long since muted the alert.
+      fix: group by cause and open a ticket per recurring cause. Empty with occasional spikes is healthy; permanently non-empty is a backlog pretending to be a safety net.
+
+alternatives:
+  columns:
+    - Approach
+    - Best for
+    - Message kept
+    - Ordering
+    - Key difference vs a dead-letter queue
+  rows:
+    - self: true
+      cells:
+        - "**Dead-letter queue**"
+        - permanent failures in ordered queues
+        - yes
+        - lost for that message
+        - —
+    - cells:
+        - "**Retry forever**"
+        - nothing, really
+        - yes
+        - preserved
+        - Never loses a message and never makes progress either
+    - cells:
+        - "**Drop and count**"
+        - telemetry, clicks, replaceable data
+        - no
+        - preserved
+        - Simplest possible option; honest only if the metric is watched
+    - cells:
+        - "**Retry topics with delays**"
+        - long transient outages
+        - yes
+        - lost for retried messages
+        - Extends the retry window hugely without blocking; still needs a DLQ at the end
+    - cells:
+        - "**Quarantine by key**"
+        - entity state machines
+        - yes
+        - preserved per key
+        - Parks a whole sequence instead of one message; needs extra state
+    - cells:
+        - "**Stop the consumer**"
+        - financial and regulated flows
+        - yes
+        - fully preserved
+        - Nothing proceeds until a human decides; maximum safety, maximum impact
+    - cells:
+        - "**Validate at the producer**"
+        - preventing the problem entirely
+        - n/a
+        - preserved
+        - Stops bad messages existing, which beats every option here
+  notes:
+    - "**Pick drop and count** for genuinely replaceable data, and make sure the counter is on a dashboard."
+    - "**Pick retry topics** when failures are usually transient but outages outlast your retry budget."
+    - "**Pick quarantine by key** when the messages for one entity form a sequence that must stay in order."
+    - "**Pick stopping the consumer** for financial flows, where processing out of order is worse than being down."
+    - "**Pick producer-side validation** first — the cheapest dead-letter queue is the one that stays empty."
+
+resources:
+  - url: https://learn.microsoft.com/azure/service-bus-messaging/service-bus-dead-letter-queues
+    title: Azure Service Bus — Dead-letter queues
+    why: the full list of dead-letter reasons, including the ones that are not your handler's fault.
+  - url: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html
+    title: Amazon SQS — Dead-letter queues
+    why: redrive policies, `maxReceiveCount`, and the built-in redrive.
+  - url: https://www.rabbitmq.com/docs/dlx
+    title: RabbitMQ — Dead Letter Exchanges
+    why: how routing, TTL and delivery limits interact.
+  - url: https://www.confluent.io/blog/error-handling-patterns-in-kafka/
+    title: Confluent — Error handling patterns in Kafka
+    why: retry topics, dead-letter topics and the trade-offs of each, since Kafka has no native support.
+  - url: https://docs.spring.io/spring-kafka/reference/kafka/annotation-error-handling.html
+    title: Spring for Apache Kafka — Error handling and DeadLetterPublishingRecoverer
+    why: a well-designed reference implementation of retries and dead-lettering, worth reading even outside Java.
+  - url: https://aws.amazon.com/builders-library/avoiding-insurmountable-queue-backlogs/
+    title: Amazon Builders' Library — Avoiding insurmountable queue backlogs
+    why: why poison messages and retry storms produce backlogs you cannot recover from.

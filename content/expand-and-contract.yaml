@@ -1,0 +1,849 @@
+title: Expand and Contract
+slug: expand-and-contract
+tagline: You cannot change a thing two systems share. You can add a second one, move everybody across, and then remove the first.
+asof: Dec 2026 · examples in C#, Python and SQL; the pattern is as old as online schema change
+description: "Expand and Contract cheatsheet: turning a breaking change into three safe deployments — add the new shape, migrate every reader, remove the old shape — with dual writes, backfills, read switches and the contract step that nobody finishes. Animated."
+aliases:
+  - Expand and Contract
+  - expand and contract
+  - parallel change
+  - expand-migrate-contract
+  - dual write
+  - backfill
+keywords:
+  - expand and contract
+  - parallel change
+  - refactoring
+  - migration
+  - zero downtime
+  - dual write
+  - backfill
+  - deployment
+  - rollback
+  - database
+related:
+  - event-versioning
+  - schema-registry
+  - database-performance
+  - anti-corruption-layer
+  - idempotency
+overview:
+  - "A rename looks like the smallest change in software. `full_name` becomes `display_name`, one line of SQL, done. And it is the smallest change right up to the moment two things depend on the name at once — four pods mid-rollout, a reporting job, a consumer in another team — because the database changes for all of them in a single instant and your deployment does not."
+  - "**Expand and contract** — Martin Fowler calls it _parallel change_ — turns that into three deployments instead of one. **Expand**: add the new shape beside the old and write both. **Migrate**: backfill the history and move readers across one at a time. **Contract**: stop writing the old shape, then delete it. No individual step breaks anything, and each one has a rollback point behind it."
+  - "It applies far beyond databases: API fields, event payloads, configuration keys, a method signature in a library with a hundred callers. Anywhere a producer and a consumer cannot be changed in the same instant, this is the shape of a safe change — and the hard part is never the expand. It is finding the discipline, and the evidence, to actually contract."
+footnote: "Also called parallel change. Related but distinct: branch by abstraction introduces a seam first and swaps implementations behind it; the strangler fig applies the same logic to a whole system rather than one field."
+
+architecture:
+  svg: expand-and-contract/architecture.svg
+  alt: Three phases — expand, migrate, contract — with the window in which both the old and the new shape are supported, and a rollback point after each deployment
+  caption: The overlap window — the period in which both shapes are correct — is the entire safety margin the pattern buys you.
+
+howItWorks:
+  - note: three deploys, three rollback points, and exactly one moment that cannot be undone.
+  - md: "The first animation is the canonical case: renaming a database column with no downtime. The second is why it is necessary at all — what a rolling deployment really looks like from the database's point of view."
+  - anim:
+      id: anim-expand
+      title: 1 · Renaming a column without an outage
+      svg: expand-and-contract/anim-expand.svg
+      alt: A database column renamed with no downtime by adding the new column, dual writing, backfilling, switching reads and only then dropping the old one
+      steps:
+        - say: "The starting point. One column, `full_name`, written and read by the running service. Product wants it called `display_name` and to hold something slightly different."
+          hl: [ ex-app, ex-db ]
+        - say: "The one-line version, `ALTER TABLE customers RENAME COLUMN full_name TO display_name`, is instant and atomic — and the instant it commits, every running pod is querying a column that no longer exists."
+          unhl: [ ex-app, ex-db ]
+          text:
+            ex-phase: the one-line rename is atomic for the database and catastrophic for the fleet
+            ex-appnote: 500 — column "full_name" does not exist
+            ex-stat: "rollback: rename it back, after an outage somebody noticed"
+          fill:
+            ex-appnote: "#c53b3b"
+        - say: "So instead: expand. Add `display_name` as a nullable column. Nothing writes it, nothing reads it, and it cannot break anything — a migration that only adds is a migration you can run at any time."
+          show: [ ex-c2, ex-n1, ex-n2, ex-n3 ]
+          hl: [ ex-p1g ]
+          text:
+            ex-phase: step 1 — add, do not change
+            ex-appnote: healthy
+            ex-p1t: column added, nullable, unused
+            ex-stat: "rollback: drop a column nothing reads"
+          fill:
+            ex-appnote: "#5f6f66"
+            ex-p1: "#e3eedc"
+        - say: "Now deploy code that writes *both* columns. Reads still come from `full_name`, so behaviour is unchanged — but every new row is correct in the new place as well."
+          text:
+            ex-ver: build 419
+            ex-w: writes  full_name + display_name
+            ex-n3: Alan Turing
+            ex-p1t: dual write live
+            ex-stat: "rollback: redeploy 418 — the extra column is simply ignored"
+          fill:
+            ex-n3: "#2f6b3f"
+        - say: "Then migrate the history. Backfill in batches with a bound on each one, so you are not holding a lock across three million rows, and keep the dual write running while it goes."
+          unhl: [ ex-p1g ]
+          hl: [ ex-p2g ]
+          text:
+            ex-phase: step 2 — backfill, in batches, with the dual write still on
+            ex-n1: Ada Lovelace
+            ex-n2: Grace Hopper
+            ex-p2t: backfill complete · counts reconciled
+            ex-stat: "rollback: nothing to undo — the old column is still authoritative"
+          fill:
+            ex-n1: "#2f6b3f"
+            ex-n2: "#2f6b3f"
+            ex-p2: "#fbf3c4"
+        - say: "Before switching, verify. Read both columns and compare for a while — a mismatch here is a bug in the dual write, found while the old column is still the one serving traffic."
+          text:
+            ex-phase: compare the two before you trust either
+            ex-p2t: 0 mismatches in 2.4 M rows over 24 h
+        - say: "Switch the reads behind a flag, not a deploy. If something is wrong you want to be back on `full_name` in seconds, not in a release cycle."
+          text:
+            ex-r: reads   display_name
+            ex-flag: flag    read_new = ON
+            ex-p2t: reads switched · flag can flip back instantly
+            ex-stat: "rollback: flip the flag — no deploy, no migration, seconds"
+          fill:
+            ex-r: "#2f6b3f"
+            ex-flag: "#2f6b3f"
+        - say: "Contract, part one: stop writing `full_name`. The column is still there and still holds everything up to this moment, so going back is possible — just increasingly stale."
+          unhl: [ ex-p2g ]
+          hl: [ ex-p3g ]
+          text:
+            ex-phase: step 3 — stop writing the old shape, and wait
+            ex-ver: build 420
+            ex-w: writes  display_name
+            ex-o3: "(frozen)"
+            ex-p3t: old column frozen · rollback window open
+            ex-stat: "rollback: still possible, but the old column is now behind"
+          fill:
+            ex-o3: "#5f6f66"
+            ex-p3: "#f9e3df"
+        - say: "Contract, part two, after the agreed window and once nothing anywhere reads it: drop the column. This is the only irreversible step in the whole sequence, and it arrives after everything has been verified."
+          text:
+            ex-c1: "(dropped)"
+            ex-o1: "—"
+            ex-o2: "—"
+            ex-o3: "—"
+            ex-p3t: column dropped · the rename is complete
+            ex-phase: the only one-way door, taken last and taken deliberately
+            ex-dbt: one column again — but every reader moved across before it was the only one
+            ex-stat: "rollback: restore from backup — which is why this step waits"
+          fill:
+            ex-c1: "#c53b3b"
+        - say: "Count what happened. Three deployments, one migration that only added, one backfill, one flag flip and one drop. Every step was individually reversible except the last, and the last was taken days after the risk had been retired."
+          unhl: [ ex-p3g ]
+          hl: [ ex-p1g, ex-p2g, ex-p3g ]
+          text:
+            ex-phase: the same rename, with the risk spread out and mostly removed
+            ex-note: the expand takes an afternoon. the contract takes a calendar entry and a name.
+  - anim:
+      id: anim-rolling
+      title: 2 · Why the one-line version cannot work
+      svg: expand-and-contract/anim-rolling.svg
+      alt: A rolling deploy with mixed pod versions, breaking under a big-bang rename and succeeding under a parallel change
+      steps:
+        - say: Four pods on build 418, all reading `full_name`. A deploy of build 419 — which reads `display_name` — is about to start.
+          hl: [ rl-p1g, rl-p2g, rl-p3g, rl-p4g ]
+        - say: "Here is the asymmetry that makes this pattern necessary. Your deployment is gradual: pods are replaced one or two at a time over several minutes. The schema is not. It changes for every pod simultaneously, the moment the migration commits."
+          unhl: [ rl-p1g, rl-p2g, rl-p3g, rl-p4g ]
+          hl: [ rl-db ]
+          text:
+            rl-o: a gradual rollout against an instantaneous schema change
+        - say: "The migration runs first, as migrations usually do. `full_name` is gone and `display_name` exists — and not one pod has been replaced yet."
+          text:
+            rl-dbt: "columns: id, display_name"
+            rl-o: schema renamed · fleet still entirely on build 418
+          fill:
+            rl-dbt: "#c53b3b"
+        - say: All four pods fail immediately. They are querying a column that does not exist, and the deploy that was supposed to fix them has not started.
+          unhl: [ rl-db ]
+          hl: [ rl-p1g, rl-p2g, rl-p3g, rl-p4g ]
+          text:
+            rl-h1: 500 — unknown column
+            rl-h2: 500 — unknown column
+            rl-h3: 500 — unknown column
+            rl-h4: 500 — unknown column
+            rl-o: 100% of traffic failing, with nothing deployed yet
+          fill:
+            rl-h1: "#c53b3b"
+            rl-h2: "#c53b3b"
+            rl-h3: "#c53b3b"
+            rl-h4: "#c53b3b"
+            rl-out: "#f9e3df"
+        - say: Two pods are replaced and recover. The other two are still on 418 and still broken, so for the length of the rollout you are serving half your traffic and failing the rest.
+          unhl: [ rl-p1g, rl-p2g ]
+          text:
+            rl-v1: pod 1 · build 419
+            rl-v2: pod 2 · build 419
+            rl-s1: reads display_name
+            rl-s2: reads display_name
+            rl-h1: healthy
+            rl-h2: healthy
+            rl-o: half the fleet down for the length of the rollout — and for the whole rollback too
+          fill:
+            rl-h1: "#2f6b3f"
+            rl-h2: "#2f6b3f"
+        - say: "Worse, the rollback is just as broken. Going back to 418 means pods that want `full_name`, which no longer exists, so your escape hatch needs its own migration under pressure."
+          text:
+            rl-o: rolling back needs a second migration, run during an incident
+        - say: "Now the parallel-change version. Both columns exist and both are populated, so the database satisfies build 418 and build 419 at the same time."
+          hide: []
+          unhl: [ rl-p3g, rl-p4g ]
+          text:
+            rl-dbt: "columns: id, full_name, display_name"
+            rl-v1: pod 1 · build 418
+            rl-v2: pod 2 · build 418
+            rl-s1: reads full_name
+            rl-s2: reads full_name
+            rl-h3: healthy
+            rl-h4: healthy
+            rl-o: one table, two contracts, both correct
+          fill:
+            rl-dbt: "#2f6b3f"
+            rl-h3: "#2f6b3f"
+            rl-h4: "#2f6b3f"
+            rl-out: "#e8ece2"
+        - say: The same rolling deploy now proceeds with two pods on each build, each reading its own column. The mixed-version window — the thing that broke everything a moment ago — is simply uneventful.
+          text:
+            rl-v1: pod 1 · build 419
+            rl-v2: pod 2 · build 419
+            rl-o: mixed versions mid-rollout, zero errors — because both shapes are valid
+            rl-phase: the overlap is not a side effect of the pattern; it is the pattern
+          fill:
+            rl-out: "#e3eedc"
+        - say: "And the rename itself? It happens days later, as a `DROP COLUMN`, at a moment when no pod anywhere and no report anywhere refers to the old name. By then it is not a risky change — it is tidying up."
+          text:
+            rl-dbt: "columns: id, display_name"
+            rl-v3: pod 3 · build 419
+            rl-v4: pod 4 · build 419
+            rl-s3: reads display_name
+            rl-s4: reads display_name
+            rl-o: the rename finally lands as a drop, with nothing left pointing at it
+            rl-note: the dangerous version is fast. the safe version is just three calendar entries.
+
+concepts:
+  - term: Parallel change
+    short: Making a breaking change by running the old and new shapes side by side until everyone has moved.
+    see: [ Expand phase, Migrate phase, Contract phase ]
+    detail: |-
+      The insight is that "breaking" is a property of simultaneity, not of the change. A rename breaks things because the old name stops working at the exact instant the new one starts. If both work for a while, nothing breaks — and the window only has to be long enough for every dependant to move.
+
+      It applies anywhere a producer and a consumer cannot change in the same instant, which in practice is everywhere: a database and its pods, an API and its clients, an event and its subscribers, a library and its callers.
+
+      #### Where it applies
+
+      | Change | Expand step |
+      | --- | --- |
+      | Rename a column | add the new column, write both |
+      | Change a unit | add a new field with the unit in its name |
+      | Split an API field | add the parts, keep the whole |
+      | Change a method signature | add an overload, deprecate the old |
+      | Restructure an event | publish both shapes |
+
+      #### How it relates
+
+      - The three phases are expand, migrate and contract, and only the last one is irreversible.
+  - term: Expand phase
+    short: Adding the new shape beside the old, changing nothing that already works.
+    see: [ Parallel change, Dual write, Rollback point ]
+    detail: |-
+      Purely additive, and therefore safe to deploy at any time: a nullable column, a new optional field, a new method, a new topic. Nothing reads it yet, so nothing can go wrong — and rolling back means removing something nobody uses.
+
+      Two rules keep it that way. The new thing must be optional, because existing rows and existing messages do not have it. And nothing that already exists may change, including types, nullability and defaults on the old shape.
+
+      #### Safe expand steps
+
+      | Change | Safe |
+      | --- | --- |
+      | `ADD COLUMN ... NULL` | yes |
+      | `ADD COLUMN ... NOT NULL DEFAULT` | usually, but check your engine's rewrite behaviour |
+      | Add an optional API field | yes |
+      | Add a method overload | yes |
+      | Alter an existing column | no — that is not an expand |
+
+      #### How it relates
+
+      - Dual writing is what turns an unused new column into one that is actually correct.
+  - term: Dual write
+    short: Writing both the old and the new shape during the transition, so either one can serve reads.
+    see: [ Expand phase, Backfill, Reconciliation ]
+    detail: |-
+      New data lands in both places from the moment the expand deploy goes out, which means the new shape is correct for everything written from now on. The backfill then handles everything written before.
+
+      Keep both writes inside the same transaction wherever you can. Two separate writes can partially fail and leave the shapes disagreeing, which is exactly the inconsistency you were trying to avoid — and the reconciliation job you then need is more work than the transaction would have been.
+
+      #### Hazards
+
+      | Hazard | Mitigation |
+      | --- | --- |
+      | Partial failure | one transaction, or an outbox |
+      | Two writers, divergent logic | derive new from old in one place |
+      | Cost on hot paths | measure; it is usually negligible |
+      | Triggers as a shortcut | works, but hides the logic from the codebase |
+
+      #### How it relates
+
+      - A dual write plus a backfill is what makes the new shape complete, which is the precondition for switching reads.
+  - term: Backfill
+    short: Populating the new shape for data that already existed, in bounded batches rather than one enormous statement.
+    see: [ Dual write, Reconciliation, Migrate phase ]
+    detail: |-
+      A single `UPDATE` over a large table takes locks, bloats the transaction log, blocks replication and times out somewhere in the middle. Batch it: a few thousand rows at a time, a pause between batches, an index on the predicate, and a record of where you got to so the job is resumable.
+
+      Make it idempotent, because it will be interrupted. "Update rows where the new column is still null" is naturally safe to re-run; "update every row" is not.
+
+      ```sql
+      -- bounded, resumable, re-runnable
+      UPDATE customers SET display_name = full_name
+      WHERE id IN (
+        SELECT id FROM customers
+        WHERE display_name IS NULL
+        ORDER BY id LIMIT 5000
+      );
+      ```
+
+      #### Batch sizing
+
+      | Factor | Guidance |
+      | --- | --- |
+      | Batch size | 1,000–10,000 rows typically |
+      | Pause between | enough for replication to catch up |
+      | Predicate | indexed, or the scan dominates |
+      | Progress | persisted, so it can resume |
+
+      #### How it relates
+
+      - Run it while the dual write is live, or new rows arrive behind the job faster than it moves.
+  - term: Migrate phase
+    short: Moving every reader onto the new shape, one at a time, while both remain correct.
+    see: [ Read switch, Backfill, Usage measurement ]
+    detail: |-
+      The slow part, and deliberately so. Each consumer moves independently, each move is small, and at every moment both shapes are still valid — so a problem with any one reader is a one-reader problem.
+
+      Keep a list. In anything larger than a single service, the set of readers includes reporting jobs, data pipelines, an admin tool somebody wrote in 2019 and a dashboard query. The migrate phase is finished when that list is empty, not when your service stops using the old field.
+
+      #### Finding the readers
+
+      | Source | Finds |
+      | --- | --- |
+      | Code search across repos | application code |
+      | Query logs / `pg_stat_statements` | ad-hoc and reporting queries |
+      | BI tool metadata | dashboards |
+      | Per-field read metrics | everything else |
+
+      #### How it relates
+
+      - Without a reliable list of readers, the contract phase is a guess rather than a decision.
+  - term: Read switch
+    short: Flipping which shape is authoritative with a flag rather than a deployment, so the move takes seconds to undo.
+    see: [ Migrate phase, Rollback point, Reconciliation ]
+    detail: |-
+      The riskiest moment in the sequence is the first time real traffic depends on the new shape. Putting that behind a configuration flag means the escape route is a flag flip rather than a redeploy — seconds instead of a release cycle.
+
+      It also enables a gradual move: switch 1% of reads, then 10%, then everything, comparing results as you go. And since both shapes are still being written, flipping back costs nothing at all.
+
+      ```csharp
+      var name = _flags.IsEnabled("read_display_name")
+          ? customer.DisplayName
+          : customer.FullName;
+      ```
+
+      #### Properties worth having
+
+      | Property | Why |
+      | --- | --- |
+      | Runtime, no deploy | rollback in seconds |
+      | Percentage-based | ramp rather than flip |
+      | Per-tenant override | test with one customer first |
+      | Removed in the contract step | or it becomes permanent branching |
+
+      #### How it relates
+
+      - The flag is itself an expand-and-contract: adding it is the expand, deleting it is the contract.
+  - term: Reconciliation
+    short: Comparing the old and new shapes for a while before trusting the new one — and after switching, to catch what the comparison missed.
+    see: [ Dual write, Read switch, Backfill ]
+    detail: |-
+      Read both, compare, count mismatches, log a sample. A difference found here is a bug in the dual write or the backfill, discovered while the old shape is still the one serving traffic — which is the cheapest possible place to find it.
+
+      It is the same idea as shadow traffic, applied to a field rather than a service, and it earns its keep in the same way: the old value is the oracle, so you have a test with an expected answer for every row.
+
+      #### What to measure
+
+      | Metric | Expectation |
+      | --- | --- |
+      | Rows compared | the whole table, over a day |
+      | Mismatches | zero before switching reads |
+      | Mismatch sample | readable, with both values |
+      | New-rows-only mismatch rate | isolates dual-write bugs from backfill bugs |
+
+      #### How it relates
+
+      - Zero mismatches over a full daily cycle is the entry criterion for the read switch.
+  - term: Contract phase
+    short: Removing the old shape — the step that carries all the remaining risk and almost never gets scheduled.
+    see: [ Expand debt, Usage measurement, Rollback point ]
+    detail: |-
+      Split it in two. First stop writing the old shape, which is reversible and shrinks the surface immediately. Then, after an agreed window, delete it — which is not reversible and is the only step in the whole sequence that is not.
+
+      It needs evidence rather than confidence. "I searched the codebase" misses the reporting query, the partner integration and the script on someone's laptop. Per-field read metrics, query logs and contract tests turn the question into a measurement.
+
+      #### Entry criteria
+
+      | Criterion | Evidence |
+      | --- | --- |
+      | No reads for N days | a metric, not a grep |
+      | All known consumers migrated | a checklist with names |
+      | Backup verified | because it is the only rollback |
+      | Window elapsed | the agreed date has passed |
+
+      #### How it relates
+
+      - Everything that makes this step safe was set up in the expand and migrate phases.
+  - term: Expand debt
+    short: The half-finished state where both shapes exist forever because nobody did the contract step.
+    see: [ Contract phase, Usage measurement, Deprecation ]
+    detail: |-
+      The expand is interesting work that ships a feature; the contract is boring work that ships nothing. So the backlog quietly fills with parallel fields, and every new developer has to learn which of `total` and `totalCents` is authoritative, and both get maintained in every query forever.
+
+      A system in this state is worse off than if the change had never started. Treat the contract as part of the same piece of work: one ticket, three deployments, a date on the last one, and a named owner.
+
+      #### Symptoms
+
+      | Symptom | Meaning |
+      | --- | --- |
+      | `*_v2` fields with no removal date | the contract was never scheduled |
+      | "Which one is right?" in review | both, which is the problem |
+      | Dual writes older than a year | nobody is coming back to this |
+      | Flags with no owner | the switch became the architecture |
+
+      #### How it relates
+
+      - The cure is measuring usage, so the contract step becomes a decision with evidence instead of a leap.
+  - term: Usage measurement
+    short: Knowing — not guessing — whether anything still reads the old shape.
+    see: [ Contract phase, Expand debt, Migrate phase ]
+    detail: |-
+      The question that blocks every contract step is "is anyone still using this?". Make it answerable before you need to answer it: instrument the reader, log the queries, require a client identifier, or register a contract test per consumer.
+
+      For a database column, `pg_stat_statements` and query logs will find most of it. For an API field, log field access per client. For an event, consumer groups and contract tests. Whatever you choose, it has to exist during the migrate phase, not be invented during the contract one.
+
+      ```promql
+      # the contract step unblocks when this is flat at zero
+      sum(rate(field_read_total{field="full_name"}[7d]))
+      ```
+
+      #### Techniques
+
+      | Target | Technique |
+      | --- | --- |
+      | Database column | query logs, `pg_stat_statements` |
+      | API field | per-client access counters |
+      | Event field | consumer-driven contract tests |
+      | Library method | deprecation warnings with caller info |
+
+      #### How it relates
+
+      - Without this, expand debt is not a discipline problem but an information problem.
+  - term: Rollback point
+    short: The state you can return to after each deployment, which is what makes three small steps safer than one big one.
+    see: [ Expand phase, Read switch, Contract phase ]
+    detail: |-
+      The pattern's real product is not the rename. It is that after every step there is a known-good state one action away, and the cost of that action falls as you go: drop an unused column, redeploy the previous build, flip a flag.
+
+      Only the final delete has no cheap rollback, and by then the risk has been retired by everything before it. Compare with the one-line rename, where the single risky moment comes first and its rollback needs a second migration run during an incident.
+
+      #### Rollback per step
+
+      | After | Rollback |
+      | --- | --- |
+      | Expand | drop a column nothing reads |
+      | Dual write | redeploy the previous build |
+      | Backfill | nothing to undo |
+      | Read switch | flip the flag, seconds |
+      | Stop old writes | redeploy; old data is stale but present |
+      | Drop | restore from backup |
+
+      #### How it relates
+
+      - The last row is why the drop waits until everything above it has been proven.
+  - term: Online schema change
+    short: Database-level tooling that applies a migration without a long lock — the engine-specific half of the problem.
+    see: [ Expand phase, Backfill, Lock contention ]
+    detail: |-
+      Expand and contract handles the application; it does not make a slow `ALTER` fast. Adding a nullable column is instant on modern Postgres and MySQL, but adding an index, changing a type or rewriting a table is not, and a naive statement can hold a lock long enough to take the service down even though the change is additive.
+
+      Tools such as `gh-ost`, `pt-online-schema-change` and Postgres's `CREATE INDEX CONCURRENTLY` exist for exactly this. Know which of your statements rewrite the table, and set a `lock_timeout` so a blocked migration fails fast instead of queueing every query behind it.
+
+      #### Usually safe
+
+      | Operation | Typical cost |
+      | --- | --- |
+      | `ADD COLUMN ... NULL` | instant (metadata only) |
+      | `CREATE INDEX CONCURRENTLY` | slow but non-blocking |
+      | `DROP COLUMN` | instant on Postgres, logical only |
+      | Change a column type | full rewrite — use expand and contract |
+      | `ADD NOT NULL` without a default | full scan |
+
+      #### How it relates
+
+      - Migrations go out as their own deployment, ahead of the code that needs them.
+  - term: Lock contention
+    short: The practical reason migrations hurt — not the change itself, but what queues behind it.
+    see: [ Online schema change, Backfill, Expand phase ]
+    detail: |-
+      A migration that needs an exclusive lock must first wait for every open transaction on the table. While it waits it is itself queued ahead of everything that arrives after it, so one long-running read can turn a one-millisecond `ALTER` into a total stall of the table.
+
+      Set `lock_timeout` to a couple of seconds so the migration gives up rather than forming a queue, and retry. Run migrations off-peak, and never inside the same transaction as a large backfill.
+
+      ```sql
+      SET lock_timeout = '2s';          -- fail fast instead of blocking everyone
+      ALTER TABLE customers ADD COLUMN display_name text;
+      ```
+
+      #### Rules
+
+      | Rule | Reason |
+      | --- | --- |
+      | `lock_timeout` on every migration | a blocked `ALTER` blocks the table |
+      | Retry with backoff | the next attempt usually succeeds |
+      | Separate migration from backfill | different lock profiles entirely |
+      | Watch long transactions | they are what the migration waits for |
+
+      #### How it relates
+
+      - This is why even a purely additive expand step deserves a deployment of its own.
+  - term: Branch by abstraction
+    short: Introducing a seam, putting both implementations behind it, and switching — parallel change applied to behaviour rather than data.
+    see: [ Parallel change, Read switch, Strangler fig ]
+    detail: |-
+      When the thing being replaced is an implementation rather than a field, the expand step is an interface. Extract the seam, make the old code satisfy it, add the new implementation behind the same seam, route traffic with a flag, then delete the old one and often the abstraction too.
+
+      Same three phases, same rollback points, same failure mode: the abstraction stays, both implementations stay, and the codebase now has an extra layer that explains nothing.
+
+      #### Mapping
+
+      | Expand and contract | Branch by abstraction |
+      | --- | --- |
+      | Add the new column | add the new implementation |
+      | Dual write | run both, compare |
+      | Switch reads | route through the flag |
+      | Drop the old column | delete the old implementation |
+
+      #### How it relates
+
+      - Running both implementations and comparing is the same reconciliation step, applied to behaviour.
+  - term: Strangler fig
+    short: The same pattern at system scale — a facade in front of the old system, functionality moved piece by piece.
+    see: [ Branch by abstraction, Parallel change, Contract phase ]
+    detail: |-
+      A proxy sits in front of the legacy system, routes everything to it at first, and then gradually routes individual capabilities to the new one. The old system shrinks until it can be switched off. Expand, migrate, contract — with the overlap window measured in quarters.
+
+      The failure mode is also the same, and more expensive: a migration that stalls halfway leaves two systems, a routing layer, and a team maintaining all three indefinitely. The contract step is the whole point, and it is the step most likely to be deprioritised.
+
+      #### Scale
+
+      | Scope | Overlap window |
+      | --- | --- |
+      | A column | days |
+      | An API field | weeks |
+      | An event schema | months |
+      | A whole system | quarters to years |
+
+      #### How it relates
+
+      - At every scale the unfinished contract is what turns the pattern from a win into permanent debt.
+  - term: Idempotency during migration
+    short: Making every migration step safe to re-run, because all of them will be interrupted at least once.
+    see: [ Backfill, Dual write, Reconciliation ]
+    detail: |-
+      Backfill jobs get killed by deploys, timeouts and OOMs. Migrations get re-applied when a pipeline retries. Dual writes get retried by the caller. If any of those is not safe to repeat, the migration itself becomes a source of corruption.
+
+      Write every step so that running it twice is the same as running it once: `IF NOT EXISTS` on the DDL, a predicate on the backfill that excludes rows already done, an upsert keyed on a stable id rather than a blind insert.
+
+      #### Making each step repeatable
+
+      | Step | Technique |
+      | --- | --- |
+      | Migration | `ADD COLUMN IF NOT EXISTS` |
+      | Backfill | `WHERE new_col IS NULL` |
+      | Dual write | upsert on a stable key |
+      | Reconciliation | read-only by construction |
+
+      #### How it relates
+
+      - A resumable backfill is just an idempotent one with its progress written down.
+
+commands:
+  heading: Essential patterns & code
+  tocLabel: Patterns & code
+  note: three deployments. the third one needs a date and a name attached to it.
+  groups:
+    - group: Expand — add, never change
+      items:
+        - lang: sql
+          code: |-
+            -- deployment 1: migration only, no application change
+            SET lock_timeout = '2s';                -- fail fast rather than block the table
+
+            ALTER TABLE customers
+              ADD COLUMN IF NOT EXISTS display_name text;   -- nullable, so existing rows are legal
+
+            -- index it separately, without taking the table offline
+            CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_customers_display_name
+              ON customers (display_name);
+          what: Nullable and additive, so it can be applied while the old build is serving every request. `lock_timeout` stops a blocked `ALTER` from queueing the whole table behind it.
+    - group: Dual write
+      items:
+        - lang: csharp
+          code: |-
+            // deployment 2: write both, read the old one. behaviour is unchanged.
+            public async Task RenameAsync(int id, string name, CancellationToken ct)
+            {
+                await using var tx = await _db.Database.BeginTransactionAsync(ct);
+
+                var c = await _db.Customers.SingleAsync(x => x.Id == id, ct);
+                c.FullName    = name;      // still authoritative
+                c.DisplayName = name;      // new shape, filled from now on
+
+                await _db.SaveChangesAsync(ct);
+                await tx.CommitAsync(ct);  // one transaction: they cannot disagree
+            }
+          what: Both writes in one transaction. Two separate writes can half-fail and produce precisely the inconsistency the pattern exists to avoid.
+        - lang: python
+          code: |-
+            # same rule: derive the new value from the old one, in exactly one place
+            def rename(conn, customer_id: int, name: str) -> None:
+                with conn.transaction():
+                    conn.execute(
+                        """
+                        UPDATE customers
+                           SET full_name = %s,      -- authoritative for now
+                               display_name = %s    -- the shape we are moving to
+                         WHERE id = %s
+                        """,
+                        (name, name, customer_id),
+                    )
+          what: One statement, one transaction, one place where the mapping between old and new lives.
+    - group: Backfill the history
+      items:
+        - lang: sql
+          code: |-
+            -- bounded, resumable, idempotent: run it until it reports zero rows
+            UPDATE customers
+               SET display_name = full_name
+             WHERE id IN (
+                   SELECT id FROM customers
+                    WHERE display_name IS NULL
+                    ORDER BY id
+                    LIMIT 5000
+             );
+
+            -- how far is it? and is it done?
+            SELECT count(*) FILTER (WHERE display_name IS NULL) AS remaining,
+                   count(*)                                     AS total
+              FROM customers;
+          what: Never one `UPDATE` over the whole table. Batches keep the locks short, the log small and replication in touch — and the `IS NULL` predicate makes re-running harmless.
+    - group: Verify, then switch
+      items:
+        - lang: csharp
+          code: |-
+            // compare before trusting, and keep comparing for a while after
+            var mismatch = await _db.Customers
+                .Where(c => c.DisplayName != c.FullName)
+                .CountAsync(ct);
+
+            Metrics.MigrationMismatch.WithLabels("customers.display_name").Set(mismatch);
+
+            // then switch reads with a FLAG, not a deploy — rollback must take seconds
+            var name = await _flags.IsEnabledAsync("read_display_name", ct)
+                ? customer.DisplayName
+                : customer.FullName;
+          what: A mismatch found here is a dual-write bug, caught while the old column is still the one serving traffic. The flag is what makes the switch reversible in seconds.
+    - group: Prove nobody is reading the old shape
+      items:
+        - lang: sql
+          code: |-
+            -- postgres: who is still touching the old column?
+            SELECT calls, mean_exec_time, query
+              FROM pg_stat_statements
+             WHERE query ILIKE '%full_name%'
+             ORDER BY calls DESC
+             LIMIT 20;
+          what: Code search finds application code. It does not find the reporting query, the BI dashboard or the script on somebody's laptop — this does.
+        - lang: promql
+          code: |-
+            # instrument the reader itself, and let the metric authorise the contract step
+            sum by (service) (rate(field_read_total{field="full_name"}[7d]))
+
+            # flat at zero for the agreed window → the drop is a decision, not a gamble
+            sum(rate(field_read_total{field="full_name"}[7d])) == 0
+          what: "\"Is anyone still using this?\" has to be a query. If it is an opinion, the contract step never happens."
+    - group: Contract
+      items:
+        - lang: sql
+          code: |-
+            -- deployment 3a: stop writing it (application change only, still reversible)
+            -- deployment 3b: after the agreed window, and only with the metric flat at zero
+            ALTER TABLE customers DROP COLUMN full_name;
+
+            -- and clean up what the migration added
+            -- · delete the read_display_name flag and its branch
+            -- · delete the backfill job
+            -- · delete the reconciliation metric
+          what: Dropping the column is not the end of the contract step. The flag, the job and the comparison are all part of the old shape and all have to go.
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - Turns one breaking change into three deployments that individually break nothing.
+      - A rollback point after every step, each cheaper than the last was risky.
+      - No downtime and no maintenance window, even for a rename or a type change.
+      - Consumers migrate on their own schedule instead of in a coordinated release.
+      - The risky, irreversible step happens last, after everything has been verified.
+      - Works at every scale — a field, an API, an event, or a whole system.
+      - Reconciliation gives you a real test with an expected answer for every row.
+  bad:
+    heading: Cons
+    items:
+      - Three deployments and a backfill instead of one line of SQL.
+      - Both shapes must be maintained for the whole overlap window.
+      - The contract step is unglamorous and routinely never happens.
+      - Dual writes can diverge if they are not in one transaction.
+      - Knowing when it is safe to contract needs instrumentation you must build in advance.
+      - The intermediate state is genuinely confusing for anyone who joins mid-migration.
+
+useCases:
+  - title: Renaming a column on a live table
+    body: Add the new column, dual write, backfill in batches, reconcile, switch reads behind a flag, stop writing the old one, drop it a week later. Seven steps, no downtime, and only the final drop is irreversible.
+  - title: Changing a unit in a public API
+    body: "`price` is in euros and must become minor units. Add `priceCents`, populate both, document the deprecation with a date, track per-client reads, and remove `price` only once no client has read it for a month."
+  - title: Splitting a table
+    body: Orders and shipments share one table. Create the new table, dual write on every change, backfill, move readers one query at a time, then drop the old columns — with the two sources compared throughout.
+  - title: Replacing a library or an implementation
+    body: Branch by abstraction. Extract an interface, keep the old implementation behind it, add the new one, route with a flag, compare outputs, then delete the old implementation and usually the abstraction too.
+  - title: A configuration key with a new name
+    body: Read both keys with the new one winning, log whenever the old one is used, change every environment, wait until the log is silent, then remove support for the old key. The same three phases, with a log line as the usage metric.
+
+when:
+  note: if both shapes can coexist for a while, the change is safe. if they cannot, redesign until they can.
+  good:
+    heading: Use it when…
+    items:
+      - Producer and consumer cannot change in the same instant — rolling deploys, other teams, external clients.
+      - The data is live and a maintenance window is not available.
+      - The change is a rename, a type change, a unit change or a restructure.
+      - Readers are numerous or unknown, so they must move independently.
+      - You want a rollback path that does not involve a restore.
+  bad:
+    heading: Avoid the ceremony when…
+    items:
+      - Nothing depends on the old shape yet. Use **a plain change** — you are still free.
+      - Both sides are one deployment unit shipped together. Use **a single atomic change** and a compile error.
+      - The table is tiny and genuinely offline. Use **a maintenance window**, if you really have one.
+      - The two shapes cannot coexist at all. Use **a redesign** — the incompatibility is a design problem, not a process one.
+      - The old shape must stop working immediately, for legal or security reasons. Use **a hard cutover**, and accept the breakage deliberately.
+
+gotchas:
+  items:
+    - mistake: Running the migration and the code deploy together
+      why: The schema changes for every pod in one instant while the deployment replaces them over minutes, so whichever half does not match the schema fails for the length of the rollout.
+      fix: migrations go out as their own deployment, ahead of the code, and only ever add. The code that uses the new shape ships afterwards.
+    - mistake: Two separate writes instead of one transaction
+      why: The first succeeds, the second fails, and the two shapes now disagree for that row — which is exactly the inconsistency the whole pattern exists to prevent.
+      fix: both writes in one transaction. Where that is impossible, use an outbox and a reconciliation job, and budget for the extra work.
+    - mistake: Backfilling with a single UPDATE
+      why: It locks a large table, bloats the transaction log, stalls replicas and times out partway through, leaving you unsure what was done.
+      fix: bounded batches with an indexed predicate, a pause between them, persisted progress, and a condition that makes re-running harmless.
+    - mistake: Switching reads with a deployment
+      why: When the new shape turns out to be wrong, rolling back takes a full release cycle instead of seconds — during which production is serving the wrong data.
+      fix: put the switch behind a runtime flag, ramp it by percentage, and keep writing both shapes until long after it is flipped.
+    - mistake: Dropping the old shape because the code no longer references it
+      why: Code search does not find the reporting query, the BI dashboard, the partner integration or the script on somebody's laptop.
+      fix: instrument reads during the migrate phase and require the metric to be flat at zero for an agreed window before the drop.
+    - mistake: Never contracting
+      why: Both shapes live forever, every query maintains both, and each new developer must learn which one is authoritative — leaving the system worse off than before the change started.
+      fix: one ticket covering all three deployments, a date on the contract step, and a named owner. Not a follow-up ticket; the same ticket.
+    - mistake: Forgetting the flag is also debt
+      why: The read switch, the backfill job and the reconciliation metric are all part of the old shape, and a codebase full of permanently-on flags is its own kind of mess.
+      fix: the contract step removes the flag and its branch, the job and the comparison — not only the column.
+    - mistake: Assuming an additive migration is free
+      why: Adding a nullable column is metadata-only, but adding an index, a `NOT NULL` or a type change rewrites the table — and even an instant `ALTER` must first wait for every open transaction.
+      fix: know which statements rewrite, use `CREATE INDEX CONCURRENTLY` or `gh-ost`, and set `lock_timeout` so a blocked migration fails rather than queueing the table behind it.
+
+alternatives:
+  columns:
+    - Approach
+    - Best for
+    - Downtime
+    - Rollback
+    - Key difference vs expand and contract
+  rows:
+    - self: true
+      cells:
+        - "**Expand and contract**"
+        - live systems with independent consumers
+        - none
+        - after every step
+        - —
+    - cells:
+        - "**Big-bang change**"
+        - nothing is deployed yet
+        - none, if truly unused
+        - trivial, while unused
+        - Fine before anyone depends on it; catastrophic after
+    - cells:
+        - "**Maintenance window**"
+        - small, internal, genuinely offline systems
+        - yes, planned
+        - restore from backup
+        - Simpler and shorter, but needs permission to be down
+    - cells:
+        - "**Versioned endpoint**"
+        - public HTTP APIs
+        - none
+        - route back to v1
+        - Duplicates the surface instead of the field; needs a sunset plan all the same
+    - cells:
+        - "**Branch by abstraction**"
+        - replacing an implementation
+        - none
+        - flip the flag
+        - The same phases applied to behaviour rather than to data
+    - cells:
+        - "**Strangler fig**"
+        - replacing a whole system
+        - none
+        - route back to legacy
+        - The same pattern with an overlap window measured in quarters
+    - cells:
+        - "**Blue-green with a data copy**"
+        - a cutover that must be instantaneous
+        - none, at a cost
+        - switch back
+        - Duplicates the whole environment; the data sync is the hard part
+  notes:
+    - "**Pick a big-bang change** only while nothing depends on the old shape — which is a shrinking window."
+    - "**Pick a maintenance window** for genuinely internal systems where being down is cheaper than the ceremony."
+    - "**Pick a versioned endpoint** for public HTTP APIs, where clients already understand versions."
+    - "**Pick branch by abstraction** when you are replacing behaviour rather than a data shape."
+    - "**Pick the strangler fig** for whole-system replacement — and schedule the contract step, or it becomes two systems forever."
+
+resources:
+  - url: https://martinfowler.com/bliki/ParallelChange.html
+    title: Martin Fowler — Parallel Change
+    why: the original write-up of expand, migrate, contract.
+  - url: https://martinfowler.com/bliki/BranchByAbstraction.html
+    title: Martin Fowler — Branch by Abstraction
+    why: the same three phases applied to swapping an implementation.
+  - url: https://martinfowler.com/bliki/StranglerFigApplication.html
+    title: Martin Fowler — Strangler Fig Application
+    why: the pattern at system scale, and why the contract step decides whether it worked.
+  - url: https://github.com/github/gh-ost
+    title: gh-ost
+    why: online schema changes for MySQL without the long lock.
+  - url: https://www.postgresql.org/docs/current/sql-altertable.html
+    title: PostgreSQL — ALTER TABLE
+    why: which operations are metadata-only and which rewrite the table.
+  - url: https://stripe.com/blog/online-migrations
+    title: Stripe — Online migrations at scale
+    why: a detailed four-phase account of dual writes, backfills and verification in production.
