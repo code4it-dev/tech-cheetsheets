@@ -1,0 +1,674 @@
+title: Cache stampede
+slug: cache-stampede
+tagline: The cache was holding the database up. For one second it lets go, and everybody leans at once.
+asof: Dec 2026 · the pattern is timeless; examples are .NET 9+ HybridCache, Redis 7+ and nginx
+description: "Cache stampede cheatsheet: why an expiring hot key sends every concurrent request to the database at once, how it turns into a metastable failure, and the four defences — jitter, coalescing, leases and serving stale."
+aliases:
+  - Cache stampede
+  - stampede
+  - thundering herd
+  - dog-piling
+  - cache miss storm
+keywords:
+  - caching
+  - stampede
+  - thundering herd
+  - hot key
+  - ttl
+  - jitter
+  - coalescing
+  - resilience
+  - overload
+  - redis
+related: [ caching-strategies, redis, load-shedding ]
+category: "Reliability & resilience"
+
+overview:
+  - A cache stampede — also called a thundering herd or dog-piling — happens when a cached value disappears and every concurrent request for it independently decides to rebuild it. One key expires, and the work that the cache had been absorbing for the last five minutes arrives at the origin in a single burst.
+  - "The arithmetic is brutal and it is the hit ratio that makes it so. A key serving 5,000 requests a second at a 99.98% hit ratio means the database sees roughly one query a second. The instant that key is gone, the database sees 5,000 — a 5,000× step change, with no ramp, in the space of one round trip. Nothing downstream was sized for that, because the whole point of the cache was that it would never happen."
+  - "What makes stampedes dangerous rather than merely expensive is the feedback loop. The flood slows the origin down; a slower origin means the rebuild window stays open longer; a longer window means more requests pile into it; and if callers time out before writing the value back, the cache is never repopulated at all. The system settles into a **metastable** state where it stays down after the original trigger has passed, and removing load is the only way out."
+  - "The fixes are small and well understood — **jitter** the TTLs, **coalesce** concurrent loads inside a process, take a **lock or lease** across the fleet, and **serve the stale value** while one caller refreshes. The hard part is knowing which of the four you actually need, which is what this page is for."
+
+architecture:
+  svg: cache-stampede/architecture.svg
+  alt: A hot key expiring in a shared cache, five thousand identical queries arriving at the database at once, and the four defences ordered by how much they cost
+  caption: A stampede is not a caching bug — it is a capacity bug that the cache had been hiding from you.
+
+howItWorks:
+  - md: Two runs of the same scene. The first is the failure, step by step, through the point where it stops being recoverable. The second is the same traffic with the standard protections in place — the interesting part is not that the database is spared, but that **no user waits**.
+  - note: "the stampede is never the first incident — it is the second, after someone raised the hit ratio"
+  - anim:
+      id: anim-herd
+      title: What a stampede actually does
+      svg: cache-stampede/anim-herd.svg
+      alt: Animated cache stampede from steady state through pool exhaustion to a cache that never refills
+      steps:
+        - say: "Steady state. `home:feed` is the most-read key in the system: 5,000 requests a second, all served from the shared cache in about 0.3 ms. The database sees roughly one query a second — the refresh — and sits at 2% load."
+          hl: [ h-clients ]
+        - say: "A request arrives and gets a **hit**. This has happened about 1.5 million times in the last five minutes, which is exactly why nobody is worried about this key."
+          move: { h-req: [ 147, 0 ] }
+          hl: [ h-cache ]
+          unhl: [ h-clients ]
+          text:
+            h-req-t: HIT
+        - say: "Now the TTL reaches zero. Nothing unusual has happened — no deploy, no outage, no traffic spike. The key simply aged out, as it was configured to, and the hit ratio goes from 99.98% to 0% for that key in one instant."
+          fill:
+            h-cache: "#f9e3df"
+          text:
+            h-key: "home:feed → (nil)"
+            h-ttl: TTL 0 s — expired
+            h-hit: hit ratio 0%
+            h-cache-sub: nothing to serve
+        - say: "The first request to notice falls through to PostgreSQL. On its own this is fine — it is a 12 ms query, and in a moment it will write the value back and the key is healthy again."
+          move: { h-req: [ 448, 0 ] }
+          hl: [ h-db ]
+          unhl: [ h-cache ]
+          text:
+            h-req-t: SELECT
+            h-dbload: "load: 4%"
+        - say: "Except it is not the first request — it is the first of **five thousand**, all in flight within the same few milliseconds, each one checking the cache independently and each one finding nothing. There is no coordination between them, and nothing anywhere in the stack is counting."
+          show: [ h-herd ]
+          hide: [ h-req ]
+          text:
+            h-flow: 5,000 /s
+            h-dbload: "load: 100%"
+            h-dbpool: pool 100 / 100
+            h-clients-sub: waiting…
+            h-caption: Five thousand identical queries, all computing the same answer.
+        - say: "The pool is full, so queries queue. A query that took 12 ms idle now takes **nine seconds** behind a hundred others — this is Little's Law, not a mystery. And a longer query means a longer rebuild window, which means still more requests arrive to find the key empty."
+          text:
+            h-dblat: p99 9,000 ms
+            h-dbstate: saturated
+            h-rps: 5,000 req/s · growing
+        - say: "Here is the part that turns an expensive minute into an outage. Callers hit their 2-second timeout and give up — **before** writing the value back. The cache stays empty. Every new request is still a miss, so the herd never stops arriving."
+          hl: [ h-cache ]
+          unhl: [ h-db ]
+          text:
+            h-key: "home:feed → (nil)"
+            h-cache-sub: still empty — nobody survived long enough to fill it
+            h-dbstate: timeouts
+            h-caption: The trigger is long gone; the system stays down anyway.
+        - say: "That is a **metastable failure**: the system will not recover on its own even though the original cause lasted one millisecond. The only exits are removing load (shed, rate-limit, or roll the fleet) or filling the key by hand. All four defences below exist to stop step 5 from ever happening."
+          show: [ h-score, h-note ]
+          unhl: [ h-cache ]
+  - anim:
+      id: anim-fix
+      title: The same second, with the defences on
+      svg: cache-stampede/anim-fix.svg
+      alt: Animated stampede protection with a soft TTL, a Redis lease and a stale fallback
+      steps:
+        - say: "Same key, same 5,000 req/s. The difference is in how the entry is stored: a **soft TTL** of 270 s marks it as due for refresh, while the **hard TTL** of 330 s is when it may no longer be served at all. There is a minute of slack between them."
+          hl: [ f-cache ]
+        - say: "The soft TTL passes. The value is now *stale but usable* — and critically, it is still there. No request has yet been made to wait for anything."
+          fill:
+            f-cache: "#fbf3c4"
+          text:
+            f-state: stale — refresh due
+          show: [ f-lock, f-lock-t ]
+        - say: "The next caller tries to claim the refresh with `SET lease:home:feed <id> NX EX 10`. One caller wins. The 10-second expiry is the important half: if this process dies mid-refresh, the lease evaporates and someone else picks the work up."
+          show: [ f-leader ]
+          text:
+            f-lock-t: "lease: held by #1 (10 s)"
+            f-role: "#1 is the loader"
+        - say: "Every other caller finds the lease taken — and does **not** block. It takes the stale `v1` and returns it immediately, in 0.3 ms. This is the whole trick: the losers of the race are served, not queued."
+          text:
+            f-rps: 4,999 req/s
+            f-lat: served in 0.3 ms — stale v1
+            f-caption: The losers never wait. That is what keeps the latency flat.
+          unhl: [ f-cache ]
+        - say: "Meanwhile the one loader runs the one query. The database sees a single connection and answers in its usual 12 ms, because it is not competing with 4,999 copies of itself."
+          move: { f-leader: [ 444, 0 ] }
+          hl: [ f-db ]
+          text:
+            f-dbq: "queries: 1"
+            f-dbpool: pool 1 / 100
+            f-flow: 1 query
+        - say: "The loader writes `v2` back with a fresh soft and hard TTL — and the hard TTL carries **±10% jitter**, so that this key and the thousand keys that were populated alongside it do not line up and expire together next time. Then it releases the lease."
+          hl: [ f-cache ]
+          unhl: [ f-db ]
+          hide: [ f-leader ]
+          fill:
+            f-cache: "#e3eedc"
+          text:
+            f-key: "home:feed → v2"
+            f-soft: soft TTL 270 s
+            f-hard: hard TTL 330 s ±10%
+            f-state: fresh
+            f-lock-t: "lease: released"
+        - say: "Score it. One query instead of five thousand; p99 unchanged; the worst staleness any user saw was the 12 ms the refresh took. The cost is a slightly more complicated write path and a value that is, by design, sometimes a few seconds old."
+          show: [ f-score, f-note ]
+          unhl: [ f-cache ]
+  - heading: Which defence, and when
+    id: which-defence
+  - md: |
+      They compose — most production systems run at least jitter plus one of the other three — but they fix different problems, and reaching for the wrong one is how you end up with a lock in front of a key that was never the problem.
+  - table:
+      columns: [ Defence, Stops, Cost, Reach for it when ]
+      rows:
+        - cells: [ "**TTL jitter**", "Many keys expiring in the same tick", "One line; none at runtime", "Keys were populated in a batch — a warm-up, a deploy, a bulk import" ]
+        - cells: [ "**Request coalescing**", "Duplicate loads inside one process", "A dictionary of in-flight tasks", "Always. It is nearly free and it is where most of the win is" ]
+        - cells: [ "**Lock / lease**", "Duplicate loads across the fleet", "A round trip, plus a fallback path", "One rebuild is genuinely expensive — a report, a fan-out, a model call" ]
+        - cells: [ "**Serve stale**", "Anyone waiting at all", "Readers see old data for a window", "The data tolerates being seconds old, which is most read-heavy data" ]
+        - self: true
+          cells: [ "**Doing nothing**", "—", "Free until it is not", "The key is cheap to rebuild *and* low-traffic — then a stampede is just a few extra queries" ]
+
+concepts:
+  - term: Thundering herd
+    short: Many waiters released at the same instant, all racing to do the same work. A cache stampede is the caching-shaped instance of it.
+    see: [ Hot key, Synchronised expiry, Metastable failure, Backpressure ]
+    detail: |
+      The term predates caching: it comes from operating systems, where every process blocked on a socket was woken by a single connection and all but one went straight back to sleep. The shape is general — **N waiters, one piece of useful work, no coordination** — and it shows up far beyond caches: every client retrying at the same second after an outage, every consumer reconnecting when a broker restarts, every cron job firing at `0 * * * *`.
+
+      In caching, the herd is implicit. Nobody wrote code that fans out; the fan-out is simply what happens when many independent callers reach the same conditional at the same time. That is why it is invisible in code review and obvious in a flame graph.
+
+      #### The arithmetic
+      | Traffic on the key | Hit ratio | Origin load, steady | Origin load, at expiry |
+      | --- | --- | --- | --- |
+      | 100 req/s | 99.5% | ~0.5 /s | ~100 /s |
+      | 5,000 req/s | 99.98% | ~1 /s | ~5,000 /s |
+      | 50,000 req/s | 99.998% | ~1 /s | ~50,000 /s |
+
+      The multiplier is roughly *traffic × rebuild time*. A 12 ms rebuild at 5,000 req/s means ~60 concurrent duplicates even in the healthy case; a 2 s rebuild means 10,000.
+
+      #### How it relates
+      - A **Hot key** is what makes the herd big enough to matter.
+      - **Synchronised expiry** is what makes many keys herd at the same moment.
+      - If the herd outlasts its trigger you have a **Metastable failure**.
+
+  - term: Hot key
+    short: A single cache key that serves a disproportionate share of traffic — a home feed, a feature-flag blob, a top-seller product.
+    see: [ Thundering herd, Negative caching, Hot partitions, Redis ]
+    detail: |
+      Cache traffic is almost never uniform; it is Zipfian. In a typical catalogue the top 1% of keys serve 50–80% of reads. Those keys are the ones worth caching — and they are the only ones that can produce a stampede, because a stampede needs enough concurrent readers of *one* key to overwhelm the origin.
+
+      This cuts both ways. It means you do not need stampede protection everywhere: the long tail of keys with one reader every few minutes will never herd. It also means protection must be applied where traffic actually is, which you can only know by measuring. `redis-cli --hotkeys` (with an LFU eviction policy) or the `OBJECT FREQ` command will tell you; so will a simple top-N counter on miss paths.
+
+      #### Where hot keys come from
+      | Source | Example | Typical traffic share |
+      | --- | --- | --- |
+      | Global singletons | feature flags, config, pricing table | every request |
+      | Editorial | home page, "trending now" | 10–40% of reads |
+      | Viral content | one post, one product, one match | spikes to 90% for minutes |
+      | Fan-in by design | a tenant-wide aggregate in a multi-tenant system | per tenant |
+
+      #### How it relates
+      - A hot key in the cache usually mirrors a **Hot partition** in the store behind it.
+      - Hot keys are the ones that justify a **Lock and lease**, which is too expensive to apply to everything.
+
+  - term: Synchronised expiry
+    short: Many keys written at the same moment with the same TTL, so they die at the same moment too.
+    see: [ TTL jitter, Cold cache, Thundering herd ]
+    detail: |
+      A single hot key is one kind of stampede. The other kind is thousands of ordinary keys all expiring in the same second, which produces exactly the same spike at the origin without any individual key being hot.
+
+      It is usually self-inflicted and always traceable to a moment when the cache was filled in bulk:
+
+      - A **warm-up script** after a deploy loads 50,000 keys with `EX 3600`. An hour later, 50,000 misses in one second.
+      - A **cold start** — a Redis failover, a flush, a new region — means every key is written within the first minutes of traffic, so the fleet inherits a synchronised clock forever after.
+      - An **import or reindex** that touches a whole table and invalidates every related key at once.
+
+      The giveaway in monitoring is a sawtooth: origin QPS flat near zero, then a vertical spike at a period exactly equal to your TTL. If the spike interval matches the TTL, it is synchronised expiry; if it is irregular and tied to one key, it is a hot key.
+
+      #### How it relates
+      - **TTL jitter** is the fix, and it is a one-line fix.
+      - A **Cold cache** is the extreme case: every key synchronised at once.
+
+  - term: TTL jitter
+    short: Randomising each entry's TTL by a few percent so that keys written together do not expire together.
+    see: [ Synchronised expiry, Soft TTL, Stale-while-revalidate ]
+    detail: |
+      Store `baseTtl × (1 + random(-j, +j))` instead of `baseTtl`. With a 300-second base and ±10% jitter, the expiries of a batch of keys spread uniformly over a 60-second window — turning an instantaneous spike of 50,000 misses into about 830 per second, which almost any origin will absorb without noticing.
+
+      Pick the jitter from the **rebuild cost**, not from the TTL. The window needs to be wide enough that the origin can rebuild everything inside it at a rate it can sustain: `window ≥ keys / sustainable_rebuild_rate`.
+
+      #### Common values
+      | Situation | Base TTL | Jitter | Resulting spread |
+      | --- | --- | --- | --- |
+      | Ordinary read cache | 300 s | ±10% | 60 s |
+      | Bulk-warmed keys | 3600 s | ±20% | 24 min |
+      | Session / token cache | 900 s | ±5% | 90 s |
+      | Single hot key | any | any | **no help at all** |
+
+      That last row is the trap. Jitter spreads *different* keys apart; it does nothing for concurrent readers of *one* key, because they are all racing the same single expiry. For that you need coalescing, a lease, or a stale fallback.
+
+      #### How it relates
+      - It is the cheapest answer to **Synchronised expiry**, and the wrong answer to a **Hot key**.
+      - Same idea, different context, as the jitter in **Retry, backoff & jitter**.
+
+  - term: Request coalescing
+    short: Collapsing N concurrent misses on the same key into one load, with the other callers awaiting its result.
+    see: [ Single-flight, Lock and lease, Thundering herd ]
+    detail: |
+      Keep a map from key to the in-flight `Task`/`Future` that is loading it. The first caller to miss creates the entry and starts the work; every later caller finds it and awaits the same object. When it completes, all of them are resolved from one result, and the entry is removed.
+
+      This is the highest-value defence per line of code, and it is nearly free: a dictionary, a lock around it, and a `finally` that cleans up. .NET 9's `HybridCache` does it for you; so do Caffeine on the JVM and Go's `singleflight`.
+
+      Its limit is the process boundary. Forty pods each coalescing perfectly still send forty queries, not one. Whether that matters is arithmetic: forty is fine for a 12 ms point lookup and catastrophic for a 30-second report.
+
+      #### How it relates
+      - **Single-flight** is the in-process implementation of this idea; **Lock and lease** is the cross-process one.
+      - It composes with **Stale-while-revalidate**: coalesce the refresh, serve stale to everyone else.
+
+  - term: Single-flight
+    short: The in-process form of coalescing — one goroutine, task or thread performs a given load while the rest await it.
+    see: [ Request coalescing, Lock and lease, Hot key ]
+    detail: |
+      Named after Go's `golang.org/x/sync/singleflight`, which gave the pattern its vocabulary: `Do(key, fn)` runs `fn` once per key and shares the result with every concurrent caller.
+
+      The implementation details that bite are always the same three:
+
+      - **Where does the entry go on failure?** If the load throws, every awaiting caller gets the same exception — correct, but it means one bad load fails N requests. Remove the in-flight entry in a `finally` so the next caller retries rather than inheriting a cached failure.
+      - **Cancellation.** The first caller must not be able to cancel work that others are awaiting. In .NET this means not passing the originating request's `CancellationToken` straight into the shared task.
+      - **Memory.** The map holds live tasks; a leak here is a leak of everything they capture. Clean up unconditionally.
+
+      ```csharp
+      var task = _inFlight.GetOrAdd(key, _ => new Lazy<Task<T>>(
+          () => LoadAsync(key), LazyThreadSafetyMode.ExecutionAndPublication));
+      try { return await task.Value; }
+      finally { _inFlight.TryRemove(key, out _); }
+      ```
+
+      #### How it relates
+      - It is **Request coalescing** scoped to one process; across a fleet you need a **Lock and lease**.
+
+  - term: Lock and lease
+    short: A short-lived, expiring claim in the shared cache that elects one rebuilder across the whole fleet.
+    see: [ Single-flight, Stale-while-revalidate, Redis, Cache locks & leases ]
+    detail: |
+      `SET lease:<key> <token> NX EX 10` — whoever wins may rebuild; everyone else takes a fallback path. Release with a Lua compare-and-delete so a process cannot delete a lease that has already expired and been taken by someone else.
+
+      Two decisions define whether this helps or hurts:
+
+      **What do the losers do?** If they block and poll until the value appears, you have converted a database stampede into a latency cliff and a Redis stampede — thousands of clients polling a key every 20 ms. If instead they return a stale value, a default, or a degraded response, you have genuinely absorbed the spike. Blocking is acceptable only when there is no stale value and the wait is bounded well under the client timeout.
+
+      **What if the holder dies?** The lease TTL is the answer, and it must be longer than the slowest rebuild (or renewed while running) and shorter than the client timeout. Too short and two processes rebuild at once — which is merely wasteful. Too long and a crash leaves the key unbuildable for the whole TTL, which is an outage.
+
+      #### Common values
+      | Rebuild p99 | Lease TTL | Loser behaviour |
+      | --- | --- | --- |
+      | 10–50 ms | 2 s | wait up to 100 ms, then query directly |
+      | 0.5–2 s | 10 s | serve stale |
+      | 10 s+ | 30 s, renewed | serve stale or degrade |
+
+      #### How it relates
+      - It is the cross-process version of **Single-flight**, and it pairs with **Stale-while-revalidate** to give the losers something to return.
+
+  - term: Stale-while-revalidate
+    short: Serving the expired value immediately while one caller refreshes it in the background. Nobody waits on a rebuild.
+    see: [ Soft TTL, Lock and lease, Caching strategies ]
+    detail: |
+      Originally an HTTP cache directive (`Cache-Control: max-age=60, stale-while-revalidate=300`), the idea generalises to any cache: keep the old value past its freshness deadline and allow it to be served for a defined grace period while a refresh runs out of band.
+
+      This is the only defence that removes the *wait* rather than merely reducing the *load*. With coalescing or a lease, somebody is still blocked on the rebuild — the leader, and possibly the followers. With stale-while-revalidate, the rebuild is off the request path entirely and p99 is unaffected by it.
+
+      The price is explicit staleness, bounded by the grace window, and the need to decide what happens when the refresh keeps failing: `stale-if-error` says keep serving the old value, which is usually right for catalogue data and usually wrong for permissions and prices.
+
+      #### Common values
+      | Data | Fresh for | Serve stale for |
+      | --- | --- | --- |
+      | Home feed, recommendations | 60 s | 10 min |
+      | Product catalogue | 5 min | 1 h |
+      | Feature flags | 30 s | 5 min |
+      | Prices, balances, permissions | — | do not |
+
+      #### How it relates
+      - It needs a **Soft TTL** to know when a refresh is due, and a **Lock and lease** so only one refresh runs.
+
+  - term: Soft TTL
+    short: A freshness deadline stored inside the value, earlier than the hard expiry that removes it.
+    see: [ Stale-while-revalidate, TTL jitter, Probabilistic early expiration ]
+    detail: |
+      Most caches give you one expiry. To serve stale you need two, so you store the logical one inside the envelope:
+
+      ```json
+      { "v": { "items": [] }, "softExpiresAt": "2026-12-03T10:05:00Z", "builtAt": "2026-12-03T10:00:00Z" }
+      ```
+
+      and set the physical TTL to soft + grace. A read that lands between the two returns the value *and* triggers a refresh; a read after the hard TTL is an ordinary miss. Keeping both in the payload means a reader needs exactly one round trip to decide what to do — no `TTL` call, no second key.
+
+      It also gives refresh logic something to be clever with. Knowing `builtAt` and the typical rebuild cost is what makes **probabilistic early expiration** possible, and it makes staleness observable: emit `now - builtAt` on every hit and you can put a real number on how old your data is at p99, rather than guessing from the TTL.
+
+      #### How it relates
+      - It is the storage mechanism that **Stale-while-revalidate** needs, and the input to **Probabilistic early expiration**.
+
+  - term: Probabilistic early expiration
+    short: Each reader independently rolls a dice that becomes more likely to refresh as expiry approaches, so the refresh happens before anyone misses.
+    see: [ Soft TTL, Stale-while-revalidate, TTL jitter ]
+    detail: |
+      Also called **XFetch**, from Vattani, Chierichetti and Lowenstein's 2015 paper *Optimal Probabilistic Cache Stampede Prevention*. On every hit, recompute:
+
+      ```
+      now - delta * beta * ln(rand())  >=  expiry   ->  refresh now
+      ```
+
+      where `delta` is how long the last rebuild took and `beta` tunes eagerness (1.0 is the default; higher refreshes earlier). The elegance is that the probability of refreshing scales with how *expensive* the value was to build: cheap values get refreshed almost at expiry, expensive ones well before, and the expected number of concurrent refreshers stays near one without any lock at all.
+
+      It needs no coordination, no extra round trip and no lock — just `delta` and the expiry stored alongside the value. It is the right tool when you have many moderately hot keys and do not want a lease on each; it is not a substitute for a lease when a single rebuild would itself hurt the origin.
+
+      #### How it relates
+      - It reads the **Soft TTL** envelope, and it is an alternative to **Lock and lease** for mid-traffic keys.
+
+  - term: Negative caching
+    short: Caching the fact that something does not exist, so that misses for absent keys cannot be used to hammer the origin.
+    see: [ Hot key, Thundering herd, Rate limiting ]
+    detail: |
+      A stampede does not need an expiry to start — it needs a miss. If a key never exists, every request for it is a miss forever. That is **cache penetration**, and it is trivially weaponisable: requesting `/products/<random>` in a loop sends 100% of that traffic straight to the database.
+
+      Fixes, in increasing order of effort:
+
+      - **Cache the negative** with a short TTL: store a `null` sentinel for 30–60 s. Short, because the key may appear at any moment, and it must be invalidated on create.
+      - **Validate before looking up.** If ids are ULIDs, a request for `abc` can be rejected without touching anything.
+      - **Bloom filter** of existing ids in front of the cache for very large key spaces. Never returns a false negative, so "not in the filter" is a safe, allocation-free rejection.
+
+      #### Common values
+      | Case | Negative TTL |
+      | --- | --- |
+      | 404 on a public resource | 30–60 s |
+      | Permission denied | do not cache |
+      | Upstream 5xx | 1–5 s (a circuit breaker is better) |
+
+      #### How it relates
+      - Without it, an attacker can manufacture a **Thundering herd** on demand; **Rate limiting** limits the blast radius but does not stop it.
+
+  - term: Cold cache
+    short: An empty cache facing full production traffic — a failover, a flush, a new region, a scale-out.
+    see: [ Synchronised expiry, Load shedding, Circuit breaker ]
+    detail: |
+      Every key is a stampede at once. This is the scenario that most often takes systems down, because it is the one nobody load-tests: benchmarks run against a warm cache, so the measured capacity is the cached capacity, and the uncached capacity is unknown until the day it matters.
+
+      The honest question is: **can the origin serve full traffic with a 0% hit ratio, even slowly?** If the answer is no, the cache is not an optimisation — it is a load-bearing component, and it needs the same availability treatment as the database: replication, failover tested in anger, and a plan for the first ten minutes after it comes back.
+
+      Defences:
+
+      - **Warm before routing.** Replay a sample of traffic, or copy keys from a healthy replica, before health checks go green.
+      - **Shed or rate-limit on the miss path**, not the request path. Letting 10% of traffic rebuild while 90% gets a degraded response is survivable; letting 100% through is not.
+      - **Admit traffic gradually** — slow start on the load balancer, so the fleet ramps over minutes rather than instantly.
+
+      #### How it relates
+      - It is **Synchronised expiry** in its worst form; **Load shedding** and **Graceful degradation** are what keep it survivable.
+
+  - term: Metastable failure
+    short: A system that stays in a failed state after the trigger has gone, because the failure now sustains itself.
+    see: [ Thundering herd, Cold cache, Load shedding, Backpressure ]
+    detail: |
+      The defining property is a **sustaining feedback loop** that is stronger than the original trigger. In a stampede: misses cause load, load causes slowness, slowness widens the rebuild window, a wider window causes more misses — and timeouts ensure the cache is never repopulated, so the loop has no natural exit. Retries make it worse by multiplying the input, which is why stampede plus aggressive retry is such a common outage shape.
+
+      The practical consequences:
+
+      - **Recovery is not automatic.** Removing the trigger does nothing. You must remove *load* — shed traffic, drop the fleet to a fraction, block the hot endpoint — or short-circuit the loop by seeding the key manually.
+      - **The margin that matters is the uncached one.** A system is vulnerable whenever the loop gain exceeds 1, which is exactly when origin capacity is below uncached demand.
+      - **It is detectable before it happens.** Track the ratio of origin capacity to full-traffic-no-cache demand. If it is below 1, you have a metastable system and only luck is keeping it up.
+
+      #### How it relates
+      - It is what turns a **Thundering herd** from an expensive minute into an incident; **Load shedding** is the exit, and **Backpressure** is what should have prevented the queue from forming.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: "if you only ship one of these, ship the first — it is three lines and it removes most of the risk"
+  groups:
+    - group: "Jittered TTL"
+      items:
+        - lang: csharp
+          code: |
+            static TimeSpan Jittered(TimeSpan baseTtl, double fraction = 0.10)
+            {
+                var delta = baseTtl.TotalSeconds * fraction;
+                var offset = Random.Shared.NextDouble() * 2 * delta - delta;
+                return TimeSpan.FromSeconds(baseTtl.TotalSeconds + offset);
+            }
+
+            await cache.SetStringAsync(key, json, new DistributedCacheEntryOptions
+            {
+                AbsoluteExpirationRelativeToNow = Jittered(TimeSpan.FromMinutes(5))
+            });
+          what: "Spread a batch of keys over a 60-second window instead of one tick."
+        - lang: python
+          code: |
+            import random
+
+            def jittered(base_seconds: int, fraction: float = 0.10) -> int:
+                delta = base_seconds * fraction
+                return int(base_seconds + random.uniform(-delta, delta))
+
+            await r.set(key, payload, ex=jittered(300))
+          what: "The same, with redis-py."
+    - group: "Coalescing (in-process)"
+      items:
+        - lang: csharp
+          code: |
+            // .NET 9+: HybridCache dedupes concurrent callers of the same key for you.
+            builder.Services.AddHybridCache();
+
+            var feed = await hybridCache.GetOrCreateAsync(
+                $"home:feed:{tenantId}",
+                async ct => await _db.BuildFeedAsync(tenantId, ct),
+                new HybridCacheEntryOptions
+                {
+                    Expiration = TimeSpan.FromMinutes(5),       // distributed (L2)
+                    LocalCacheExpiration = TimeSpan.FromSeconds(30) // in-process (L1)
+                });
+          what: "Stampede protection with no bespoke code: concurrent misses share one factory call."
+        - lang: csharp
+          code: |
+            // By hand, when you are not on HybridCache.
+            private readonly ConcurrentDictionary<string, Lazy<Task<Feed>>> _inFlight = new();
+
+            public Task<Feed> GetAsync(string key)
+            {
+                var lazy = _inFlight.GetOrAdd(key, _ => new Lazy<Task<Feed>>(
+                    () => LoadAndCacheAsync(key),            // note: no caller CancellationToken
+                    LazyThreadSafetyMode.ExecutionAndPublication));
+
+                return Await(key, lazy);
+
+                async Task<Feed> Await(string k, Lazy<Task<Feed>> l)
+                {
+                    try { return await l.Value; }
+                    finally { _inFlight.TryRemove(k, out _); }  // never cache a failure
+                }
+            }
+          what: "The whole of single-flight: a map of in-flight tasks, cleaned up unconditionally."
+        - lang: python
+          code: |
+            import asyncio
+
+            _in_flight: dict[str, asyncio.Task] = {}
+
+            async def get(key: str) -> dict:
+                task = _in_flight.get(key)
+                if task is None:
+                    task = asyncio.create_task(load_and_cache(key))
+                    _in_flight[key] = task
+                    task.add_done_callback(lambda _: _in_flight.pop(key, None))
+                return await asyncio.shield(task)   # one caller cancelling must not kill the load
+          what: "asyncio equivalent — note the shield, which is this idiom's cancellation trap."
+    - group: "Lease (cross-process)"
+      items:
+        - lang: csharp
+          code: |
+            var token = Guid.NewGuid().ToString("N");
+            var gotLease = await db.StringSetAsync($"lease:{key}", token,
+                               TimeSpan.FromSeconds(10), When.NotExists);
+
+            if (!gotLease)
+                return stale ?? await WaitBriefly(key, TimeSpan.FromMilliseconds(100));
+
+            try   { value = await RebuildAsync(key); await WriteAsync(key, value); }
+            finally { await ReleaseAsync(db, key, token); }
+          what: "SET NX EX elects one rebuilder; the TTL is what survives the holder crashing."
+        - lang: lua
+          code: |
+            -- release.lua: only delete the lease if we still hold it
+            if redis.call("GET", KEYS[1]) == ARGV[1] then
+              return redis.call("DEL", KEYS[1])
+            end
+            return 0
+          what: "Compare-and-delete, so an expired holder cannot free someone else's lease."
+        - lang: python
+          code: |
+            token = uuid.uuid4().hex
+            if await r.set(f"lease:{key}", token, nx=True, ex=10):
+                try:
+                    value = await rebuild(key)
+                    await write(key, value)
+                finally:
+                    await r.eval(RELEASE_LUA, 1, f"lease:{key}", token)
+            else:
+                return stale or await wait_briefly(key, 0.1)
+          what: "The same with redis-py; `redis.asyncio.lock.Lock` wraps this if you prefer."
+    - group: "Serve stale"
+      items:
+        - lang: csharp
+          code: |
+            record Envelope<T>(T Value, DateTimeOffset SoftExpiresAt, TimeSpan BuildDuration);
+
+            var e = await ReadEnvelopeAsync<Feed>(key);
+            if (e is null) return await RebuildBlockingAsync(key);          // hard miss
+
+            if (e.SoftExpiresAt <= DateTimeOffset.UtcNow)
+                _ = Task.Run(() => RefreshUnderLeaseAsync(key));           // fire and forget
+
+            return e.Value;                                                 // always instant
+          what: "Two TTLs in one payload: the refresh never sits on the request path."
+        - lang: markup
+          code: |
+            Cache-Control: public, max-age=60, stale-while-revalidate=300, stale-if-error=86400
+          what: "The same contract at the HTTP layer — honoured by CDNs and by browsers."
+        - lang: bash
+          code: |
+            # nginx: one request refreshes, the rest are served the stale entry
+            proxy_cache_lock on;
+            proxy_cache_lock_timeout 5s;
+            proxy_cache_use_stale updating error timeout http_500 http_502 http_503;
+            proxy_cache_background_update on;
+          what: "Stampede protection at the reverse proxy, with no application change at all."
+    - group: "Measure it"
+      items:
+        - lang: promql
+          code: |
+            # misses per second on the hottest keys — the spike you are looking for
+            sum by (key) (rate(cache_miss_total[1m]))
+
+            # concurrent rebuilds: if this is ever > 1 for a key, coalescing is not working
+            max by (key) (cache_rebuilds_in_flight)
+
+            # staleness actually served, in seconds
+            histogram_quantile(0.99, sum by (le) (rate(cache_age_seconds_bucket[5m])))
+          what: "Three signals: the spike, whether dedup works, and how old your data really is."
+        - lang: bash
+          code: |
+            redis-cli --hotkeys              # needs maxmemory-policy allkeys-lfu
+            redis-cli OBJECT FREQ home:feed  # access frequency for one key
+          what: "Find the keys worth protecting before protecting anything."
+
+prosCons:
+  good:
+    heading: "Why the defences are worth it"
+    items:
+      - "Coalescing removes 95%+ of duplicate origin work for a dictionary and a `finally` block."
+      - "Jitter costs one line and eliminates the entire class of batch-expiry spikes."
+      - "Serving stale takes the rebuild off the request path, so p99 stops depending on origin latency."
+      - "A lease makes the worst case *one* expensive rebuild, which is what lets you cache genuinely costly work."
+      - "Together they convert a cliff into a slope: load degrades with traffic instead of stepping by 1000×."
+      - "All four are observable — in-flight rebuilds and served staleness are single counters."
+  bad:
+    heading: "What they cost"
+    items:
+      - "Serving stale means serving wrong data, deliberately, for a window you must be able to defend."
+      - "A lease adds a round trip to every miss, and a wrong TTL turns a crash into an unbuildable key."
+      - "Blocking the losers of a lease race replaces a database stampede with a latency cliff and a Redis one."
+      - "In-process coalescing hides the problem in testing — one instance looks perfect, forty still send forty queries."
+      - "The two-TTL envelope changes the serialised shape of every cached value: a migration, not a flag."
+      - "None of it fixes an origin that cannot survive a cold cache; it only makes that day less likely."
+
+useCases:
+  - title: Home feed behind a shared Redis
+    body: "A social product serves one `home:feed:<segment>` key to 5,000 req/s per segment; building it is a 400 ms fan-out. Coalescing alone leaves 40 rebuilds per expiry — 16 seconds of origin work. A lease plus a 10-minute stale window takes it to one rebuild that nobody waits for."
+  - title: Feature flags read on every request
+    body: "One key, read by every request in the fleet, rebuilt from a config service. A stampede here does not just slow things down — it blocks every request in the system. Soft TTL of 30 s, stale-if-error for a day, and a background refresher per process: the request path never touches the config service at all."
+  - title: Redis failover at peak
+    body: "The primary fails over and the replica is cold. Every key misses at once. The team had load-tested at a 99% hit ratio, so the origin was provisioned for 1% of traffic. The fix was not caching — it was shedding on the miss path and admitting traffic with a two-minute slow start, so the fleet warms instead of collapsing."
+  - title: Pricing API with an expensive quote
+    body: "Each quote takes 2 s and calls three partners. A lease with a 30-second TTL and a stale window keeps partner calls near one per key per minute. Without it, a 2-second rebuild at 50 req/s means 100 concurrent duplicate calls — enough to trip the partner's own rate limit and turn an internal problem into a contractual one."
+  - title: Public catalogue behind a CDN
+    body: "`stale-while-revalidate=600` on the origin response means the CDN serves the old page instantly and refreshes behind it. Most stampede protection on public content is a cache header, not code — and it also protects against the origin being briefly down, via `stale-if-error`."
+
+when:
+  note: "ask one question: if this key vanished right now, what would the origin see?"
+  good:
+    heading: "Protect the key when…"
+    items:
+      - "Concurrent readers × rebuild time is more than a handful — a 1 s rebuild at 100 req/s is already 100 duplicates."
+      - "The rebuild is expensive: a fan-out, an aggregation, a report, a partner call, a model inference."
+      - "The key is hot — the top 1% of keys by traffic, which is where essentially all stampede risk lives."
+      - "Keys were populated in bulk, by a warm-up, an import or a cold start: jitter them, always."
+      - "The origin cannot serve full traffic at a 0% hit ratio. Then the cache is load-bearing and needs protecting as such."
+  bad:
+    heading: "Do not bother when…"
+    items:
+      - "The key is cheap to rebuild and low-traffic — a few duplicate point lookups are not a problem worth code."
+      - "Every reader must see the newest value. Then do not serve stale; use **Optimistic locking** or read through to the source."
+      - "The real problem is that one key is too hot for the cache itself. That is a **Hot partitions** problem — shard or replicate the key."
+      - "The origin is already failing. A lease will not save it; use **Load shedding** and a **Circuit breaker** first."
+      - "You are using a lock to hide an N+1 or a missing index. Fix the query — **Database performance** is the cheaper page."
+
+gotchas:
+  items:
+    - mistake: "Protecting the cache while leaving the TTLs synchronised."
+      why: "Coalescing fixes concurrent readers of one key. It does nothing about ten thousand different keys expiring in the same tick, which is the more common spike and the easier fix."
+      fix: "Add jitter first — it is one line — then add coalescing. They solve different halves of the problem."
+    - mistake: "Making the losers of the lease race block and poll."
+      why: "You have not absorbed the spike, you have moved it: 5,000 clients polling Redis every 20 ms, all with their request threads parked, until the leader finishes or they time out."
+      fix: "Losers must return something immediately — stale, a default, a degraded response. Block only when there is no stale value, and bound the wait far below the client timeout."
+    - mistake: "A lease TTL shorter than the rebuild it protects."
+      why: "The lease expires mid-rebuild, a second process takes it and starts again, and under load you get a rolling convoy of overlapping rebuilds — the stampede you were preventing, in slow motion."
+      fix: "Set the lease TTL above the rebuild p99, or renew it while the work runs, and alarm when a rebuild outlives its lease."
+    - mistake: "Caching the exception when a load fails."
+      why: "The in-flight entry is shared, so one failed load fails every awaiting caller — and if the entry is not removed, it fails every future caller too, until something evicts it."
+      fix: "Remove the in-flight entry in a `finally`. If you want to damp retries after a failure, do it explicitly with a short negative TTL or a **Circuit breaker**, not by accident."
+    - mistake: "Passing the caller's CancellationToken into the shared load."
+      why: "The first caller navigates away, its token fires, and the task that forty other requests are awaiting is cancelled. They all fail, retry, and start a fresh stampede."
+      fix: "Give the shared work its own token with its own timeout. A caller may stop waiting; it may not stop the work."
+    - mistake: "Load-testing against a warm cache."
+      why: "The number you measure is the cached capacity. The number that decides whether you survive a failover is the uncached one, and you have never measured it."
+      fix: "Run one test with the cache disabled, or flushed mid-run. Whatever it survives is your real floor — write it on the dashboard."
+    - mistake: "No negative caching on a public id lookup."
+      why: "Misses for keys that will never exist are a stampede anyone can trigger from a laptop, and no TTL tuning helps because nothing is ever cached."
+      fix: "Cache the `null` for 30–60 s, validate id format before the lookup, and use a Bloom filter when the key space is large."
+    - mistake: "Treating the cache as optional once it is hot."
+      why: "A 99.98% hit ratio means the origin is provisioned for 0.02% of traffic. The cache stopped being an optimisation some time ago and nobody updated the runbook."
+      fix: "Track origin capacity ÷ uncached demand as a real SLI. Below 1, the cache is a dependency: replicate it, test its failover, and have a shedding plan for the cold start."
+
+alternatives:
+  columns: [ Approach, Stops, Added latency, Staleness, "Key difference vs stampede protection" ]
+  rows:
+    - self: true
+      cells: [ "**Stampede defences**", "Duplicate rebuilds of one key", "0 (stale) to one lease round trip", "Bounded by the grace window", "—" ]
+    - cells: [ "**Rate limiting**", "Too many requests per client", "0", "None", "Caps the input; a stampede comes from legitimate traffic, so it still gets through" ]
+    - cells: [ "**Load shedding**", "Work beyond capacity", "0 for the rejected", "None", "Drops requests rather than deduplicating them — the exit from a stampede, not the prevention" ]
+    - cells: [ "**Circuit breaker**", "Calls to an already-failing origin", "0 when open", "Whatever the fallback returns", "Reacts to failure; coalescing prevents it. Use both" ]
+    - cells: [ "**Refresh-ahead / cron warming**", "Expiry, by never letting it happen", "0", "Up to the refresh period", "Push instead of pull: cost scales with keys, not traffic; useless for a key you cannot enumerate" ]
+    - cells: [ "**Materialised view**", "The expensive query itself", "0", "View refresh lag", "Moves the work into the database on a schedule, so there is no rebuild to stampede on" ]
+  notes:
+    - "**Pick refresh-ahead** if the hot set is small and enumerable — a hundred keys refreshed on a timer never expire, so there is nothing to race."
+    - "**Pick a materialised view** if the expensive part is one SQL query and the data changes on a schedule anyway."
+    - "**Pick load shedding** when you are already on fire: it is the only one of these that reduces load after the loop has started."
+    - "**Pick a circuit breaker** on top of everything else when the origin is a partner you cannot afford to flood."
+
+resources:
+  - url: https://web.archive.org/web/20230101000000/https://www.vldb.org/pvldb/vol8/p886-vattani.pdf
+    title: "Optimal Probabilistic Cache Stampede Prevention (VLDB 2015)"
+    why: "The XFetch paper: the derivation behind probabilistic early expiration, and short enough to read in a sitting."
+  - url: https://learn.microsoft.com/en-us/aspnet/core/performance/caching/hybrid
+    title: "HybridCache in ASP.NET Core"
+    why: "The .NET 9 API that gives you coalescing, two-level caching and tag invalidation without bespoke code."
+  - url: https://pkg.go.dev/golang.org/x/sync/singleflight
+    title: "golang.org/x/sync/singleflight"
+    why: "Forty lines of Go that define the pattern — worth reading even if you never write Go."
+  - url: https://www.usenix.org/conference/hotos21/presentation/bronson
+    title: "Metastable Failures in Distributed Systems (HotOS 2021)"
+    why: "Why a stampede outlives its trigger, and the general shape of failures that do not self-heal."
+  - url: https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_cache_lock
+    title: "nginx proxy_cache_lock and proxy_cache_use_stale"
+    why: "Stampede protection you can turn on in a config file, at the edge, today."

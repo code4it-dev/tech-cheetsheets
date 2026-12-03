@@ -1,0 +1,720 @@
+title: Single-flight
+slug: single-flight
+tagline: One of you goes. The rest of you wait here — and nobody goes twice.
+asof: Dec 2026 · examples are .NET 9+, Python 3.12 asyncio and golang.org/x/sync
+description: "Single-flight cheatsheet: the in-process registry that lets one caller run a load while the others await it — leaders and followers, entry lifetime, forget, error sharing, and the cancellation trap that breaks it in production."
+aliases:
+  - Single-flight
+  - singleflight
+  - single flight
+  - duplicate suppression
+  - in-flight deduplication
+keywords:
+  - singleflight
+  - coalescing
+  - deduplication
+  - concurrency
+  - caching
+  - stampede
+  - golang
+  - asyncio
+  - tasks
+related: [ request-coalescing, cache-stampede, caching-strategies ]
+category: "Reliability & resilience"
+
+overview:
+  - "Single-flight is the in-process implementation of request coalescing: a map from key to the operation currently running for it, so that *N* concurrent callers asking the same question produce one call and *N* answers. It is forty lines of code, and it removes most duplicate work in a read-heavy service."
+  - "The name comes from Go's `golang.org/x/sync/singleflight`, whose API — `Do(key, fn)` returning `(value, err, shared)` — is the clearest statement of the contract anyone has written. Equivalents exist everywhere: `Lazy<Task<T>>` in a `ConcurrentDictionary` in .NET (and `HybridCache`, which does it for you), an `asyncio.Task` map in Python, `AsyncCache` in Caffeine on the JVM."
+  - "The implementation is trivial and the *lifetime* rules are where production bugs live. An entry must be created atomically, shared by reference, and removed unconditionally when the call finishes — because a registry that keeps results is an unbounded cache with no TTL, no eviction and the ability to cache a failure forever."
+  - "Two properties follow from the design and surprise people. It collapses **concurrency, not repetition**: a caller arriving one millisecond after the flight completes starts a new one, because this is not a cache. And it shares **failures as well as successes**: one error fails every waiter at once, which is correct but needs a deliberate answer about retries."
+
+architecture:
+  svg: single-flight/architecture.svg
+  alt: The four states of a flight — absent, in flight, completed and removed — and the contrast with a cache, which keeps the value instead
+  caption: The cache spans time; the flight spans concurrency. Keep them separate and in series.
+
+howItWorks:
+  - md: The first animation is the happy path, with the clock visible — because the clock is what decides how much a flight saves. The second is the bug that gets written every time this pattern is implemented by hand.
+  - note: "the registry is not a cache; if an entry outlives the call, you wrote a cache by accident"
+  - anim:
+      id: anim-flight
+      title: One flight, five callers
+      svg: single-flight/anim-flight.svg
+      alt: Animated single flight with a leader, three followers that attach at different times, and a fifth caller arriving after completion
+      steps:
+        - say: "Five callers want `user:42`. The registry is empty, the upstream is idle, and the load takes 80 ms — slow enough that concurrent callers will genuinely overlap, which is the precondition for any of this to be worth doing."
+          hl: [ s-map ]
+        - say: "`c1` arrives first. It finds no entry, so it **creates one atomically** and becomes the leader: it is the caller that will actually do the work. The insert and the check must be one operation — `GetOrAdd`, `computeIfAbsent`, `setdefault` — or two callers both think they are first."
+          show: [ s-entry, s-entry-k, s-entry-n, s-entry-s ]
+          hide: [ s-map-empty ]
+          hl: [ s-c1 ]
+          unhl: [ s-map ]
+          text:
+            s-c1t: c1 — LEADER
+            s-ostate: query running
+            s-ocalls: "calls: 1"
+            s-caption: c1 creates the entry and starts the load. Everyone else is about to arrive.
+          fill:
+            s-c1: "#e3eedc"
+        - say: "`c2` and `c3` arrive within half a millisecond. They find the entry and **attach** — no lock contention, no second call, just an await on the same object. This is the step that does all the work in the pattern."
+          hl: [ s-c2, s-c3 ]
+          unhl: [ s-c1 ]
+          fill:
+            s-c2: "#e8ece2"
+            s-c3: "#e8ece2"
+          text:
+            s-c2t: c2 — follower
+            s-c3t: c3 — follower
+            s-entry-n: "leader: c1 · waiters: 2"
+            s-clock: t = 0.4 ms
+            s-dupesn: "2"
+        - say: "`c4` arrives at 40 ms — half-way through the call — and still attaches. The joining window is the **whole duration of the call**, not some configured interval, which is why slow upstreams coalesce best."
+          hl: [ s-c4 ]
+          unhl: [ s-c2, s-c3 ]
+          text:
+            s-c4t: c4 — follower
+            s-entry-n: "leader: c1 · waiters: 3"
+            s-clock: t = 40 ms
+            s-dupesn: "3"
+            s-caption: The window is the call itself. Nothing was configured to make this happen.
+        - say: "At 80 ms the call returns. The result is broadcast to all four: the leader gets `shared = false`, the three followers `shared = true`. Go returns that flag explicitly, and it is worth exposing in any implementation — it is your duplicate-suppression metric."
+          hl: [ s-origin ]
+          unhl: [ s-c4 ]
+          text:
+            s-entry-s: completed — broadcasting
+            s-ostate: returned
+            s-clock: t = 80 ms
+            s-served: "served: 4"
+            s-shared: "shared: 3"
+        - say: "Now the critical step: the entry is **removed**, in a `finally`, whatever the outcome was. The registry is back to empty. Skip this and you have an unbounded map that caches values nobody will ever invalidate — and caches failures permanently."
+          hide: [ s-entry, s-entry-k, s-entry-n, s-entry-s ]
+          show: [ s-map-empty ]
+          hl: [ s-map ]
+          unhl: [ s-origin ]
+          text:
+            s-caption: Removed in a `finally`. A flight that outlives its call is a cache in disguise.
+        - say: "`c5` arrives at 81 ms — one millisecond after the result existed — and starts a **brand-new flight** with a second upstream call. Single-flight collapses concurrency, not repetition. If you want that second call avoided too, that is a cache's job, and it belongs in front of this."
+          hl: [ s-c5 ]
+          unhl: [ s-map ]
+          fill:
+            s-c5: "#fbf3c4"
+          text:
+            s-c5t: c5 — new LEADER
+            s-ocalls: "calls: 2"
+            s-served: "served: 5"
+            s-clock: t = 81 ms
+        - say: "Final tally: five callers, two upstream calls, three suppressed. Had `c5` arrived a millisecond earlier it would have been four and one — which tells you the whole trade. Put a cache in front and the flight only ever protects the miss path."
+          show: [ s-score, s-note ]
+          unhl: [ s-c5 ]
+  - anim:
+      id: anim-trap
+      title: The cancellation trap
+      svg: single-flight/anim-trap.svg
+      alt: Animated cancellation trap where the leader disconnecting fails every follower, then the corrected version
+      steps:
+        - say: "Forty requests, one shared load — exactly the situation single-flight is for. The detail to watch is in the middle box: the shared task was created with **c1's cancellation token**, because that is what the leader had to hand."
+          hl: [ t-task ]
+        - say: "At 30 ms, c1's user hits Escape and the connection drops. ASP.NET Core fires `HttpContext.RequestAborted`; in Python the task is cancelled; in Go the request context is done. This is normal, everyday behaviour — not a failure."
+          hl: [ t-leader ]
+          unhl: [ t-task ]
+          text:
+            t-leader-s: client disconnected
+            t-leader-tok: "token: CANCELLED"
+            t-leader-sub: perfectly ordinary
+          fill:
+            t-leader: "#f9e3df"
+        - say: "The token the shared task was given has just fired, so the shared task is cancelled and the upstream query is aborted — 30 ms of work thrown away, and more importantly, work that **thirty-nine other requests were waiting on**."
+          hl: [ t-task ]
+          unhl: [ t-leader ]
+          fill:
+            t-task: "#f9e3df"
+          text:
+            t-task-s: cancelled at 30 ms
+            t-task-tok: "token: fired"
+            t-up-s: query aborted
+        - say: "All forty callers get a cancellation exception. Thirty-nine of them are still connected, still waiting, and have done nothing wrong — they are failed by a stranger's browser tab."
+          hl: [ t-follow ]
+          unhl: [ t-task ]
+          fill:
+            t-follow: "#f9e3df"
+          text:
+            t-follow-s: all 39 fail
+            t-follow-sub: TaskCanceledException
+            t-caption: One disconnect, forty failures. This only happens under concurrency.
+        - say: "And then they retry. Forty retries, no entry in the registry any more, so forty new flights — the exact stampede the pattern was added to prevent, now triggered by a user navigating away."
+          show: [ t-outcome ]
+          text:
+            t-outcome-t: 40 retries → 40 new flights → the stampede you were preventing
+            t-up-c: "calls: 40"
+            t-up-s: 40 concurrent queries
+          hl: [ t-up ]
+          unhl: [ t-follow ]
+        - say: "The fix is one idea: **the shared work owns its own lifetime**. Give it a fresh token with its own timeout, and let each caller abandon the *wait* independently — `WaitAsync(callerToken)` in .NET, `asyncio.shield` in Python, a detached context in Go."
+          unhl: [ t-up ]
+          fill:
+            t-task: "#e3eedc"
+            t-leader: "#e3eedc"
+            t-follow: "#e8ece2"
+          text:
+            t-task-tok: "token: its own, 5 s"
+            t-task-s: running — 30 ms of 80
+            t-up-s: query running
+            t-up-c: "calls: 1"
+            t-follow-s: awaiting the same task
+            t-follow-sub: all still connected
+            t-outcome-t: shared work gets its own token · callers await with theirs
+            t-caption: Replay with the fix. c1 disconnects again at 30 ms.
+        - say: "c1 leaves; the shared task keeps running; at 80 ms it completes and the thirty-nine survivors are served from it. The leader's departure costs nothing, because leadership was only ever about *who started the work*."
+          hl: [ t-follow ]
+          text:
+            t-leader-s: gone at 30 ms
+            t-leader-tok: "token: cancelled"
+            t-follow-s: 39 served at 80 ms
+            t-task-s: completed
+            t-up-s: returned
+            t-outcome-t: 1 call · 1 caller lost · 39 served — which is the correct outcome
+          fill:
+            t-leader: "#fbfcf8"
+        - say: "One more rule from the same family: remove the entry in a `finally`, **including on failure**. A faulted task left in the registry is a failure cached forever, and Go's `Forget(key)` exists precisely so you can evict one when the API has no `finally` to lean on."
+          show: [ t-note ]
+          unhl: [ t-follow ]
+          text:
+            t-caption: Own the lifetime of the work; never keep the entry past the call.
+
+concepts:
+  - term: Flight
+    short: One in-progress execution of a load for a given key, plus every caller currently awaiting it.
+    see: [ Leader and followers, Entry lifetime, Request coalescing ]
+    detail: |
+      A flight exists from the moment the first caller finds no entry until the moment the result is broadcast and the entry is removed. During that span every arriving caller for the same key joins rather than starts.
+
+      The precise shape matters because it tells you what single-flight can and cannot do:
+
+      - It is **per key**. Different keys fly independently; there is no global lock, so unrelated work never contends.
+      - It is **per process**. Forty pods run forty flights for the same key. Crossing that boundary needs a shared store — see **Cache locks & leases**.
+      - It is **bounded by the call**, not by a timer. You do not configure a window; the window is however long the upstream takes.
+
+      The expected number of callers in one flight is `arrival rate × call duration`. At 500 req/s and 80 ms that is 40 — so a well-placed flight removes 39 of every 40 calls. At 500 req/s and 1 ms it is 0.5, and the pattern earns nothing.
+
+      #### How it relates
+      - **Leader and followers** describes the roles inside a flight; **Entry lifetime** is the rule that ends it.
+
+  - term: Leader and followers
+    short: The first caller runs the work; every later caller awaits its result. Leadership confers no privileges and carries no ownership.
+    see: [ Flight, Cancellation ownership, Shared result ]
+    detail: |
+      The leader is simply whoever lost the race to find an existing entry. That is the only difference between it and the followers, and keeping it that way is what makes the pattern safe.
+
+      The mistake is to treat the leader as the owner of the work — to pass its cancellation token, its deadline, its request scope, its `DbContext` into the shared call. Then the work inherits the lifetime of one arbitrary request, and when that request goes away, so does everyone's answer.
+
+      Three things the shared work must **not** take from the leader:
+
+      | Taken from the leader | What breaks |
+      | --- | --- |
+      | `CancellationToken` | Leader disconnects, all followers fail |
+      | Request-scoped services (`DbContext`, unit of work) | Disposed mid-flight; `ObjectDisposedException` for everyone |
+      | Response-shaping state (locale, role) | The follower gets the leader's variant |
+
+      The leader should be measurable, though. Emit leader and follower latency separately: followers' latency includes the part of the call that elapsed before they arrived, so a big gap between the two tells you the flight is longer than it should be.
+
+      #### How it relates
+      - Taking the leader's token is the **Cancellation ownership** bug; the flag that distinguishes the roles is the **Shared result**.
+
+  - term: Entry lifetime
+    short: An entry exists while the call runs and not one moment longer. Removal happens in a `finally`, on success and on failure alike.
+    see: [ Flight, Poisoned flight, Caching strategies ]
+    detail: |
+      This is the rule people break, and the consequences scale badly.
+
+      - **Kept on success** → the registry is now a cache: unbounded, no TTL, no eviction, never invalidated. It will hold stale values until the process restarts, and it will grow until it does not.
+      - **Kept on failure** → every future caller inherits one bad moment forever. A single DNS blip can render a key permanently unresolvable until a deploy.
+      - **Removed too early** (before the broadcast) → a caller can arrive after removal but before completion and start a duplicate flight. Harmless but it quietly halves your suppression rate.
+
+      ```csharp
+      try     { return await shared; }
+      finally { _inFlight.TryRemove(key, out _); }
+      ```
+
+      If you want results to survive the call — and usually you do — put a real cache in front of the flight, with a TTL, an eviction policy and an invalidation story. The two compose cleanly: check the cache, miss, single-flight the load, write the cache, return.
+
+      #### How it relates
+      - Breaking it produces a **Poisoned flight**; what you actually wanted is on **Caching strategies**.
+
+  - term: Shared result
+    short: The flag that tells a caller whether it did the work or joined someone else's. The honest name for your duplicate-suppression metric.
+    see: [ Leader and followers, Suppression ratio ]
+    detail: |
+      Go's API returns it explicitly:
+
+      ```go
+      v, err, shared := g.Do("user:42", func() (any, error) { return load(42) })
+      // shared == true  -> this result was computed for somebody else too
+      ```
+
+      It is worth reproducing in any implementation, for three reasons.
+
+      **Measurement.** `shared / total` is the suppression ratio, and it is the only number that says whether the pattern is doing anything. If it sits near zero, remove the code.
+
+      **Semantics.** A shared result was produced for a request that is not yours. It was computed with the leader's timing, which matters when the value is timestamped or contains a `generatedAt` the caller will show to a user.
+
+      **Safety review.** If `shared` is true, the result crossed a caller boundary. That is the moment to ask whether the key really captured everything that varies the response — tenant, role, locale. Logging `shared` with the key makes that auditable.
+
+      #### How it relates
+      - It distinguishes **Leader and followers**, and aggregated it becomes the **Suppression ratio**.
+
+  - term: Cancellation ownership
+    short: The shared work must have its own cancellation and its own deadline; callers may stop waiting without stopping it.
+    see: [ Leader and followers, Latency coupling, Flight ]
+    detail: |
+      Two separate lifetimes are at play, and conflating them is the single most common single-flight bug:
+
+      1. **The work's lifetime** — how long the load may run before it is abandoned. Owned by the flight. One timeout, chosen from the upstream's p99.
+      2. **The caller's lifetime** — how long *this* request is prepared to wait. Owned by the caller. Different per caller, and it may end early.
+
+      ```csharp
+      // the work: its own token, its own timeout
+      using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+      var shared = _inFlight.GetOrAdd(key, k => Load(k, cts.Token));
+
+      // the caller: may give up without touching the work
+      return await shared.WaitAsync(callerToken);
+      ```
+
+      ```python
+      task = self._in_flight.get(key) or self._start(key)   # task owns its own timeout
+      return await asyncio.shield(task)                     # my cancellation stops only my wait
+      ```
+
+      In Go, derive the flight's context from `context.Background()` with a timeout, never from the incoming request's context.
+
+      One nuance: if *every* caller leaves, nobody is waiting on the result. That is fine when the result goes into a cache — the work still pays for itself.
+
+      #### How it relates
+      - It is the correct arrangement of **Leader and followers**, and it bounds **Latency coupling**.
+
+  - term: Poisoned flight
+    short: A faulted or stale entry left in the registry, so every subsequent caller inherits a failure that already ended.
+    see: [ Entry lifetime, Error sharing, Forget ]
+    detail: |
+      Three ways to poison a registry, in descending order of frequency:
+
+      - **A faulted task left behind.** Every later caller awaits it and gets the same exception, instantly, forever. Instant failure with no upstream call is a distinctive signature — zero latency, 100% error rate, and an upstream that looks perfectly healthy.
+      - **A completed task left behind.** Now you are serving a cached value with no TTL. It is not an error, so nothing alarms; it just gets older.
+      - **A hung task left behind.** The worst: new callers keep attaching to a call that will never finish, so the waiter count climbs without bound and threads or tasks accumulate. A timeout on the shared work is what prevents this.
+
+      Defences: remove in a `finally`; put a timeout on the shared work; and expose an escape hatch (`Forget`) for the cases where the result is discovered to be bad after the fact.
+
+      #### How it relates
+      - It is the failure of **Entry lifetime**; **Forget** is the manual cure.
+
+  - term: Forget
+    short: Explicitly dropping a key's entry so the next caller starts a fresh flight instead of joining or inheriting the current one.
+    see: [ Poisoned flight, Entry lifetime ]
+    detail: |
+      `singleflight.Group.Forget(key)` exists because sometimes you learn mid-flight that the in-progress result will be wrong: the underlying data changed, a config reload happened, the leader is known to be stuck.
+
+      Typical uses:
+
+      - **On invalidation.** A write to `user:42` arrives while a read flight for it is running. Forgetting the key means the next reader starts a fresh load rather than attaching to one that began before the write.
+      - **After a known-bad result.** The load succeeded but returned something the caller can tell is invalid.
+      - **Breaking a hang** when the API gives you no `finally` hook, for instance in a library that owns the flight.
+
+      It does **not** cancel the running call; it only detaches the key, so the in-flight work completes and serves whoever is already attached. That is deliberate — cancelling would reintroduce the cancellation trap.
+
+      In a hand-rolled .NET or Python implementation, forget is just `TryRemove` / `pop` on the registry, and it is worth exposing on the same object as the loader so invalidation code can reach it.
+
+      #### How it relates
+      - It is the cure for a **Poisoned flight** and an escape from strict **Entry lifetime**.
+
+  - term: Error sharing
+    short: One failure fails every waiter in the flight — correct in principle, and an amplifier if they all retry.
+    see: [ Poisoned flight, Retry amplification, Circuit breaker ]
+    detail: |
+      All *N* callers get the same exception, because they were all going to make the same call and get the same error. The problem is never the sharing; it is what happens in the next millisecond.
+
+      Decide three things explicitly:
+
+      - **Do the followers retry?** If all forty retry at once you have turned one failure into forty calls. Retry in one place — behind the flight, so the retries are themselves coalesced — or let callers fail and rely on their own backoff.
+      - **Is the error shareable?** A 500 or a timeout is about the upstream, so sharing it is fine. A 403 is about the *caller*, which means your key was wrong: authorisation should not have been inside the shared call at all.
+      - **Does a failure deserve a short negative cache?** Sometimes, but do it deliberately with a TTL — never by leaving a faulted entry in the registry.
+
+      ```csharp
+      // retry inside the flight, so N callers share the retries too
+      var shared = _inFlight.GetOrAdd(key, k =>
+          _retryPipeline.ExecuteAsync(ct => Load(k, ct), cts.Token).AsTask());
+      ```
+
+      #### How it relates
+      - Left unmanaged it becomes **Retry amplification**; a **Circuit breaker** is the usual damper.
+
+  - term: Retry amplification
+    short: N shared failures turning into N retries, which is the stampede the flight was supposed to prevent.
+    see: [ Error sharing, Cache stampede, Circuit breaker ]
+    detail: |
+      Single-flight concentrates failure as efficiently as it concentrates success. Forty waiters, one error, forty simultaneous retries — and because the registry entry has just been removed, each retry becomes its own flight.
+
+      The shape is identical to a **Cache stampede**, with the same metastable risk: the retries slow the upstream, the slower upstream fails more, and more retries arrive.
+
+      | Arrangement | Calls after one failure |
+      | --- | --- |
+      | Retry in each caller, no jitter | N, simultaneously |
+      | Retry in each caller, with backoff and jitter | N, spread over the backoff window |
+      | Retry inside the flight | 1 retry, shared by all N |
+      | Circuit breaker around the loader | 0 until the probe |
+
+      Retrying *inside* the flight is usually the right answer: the retry is itself shared, so one upstream call is attempted at a time and all N callers ride along.
+
+      #### How it relates
+      - It is **Error sharing** without a plan, and it recreates a **Cache stampede**.
+
+  - term: Atomic insertion
+    short: Finding and creating the entry must be one indivisible step, or two callers both believe they are the leader.
+    see: [ Flight, Double-start ]
+    detail: |
+      A check-then-insert has a window:
+
+      ```csharp
+      if (!_inFlight.TryGetValue(key, out var t))     // caller A and caller B both get here
+          _inFlight[key] = t = Load(key);             // both start a load; one entry is orphaned
+      ```
+
+      The orphaned task is never removed by anyone and never awaited, so it fails silently and leaks.
+
+      Use the primitive your platform provides:
+
+      | Platform | Atomic primitive |
+      | --- | --- |
+      | .NET | `ConcurrentDictionary.GetOrAdd` with `Lazy<Task<T>>` |
+      | Python asyncio | single-threaded loop: `dict.get` then create, with no `await` in between |
+      | Java | `ConcurrentHashMap.computeIfAbsent` |
+      | Go | `sync.Mutex` around the map, as `singleflight` itself does |
+
+      The `Lazy` in the .NET row is not decoration. `GetOrAdd` may invoke its factory more than once under contention, and without `Lazy` that means two loads started. `LazyThreadSafetyMode.ExecutionAndPublication` guarantees exactly one.
+
+      In Python the loop's single thread gives you atomicity for free — as long as there is no `await` between the lookup and the insert. Add one and the bug is back.
+
+      #### How it relates
+      - Getting it wrong is **Double-start**; getting it right is the precondition for a **Flight**.
+
+  - term: Double-start
+    short: Two leaders for one key — from a non-atomic insert, a `GetOrAdd` factory invoked twice, or a key that is not stable.
+    see: [ Atomic insertion, Deduplication key ]
+    detail: |
+      Symptoms are mild and therefore easy to miss: the suppression ratio is lower than it should be, and upstream call counts are a small multiple of what you predicted. Nothing fails.
+
+      Causes, in the order worth checking:
+
+      - **Non-atomic insert.** See **Atomic insertion**.
+      - **`GetOrAdd` without `Lazy`.** The factory can run twice under contention; only one result is stored, but both calls have already started.
+      - **An unstable key.** A key built from a dictionary's iteration order, a `DateTime.Now`, a serialised object with non-deterministic field order, or a record that does not implement value equality. Each caller computes a different string for the same logical request, so nothing ever matches.
+      - **An instance per request.** The registry lives in a scoped service rather than a singleton, so each request has its own empty map. This is a one-word DI mistake and it disables the pattern completely.
+
+      Catch all four with one assertion in test: fire 100 concurrent calls at the same key, and assert the loader ran exactly once.
+
+      #### How it relates
+      - It is the failure of **Atomic insertion**, and an unstable **Deduplication key** causes the same symptom.
+
+  - term: Suppression ratio
+    short: Callers served per upstream call. The one number that says whether a flight is earning its place.
+    see: [ Shared result, Flight, Percentiles ]
+    detail: |
+      ```
+      suppression ratio = callers served / upstream calls made
+      ```
+
+      A ratio of 1.0 means every caller made its own call and the registry is pure overhead. A ratio of 40 means thirty-nine out of forty calls never happened.
+
+      #### Common values
+      | Workload | Typical ratio | Reading |
+      | --- | --- | --- |
+      | Fast point lookups, low traffic | 1.0–1.2 | Remove the flight |
+      | Cached reads, miss path only | 5–50 | Working as intended |
+      | Hot key during a refresh | 100–5,000 | The flight is holding the system up |
+      | Any key, during an upstream slowdown | rises sharply | Expected — duration grew |
+
+      Two companion signals are worth the same dashboard: **registry size**, which should oscillate near zero and never trend upward (a leak), and **follower latency vs leader latency**, which shows how much of the call followers inherit. A follower p99 far above the leader's means the flight is running longer than the upstream's own p99, usually because of a missing timeout.
+
+      #### How it relates
+      - It is the aggregate of the **Shared result** flag, read alongside **Percentiles** for the tail.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: "test it with 100 concurrent callers and an assertion that the loader ran once — that one test catches every bug on this page"
+  groups:
+    - group: "C# — the whole pattern"
+      items:
+        - lang: csharp
+          code: |
+            public sealed class SingleFlight<TKey, TValue> where TKey : notnull
+            {
+                private readonly ConcurrentDictionary<TKey, Lazy<Task<TValue>>> _inFlight = new();
+                private readonly TimeSpan _workTimeout;
+
+                public SingleFlight(TimeSpan? workTimeout = null)
+                    => _workTimeout = workTimeout ?? TimeSpan.FromSeconds(5);
+
+                public async Task<(TValue Value, bool Shared)> DoAsync(
+                    TKey key,
+                    Func<TKey, CancellationToken, Task<TValue>> loader,
+                    CancellationToken callerToken = default)
+                {
+                    var created = false;
+                    var lazy = _inFlight.GetOrAdd(key, k => new Lazy<Task<TValue>>(() =>
+                    {
+                        created = true;                               // this caller is the leader
+                        return RunAsync(k, loader);
+                    }, LazyThreadSafetyMode.ExecutionAndPublication));
+
+                    // the caller may stop waiting; it may not stop the work
+                    var value = await lazy.Value.WaitAsync(callerToken);
+                    return (value, !created);
+                }
+
+                private async Task<TValue> RunAsync(
+                    TKey key, Func<TKey, CancellationToken, Task<TValue>> loader)
+                {
+                    using var cts = new CancellationTokenSource(_workTimeout);
+                    try     { return await loader(key, cts.Token); }
+                    finally { _inFlight.TryRemove(key, out _); }     // success AND failure
+                }
+
+                public void Forget(TKey key) => _inFlight.TryRemove(key, out _);
+            }
+          what: "Atomic insert, own timeout, caller-independent wait, unconditional removal, Forget."
+        - lang: csharp
+          code: |
+            // Register it as a SINGLETON. A scoped registry is an empty registry.
+            builder.Services.AddSingleton<SingleFlight<string, Feed>>();
+
+            var (feed, shared) = await flight.DoAsync(
+                $"feed:{tenantId}",
+                (k, ct) => _repo.BuildFeedAsync(tenantId, ct),
+                HttpContext.RequestAborted);
+
+            _metrics.Add(shared ? "suppressed" : "loaded");
+          what: "The lifetime mistake that silently disables the whole pattern, and the metric that would reveal it."
+        - lang: csharp
+          code: |
+            // .NET 9+: HybridCache already does flight + cache, in series, for you.
+            builder.Services.AddHybridCache();
+
+            var feed = await cache.GetOrCreateAsync(
+                $"feed:{tenantId}",
+                async ct => await _repo.BuildFeedAsync(tenantId, ct),
+                new HybridCacheEntryOptions { Expiration = TimeSpan.FromMinutes(5) });
+          what: "Prefer this unless you need a flight without a cache behind it."
+    - group: "Python"
+      items:
+        - lang: python
+          code: |
+            import asyncio
+
+            class SingleFlight:
+                def __init__(self, work_timeout: float = 5.0) -> None:
+                    self._in_flight: dict[str, asyncio.Task] = {}
+                    self._timeout = work_timeout
+
+                async def do(self, key: str, loader) -> tuple[object, bool]:
+                    task = self._in_flight.get(key)
+                    shared = task is not None
+                    if task is None:
+                        # no await between get and insert -> atomic on a single-threaded loop
+                        task = asyncio.create_task(
+                            asyncio.wait_for(loader(key), timeout=self._timeout))
+                        self._in_flight[key] = task
+                        task.add_done_callback(lambda _: self._in_flight.pop(key, None))
+
+                    return await asyncio.shield(task), shared   # shield: my cancel, my wait only
+
+                def forget(self, key: str) -> None:
+                    self._in_flight.pop(key, None)
+          what: "The asyncio version. `shield` and the done-callback are the two load-bearing lines."
+        - lang: python
+          code: |
+            # Threaded code needs a real lock around the map.
+            import threading
+            from concurrent.futures import Future
+
+            _lock, _in_flight = threading.Lock(), {}
+
+            def do(key, loader):
+                with _lock:
+                    fut = _in_flight.get(key)
+                    leader = fut is None
+                    if leader:
+                        fut = _in_flight[key] = Future()
+                if not leader:
+                    return fut.result(), True
+                try:
+                    value = loader(key)
+                    fut.set_result(value)
+                    return value, False
+                except BaseException as e:
+                    fut.set_exception(e)
+                    raise
+                finally:
+                    with _lock:
+                        _in_flight.pop(key, None)
+          what: "Without an event loop the atomicity has to be explicit."
+    - group: "Go — where the pattern is named"
+      items:
+        - lang: markup
+          code: |
+            v, err, shared := g.Do("user:42", func() (any, error) {
+                return loadUser(context.Background(), 42)   // NOT the request context
+            })
+
+            ch := g.DoChan("user:42", loadFn)               // select on it, with your own deadline
+            select {
+            case r := <-ch:
+                return r.Val, r.Err
+            case <-ctx.Done():                              // I stop waiting; the flight continues
+                return nil, ctx.Err()
+            }
+
+            g.Forget("user:42")                             // next caller starts fresh
+          what: "Go's singleflight: `Do`, `DoChan` for your own deadline, `Forget` to drop a key. Shown because this API is where the vocabulary comes from."
+    - group: "Prove it works"
+      items:
+        - lang: csharp
+          code: |
+            [Fact]
+            public async Task Concurrent_callers_cause_exactly_one_load()
+            {
+                var calls = 0;
+                var flight = new SingleFlight<string, int>();
+
+                async Task<int> Loader(string _, CancellationToken ct)
+                {
+                    Interlocked.Increment(ref calls);
+                    await Task.Delay(50, ct);
+                    return 42;
+                }
+
+                var results = await Task.WhenAll(Enumerable.Range(0, 100)
+                    .Select(_ => flight.DoAsync("k", Loader)));
+
+                Assert.Equal(1, calls);                                  // atomicity
+                Assert.Equal(99, results.Count(r => r.Shared));          // broadcast
+            }
+          what: "Double-start, non-atomic insert and a scoped registry all fail this test."
+        - lang: promql
+          code: |
+            # suppression ratio — if this is ~1, delete the code
+            sum(rate(flight_callers_total[5m])) / sum(rate(flight_loads_total[5m]))
+
+            # registry size must oscillate near zero; a trend upward is a leak
+            max(flight_inflight_entries)
+
+            # followers inherit the leader's remaining latency — watch the gap
+            histogram_quantile(0.99, sum by (le, role) (rate(flight_wait_seconds_bucket[5m])))
+          what: "The win, the leak and the tail cost."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - "Forty lines, no infrastructure, no network hop, no new failure domain."
+      - "Per key, so unrelated work never contends — unlike a global lock."
+      - "The joining window is the call itself: slow upstreams, which need it most, coalesce best."
+      - "Helps more as things get worse, because a slower upstream means a longer flight and more joiners."
+      - "Composes cleanly in front of a cache — the cache handles repetition, the flight handles concurrency."
+      - "Measurable in one ratio, and provable in one test with a hundred concurrent callers."
+  bad:
+    heading: Cons
+    items:
+      - "Stops at the process boundary: forty pods still make forty calls."
+      - "Followers inherit the leader's latency, including the part that elapsed before they arrived."
+      - "One failure fails every waiter, and their retries can recreate the stampede."
+      - "Cancellation is wrong by default in both .NET and asyncio, and only breaks under concurrency."
+      - "A kept entry silently becomes an unbounded cache with no TTL — including cached failures."
+      - "Earns nothing when calls are fast and rarely overlap, which is most endpoints."
+
+useCases:
+  - title: The miss path of a read cache
+    body: "A cache hit is 0.3 ms; a miss rebuilds in 80 ms. Without a flight, every request arriving during those 80 ms rebuilds too. With one, the first rebuilds and the rest attach — the cache handles repetition over time, the flight handles the burst of concurrency around each miss."
+  - title: Token and JWKS refresh
+    body: "Every outbound call needs a valid access token. When it expires, every in-flight request tries to refresh at once — and some identity providers rate-limit or invalidate the previous token on refresh, so a stampede here causes correctness bugs, not just load. One flight per token key makes the refresh singular."
+  - title: Config and feature-flag reload
+    body: "A watcher fires on change and every request handler reloads the same document. A flight keyed by config version turns N reloads into one, and `Forget` on the next change notification means the following reader starts a fresh load rather than joining a stale one."
+  - title: Expensive model or partner call
+    body: "An LLM call or a credit check takes two seconds and is billed per call. At 50 req/s that is 100 concurrent duplicates for one key. A flight makes it one, which shows up on the invoice as well as on the latency graph."
+  - title: Lazy initialisation of a heavy singleton
+    body: "A connection pool, a compiled rules engine, a loaded model. `Lazy<T>` with `ExecutionAndPublication` is single-flight for exactly one key, and it is the same pattern: one initialisation, every caller awaiting it."
+
+when:
+  note: "rate × duration for one key — if that number is under 2, you are writing code for nothing"
+  good:
+    heading: "Use it when…"
+    items:
+      - "Concurrent callers of one key overlap: `rate × duration` is comfortably above 1."
+      - "The load is expensive, metered or slow — a rebuild, a report, a partner call, an inference."
+      - "You are protecting a cache's miss path, which is the canonical placement."
+      - "Every concurrent caller would receive an identical response, with tenant and role already in the key."
+      - "You want stampede protection with no new dependency: no Redis, no lock service, no extra round trip."
+  bad:
+    heading: "Avoid it when…"
+    items:
+      - "One duplicate load per process is still too many — that needs **Cache locks & leases** across the fleet."
+      - "The operation writes. Merging two writes loses one; use **Idempotency & deduplication** instead."
+      - "Responses differ per caller and the difference cannot go in the key. Cache per caller."
+      - "Calls are fast and rarely concurrent: the registry costs more than it saves."
+      - "The upstream is already failing. A flight concentrates failure too — add a **Circuit breaker** first."
+
+gotchas:
+  items:
+    - mistake: "Passing the caller's CancellationToken into the shared load."
+      why: "One client disconnecting cancels work that forty requests are awaiting; they all fail, all retry, and recreate the stampede. It passes every single-threaded test."
+      fix: "Give the shared work its own token and timeout; let callers abandon the wait with `WaitAsync(callerToken)` or `asyncio.shield`."
+    - mistake: "`GetOrAdd` with a plain factory instead of `Lazy<Task<T>>`."
+      why: "`ConcurrentDictionary.GetOrAdd` may invoke the factory more than once under contention. Only one task is stored, but both have already started the call."
+      fix: "Wrap in `Lazy<Task<T>>` with `LazyThreadSafetyMode.ExecutionAndPublication`, which guarantees exactly one execution."
+    - mistake: "Registering the registry as a scoped or transient service."
+      why: "Every request gets an empty map, so nothing is ever shared and the suppression ratio is exactly 1.0 — the pattern is off, and nothing says so."
+      fix: "Register it as a singleton, and assert the ratio in a load test rather than trusting the code review."
+    - mistake: "Leaving the entry in the registry after completion."
+      why: "It is now a cache with no TTL, no eviction and no invalidation. If the task faulted, every future caller inherits that failure until the process restarts."
+      fix: "`TryRemove` in a `finally`, always. If you want persistence, put a real cache in front of the flight."
+    - mistake: "An unstable deduplication key."
+      why: "A key built from `DateTime.Now`, an unordered dictionary, or a class without value equality differs per caller, so nothing ever matches and no flight is ever shared."
+      fix: "Build keys from stable, ordered, primitive parts. Use records or explicit string composition, and cover it with the hundred-caller test."
+    - mistake: "No timeout on the shared work."
+      why: "A hung upstream hangs every joiner, and new arrivals keep attaching to a call that will never finish. Waiter count climbs until the process runs out of threads or tasks."
+      fix: "Bound the shared work independently of any caller, and alarm on registry entries older than that bound."
+    - mistake: "Letting all N waiters retry after a shared failure."
+      why: "One error becomes N simultaneous retries, each starting its own flight — the exact stampede the pattern exists to prevent."
+      fix: "Retry inside the flight so the retries are shared too, or put a **Circuit breaker** around the loader."
+    - mistake: "Expecting it to deduplicate requests that are merely close together."
+      why: "A caller arriving one millisecond after completion starts a new flight. People read a low suppression ratio as a bug when it is simply low concurrency."
+      fix: "Measure `rate × duration` first. If you want repetition collapsed, that is a cache's job — add one in front."
+
+alternatives:
+  columns: [ Approach, Scope, Added infrastructure, Added latency, "Key difference vs single-flight" ]
+  rows:
+    - self: true
+      cells: [ "**Single-flight**", "One process, per key", "None", "Followers inherit the leader", "—" ]
+    - cells: [ "**Lock / lease in Redis**", "The whole fleet", "A shared store", "A round trip per miss", "Crosses the process boundary; costs a hop and needs a fallback for the losers" ]
+    - cells: [ "**`lock` / mutex per key**", "One process", "None", "Blocks a thread", "Blocking rather than awaiting — in async code it is strictly worse" ]
+    - cells: [ "**`Lazy<T>` / `AsyncLazy`**", "One value, forever", "None", "None after the first", "One key only, and the result is kept — it is a cache of one, not a flight" ]
+    - cells: [ "**Caching**", "Across time", "Maybe a cache server", "None on a hit", "Collapses repetition, not concurrency; every miss still needs a flight" ]
+    - cells: [ "**Batching**", "Different keys", "None", "Up to one window", "Merges distinct work into one call rather than sharing one result" ]
+  notes:
+    - "**Pick a lease** when one call per pod is still too expensive — a two-second report, a billed partner call."
+    - "**Pick `Lazy<T>`** when there is exactly one value for the process's lifetime, like a loaded model or a pool."
+    - "**Pick a cache plus single-flight**, in series, for essentially every read path: it is the default arrangement."
+    - "**Pick batching** when the cost is round trips to one store rather than duplicated work."
+
+resources:
+  - url: https://pkg.go.dev/golang.org/x/sync/singleflight
+    title: "golang.org/x/sync/singleflight"
+    why: "The reference implementation and the source of the vocabulary — `Do`, `DoChan`, `Forget`, `shared`."
+  - url: https://learn.microsoft.com/en-us/aspnet/core/performance/caching/hybrid
+    title: "HybridCache in ASP.NET Core"
+    why: "Flight plus cache in series as a supported .NET API, with stampede protection documented as a feature."
+  - url: https://docs.python.org/3/library/asyncio-task.html#asyncio.shield
+    title: "asyncio.shield"
+    why: "The one-line explanation of why a caller's cancellation must not reach shared work."
+  - url: https://github.com/ben-manes/caffeine/wiki/Faq
+    title: "Caffeine FAQ — AsyncCache and in-flight deduplication"
+    why: "How the same guarantees are expressed on the JVM, including what happens to a failed load."

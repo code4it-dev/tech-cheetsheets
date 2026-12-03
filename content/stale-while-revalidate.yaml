@@ -1,0 +1,682 @@
+title: Stale-while-revalidate
+slug: stale-while-revalidate
+tagline: Answer now with what you have; find out what changed afterwards.
+asof: Dec 2026 · RFC 5861 · examples are HTTP, nginx, Varnish, .NET 9+ and Python
+description: "Stale-while-revalidate cheatsheet: two deadlines instead of one, so a reader is served instantly from an expired value while a single background refresh runs — the HTTP directives, the app-cache equivalent, stale-if-error, and why you must alert on age."
+aliases:
+  - Stale-while-revalidate
+  - SWR
+  - stale while revalidate
+  - serve stale
+  - grace mode
+  - stale-if-error
+keywords:
+  - caching
+  - http
+  - cdn
+  - stale
+  - revalidation
+  - latency
+  - ttl
+  - availability
+  - rfc5861
+related: [ cache-stampede, caching-strategies, reverse-proxy ]
+category: "Data & databases"
+
+overview:
+  - "Most caches have one deadline: before it, the value is served; after it, somebody waits for a rebuild. Stale-while-revalidate splits that into two. Before `max-age` the value is fresh. Between `max-age` and `max-age + swr` it is stale but still served — instantly — while one background refresh runs. Only past the second deadline does anyone wait."
+  - "That single change moves the rebuild off the request path. Coalescing and leases reduce *how many* rebuilds happen; stale-while-revalidate decides *whether anyone is waiting* for one. It is the only stampede defence where p99 stops depending on origin latency at all, which is why it is usually the first one to reach for and almost always the one with the best ratio of benefit to code."
+  - "It began as an HTTP cache directive — RFC 5861, `Cache-Control: max-age=60, stale-while-revalidate=300` — honoured by CDNs and by browsers, so for public content it is a header rather than a feature. The same two-deadline idea generalises to any cache: store a soft expiry inside the value, keep the physical TTL at soft + grace, and refresh on a read that lands between them."
+  - "The price is explicit and must be defensible: readers see data that is, on purpose, up to `swr` seconds old. Its sibling `stale-if-error` extends that to outages, which buys availability with correctness — and does it so quietly that a broken refresh can hide for hours behind a green dashboard. Alert on the **age of what you serve**, not only on what fails."
+
+architecture:
+  svg: stale-while-revalidate/architecture.svg
+  alt: The three ages of a cached entry — fresh, stale but servable while a refresh runs, and expired — with what a reader experiences in each
+  caption: max-age is a promise about freshness. swr is a promise about latency. They are not the same promise.
+
+howItWorks:
+  - md: "The first animation follows one entry across both deadlines, watching a reader arrive at four different ages. The second is the failure mode nobody plans for: the refresh keeps failing and nothing complains."
+  - note: "the busier the key, the less anyone waits &mdash; this pattern rewards exactly the traffic that needs it"
+  - anim:
+      id: anim-timeline
+      title: One entry, two deadlines
+      svg: stale-while-revalidate/anim-timeline.svg
+      alt: Animated timeline of a cached entry with readers arriving while fresh, while stale, and after the grace window
+      steps:
+        - say: "The entry was written with `max-age=60, stale-while-revalidate=300`. That is two deadlines: fresh until 60 seconds, servable-while-refreshing until 360. A reader arrives at 24 seconds and gets an ordinary hit."
+          hl: [ w-fresh ]
+        - say: "Another reader at 50 seconds. Still fresh, still 0.3 ms, still no origin traffic. Nothing a reader does while the value is fresh ever reaches the origin — this half is just a normal cache."
+          move: { w-reader: [ 45, 0 ] }
+          text:
+            w-reader-t: t=50 s
+            w-age: "Age: 50"
+            w-caption: Still fresh. The origin has not been contacted once.
+        - say: "At 61 seconds the value is **stale**. With a single deadline this reader would now wait for a rebuild. Instead it gets the old value immediately — and its request triggers one background refresh, which it does not wait for."
+          move: { w-reader: [ 64, 0 ] }
+          hl: [ w-stale ]
+          unhl: [ w-fresh ]
+          text:
+            w-reader-t: t=61 s
+            w-status: 200 · HIT (stale)
+            w-age: "Age: 61"
+            w-lat: served in 0.3 ms
+            w-ostate: refreshing in the background
+            w-ocalls: "calls: 1"
+            w-caption: Stale, served instantly, refresh running behind it. Nobody waited.
+        - say: "Eighty milliseconds later the refresh lands. The value is replaced and **both deadlines restart** — fresh until 60 s from now, servable until 360. Readers that arrived during those 80 ms were all served the old copy, which is why one refresh ran and not hundreds."
+          hl: [ w-fresh ]
+          unhl: [ w-stale ]
+          text:
+            w-status: 200 · HIT (fresh)
+            w-age: "Age: 0"
+            w-ostate: refreshed
+            w-onote: coalescing or a lease keeps it at one refresh, not one per reader
+            w-caption: The window resets. On a busy key this repeats forever and nobody ever waits.
+        - say: "Now the other case. Suppose traffic dries up and the next reader arrives at 380 seconds — past `max-age + swr`. There is no longer anything servable, so this reader **blocks** on a synchronous rebuild and waits 420 ms."
+          move: { w-reader: [ 606, 0 ] }
+          hl: [ w-dead ]
+          unhl: [ w-fresh ]
+          text:
+            w-reader-t: t=380 s
+            w-status: 200 · MISS (blocked)
+            w-age: "Age: 0"
+            w-lat: served in 420 ms
+            w-ocalls: "calls: 2"
+            w-ostate: synchronous rebuild
+            w-caption: Past the grace window, somebody has to wait. This is the only slow path.
+        - say: "Which gives the pattern its shape: **hot keys never wait and cold keys sometimes do**. A key read once an hour falls out of its window every time; a key read continuously is refreshed by its own traffic and the slow path is never taken."
+          unhl: [ w-dead ]
+          show: [ w-note ]
+          text:
+            w-caption: The more traffic a key has, the better this works. Cold keys need refresh-ahead instead.
+        - say: "Choosing the two numbers: **`max-age` is how stale you are willing to be in the normal case**, and **`swr` is how long you are willing to keep serving while a refresh is in flight or failing**. A useful default is `swr` at five to ten times `max-age`, which absorbs a slow origin without hiding a broken one."
+          hl: [ w-stale ]
+  - anim:
+      id: anim-error
+      title: stale-if-error, and the alert that is missing
+      svg: stale-while-revalidate/anim-error.svg
+      alt: Animated outage where the origin fails, the cache keeps serving an ageing value and no alert fires
+      steps:
+        - say: "An ordinary morning. The origin is healthy, the cached price list is 20 seconds old, users are served in 0.3 ms. The entry also carries `stale-if-error=86400` — a promise to keep serving for a day if refreshes fail."
+          hl: [ e-cache ]
+        - say: "At 10:00 the pricing service starts returning 500s — a bad deploy. Every background refresh now fails. This is the moment the cache changes from a performance feature into an availability feature."
+          hl: [ e-origin ]
+          unhl: [ e-cache ]
+          fill:
+            e-origin: "#f9e3df"
+          text:
+            e-ostate: failing
+            e-oerr: "5xx: 100%"
+            e-caption: The origin is down. Watch what the users see.
+        - say: "Nothing. `stale-if-error` means the old value keeps being served, so users get 200s at 0.3 ms. This is genuinely excellent: an origin outage with zero user impact, which is exactly what the directive is for."
+          hl: [ e-user ]
+          unhl: [ e-origin ]
+          text:
+            e-ustatus: 200 OK
+            e-usees2: 2 min ago
+            e-age: "Age: 2 min"
+            e-state: stale — refresh failing
+            e-olast2: 2 min ago
+            e-clock: "10:02"
+            e-caption: An origin outage, perfectly absorbed. So far this is a success story.
+        - say: "An hour later the origin is still down. The value is an hour old. User-facing error rate is still zero, availability is still 100%, and the on-call dashboard is still green — because every signal on it is about **failures**, and there are none."
+          unhl: [ e-user ]
+          fill:
+            e-cache: "#fbf3c4"
+          text:
+            e-age: "Age: 1 h"
+            e-usees2: 1 hour ago
+            e-olast2: 1 hour ago
+            e-clock: "11:00"
+            e-caption: An hour of stale prices, and not one signal has moved.
+        - say: "By 16:00 the prices are six hours old. Items that sold out are still shown in stock; a promotion that ended at noon is still running. The outage became a correctness problem hours ago, and the availability SLO has reported 100% throughout."
+          hl: [ e-cache ]
+          fill:
+            e-cache: "#f9e3df"
+          text:
+            e-age: "Age: 6 h"
+            e-state: stale — 6 h of failed refreshes
+            e-usees2: 6 hours ago
+            e-olast2: 6 hours ago
+            e-clock: "16:00"
+            e-caption: Availability 100%. Correctness, somewhat less.
+        - say: "The missing control is an **age ceiling**: a maximum staleness past which the system stops pretending. Beyond it, return a degraded response, drop the affected fields, or fail — but do it visibly."
+          hl: [ e-mon ]
+          unhl: [ e-cache ]
+          fill:
+            e-mon: "#f9e3df"
+          text:
+            e-page: PAGED — age > 30 min
+            e-slo: "0.00% (but)"
+            e-slo2: "served age p99: 6 h"
+            e-caption: Alert on the age of what you serve. Error rate will never tell you this.
+        - say: "The rule to take away: `stale-if-error` converts an availability problem into **correctness debt**, silently and without limit unless you set one. Pick a ceiling from the data — minutes for prices and stock, hours for an article, a day for a logo."
+          show: [ e-note ]
+          unhl: [ e-mon ]
+
+concepts:
+  - term: max-age
+    short: The freshness lifetime — how long the value may be served without anyone thinking about revalidating.
+    see: [ swr window, Age, Staleness budget ]
+    detail: |
+      `Cache-Control: max-age=60` means a cached copy may be used without question for 60 seconds from the moment it was generated. It is the promise you are making about freshness, and it should come from the data, not from a desire for a high hit ratio.
+
+      Two details catch people out:
+
+      - **`s-maxage` overrides it for shared caches.** `Cache-Control: max-age=10, s-maxage=600` means browsers hold it for 10 seconds and the CDN for 10 minutes. That asymmetry is usually what you want: the CDN can be invalidated on purge, a browser cannot.
+      - **Age counts from generation, not from arrival.** A response that spent 50 seconds in a CDN arrives at a browser with `Age: 50`, so with `max-age=60` the browser treats it as fresh for 10 seconds, not 60.
+
+      #### Common values
+      | Content | max-age | s-maxage |
+      | --- | --- | --- |
+      | Immutable asset (hashed filename) | 31536000, `immutable` | same |
+      | Product page / article | 0–60 | 300–600 |
+      | Home feed, listings | 10–60 | 60–120 |
+      | Price, stock, balance | 0 | 0–5 |
+
+      #### How it relates
+      - When it elapses, the **swr window** begins; **Age** is how a cache knows where it stands.
+
+  - term: swr window
+    short: The grace period after `max-age` during which the stale value may still be served, provided a refresh is started.
+    see: [ max-age, Background revalidation, stale-if-error ]
+    detail: |
+      `stale-while-revalidate=300` means: for 300 seconds past `max-age`, serve the stale copy immediately and refresh behind it. RFC 5861 defines it as a hint — a cache *may* do this, and it may also choose to revalidate synchronously.
+
+      How wide should it be? It covers two different things, and the larger of the two wins:
+
+      - **How long a refresh might take**, including a slow origin and retries. If the rebuild p99 is 2 s, a window of 60 s is ample.
+      - **How long between reads of this key.** If a key is read once a minute, a 30-second window means it is out of grace by the time the next reader arrives, and SWR never fires.
+
+      A rule of thumb that holds up: `swr ≈ 5–10 × max-age`, and never less than ten times the rebuild p99.
+
+      The honest caveat: a huge window is not free safety. It quietly extends how wrong you can be when refreshes fail, which is the failure mode in the second animation.
+
+      #### How it relates
+      - It starts when **max-age** ends, triggers **Background revalidation**, and is extended on errors by **stale-if-error**.
+
+  - term: stale-if-error
+    short: Permission to serve the stale copy when a revalidation fails or the origin is unreachable. Availability bought with freshness.
+    see: [ swr window, Age ceiling, Graceful degradation ]
+    detail: |
+      `Cache-Control: max-age=60, stale-while-revalidate=300, stale-if-error=86400` says: refresh in the background after a minute; if the refresh *fails*, keep serving for up to a day.
+
+      It is the cheapest availability improvement in most read-heavy systems — an origin outage becomes invisible to anybody whose request hits a warm cache. It is also the one that does the most damage when left unbounded, because it is **silent by construction**: no errors reach users, so no error-rate alert fires, so nothing is paged.
+
+      Three rules make it safe:
+
+      1. **Bound it by the data.** A day is right for a logo and wrong for a price.
+      2. **Alert on age served**, not on error rate. The only signal that moves during this failure is how old the data is.
+      3. **Decide what happens past the ceiling.** Degrade explicitly — hide the price, show "temporarily unavailable", fail the request — rather than extending silently.
+
+      #### Common values
+      | Content | stale-if-error |
+      | --- | --- |
+      | Static asset, logo, CSS | 86400+ |
+      | Article, catalogue page | 3600 |
+      | Recommendations, feeds | 600 |
+      | Price, stock, balance, permissions | 0 — do not |
+
+      #### How it relates
+      - It extends the **swr window** on failure, and it is only safe with an **Age ceiling**.
+
+  - term: Age
+    short: How many seconds have passed since the value was generated. The number that makes staleness measurable instead of theoretical.
+    see: [ max-age, Age ceiling, Percentiles ]
+    detail: |
+      HTTP carries it in the `Age` response header, and every cache in the chain adds its own holding time. A browser receiving `Age: 50` with `max-age=60` knows it has ten seconds of freshness left, not sixty.
+
+      In an application cache you have to store it yourself — a `builtAt` timestamp in the envelope — and the moment you do, three things become possible:
+
+      - **Measure what you actually serve.** `now - builtAt` on every hit, as a histogram. "p99 age served" is the honest version of "our data is roughly a minute old".
+      - **Alert on it.** The only signal that moves when refreshes are failing behind `stale-if-error`.
+      - **Decide with it.** Different ceilings for different fields: show a six-hour-old description, hide a six-hour-old price.
+
+      ```
+      histogram_quantile(0.99, sum by (le) (rate(cache_age_seconds_bucket[5m])))
+      ```
+
+      If that number surprises you — and the first time it is measured, it usually does — your TTLs are not describing your system.
+
+      #### How it relates
+      - It is **max-age** seen from the other side, and the input to an **Age ceiling**.
+
+  - term: Soft TTL
+    short: An application cache's version of `max-age` — a freshness deadline stored inside the value, earlier than the physical expiry.
+    see: [ Hard TTL, Age, Envelope ]
+    detail: |
+      Redis, memcached and `IDistributedCache` give you one expiry. To serve stale you need two, so the logical one lives in the payload:
+
+      ```json
+      {
+        "v":        { "items": [] },
+        "builtAt":  "2026-12-03T10:00:00Z",
+        "softUntil":"2026-12-03T10:01:00Z",
+        "buildMs":  412
+      }
+      ```
+
+      and the physical TTL is set to soft + grace. A read that lands before `softUntil` returns and stops; between soft and hard it returns *and* triggers a refresh; after hard it is an ordinary miss.
+
+      Keeping both in the payload means one round trip decides everything — no second `TTL` call, no companion key that can expire out of step with the value. Storing `buildMs` costs nothing and lets you do probabilistic early refresh later.
+
+      #### Common values
+      | Data | Soft | Hard |
+      | --- | --- | --- |
+      | Home feed | 60 s | 10 min |
+      | Catalogue | 5 min | 1 h |
+      | Feature flags | 30 s | 5 min |
+      | Session / permissions | — | short, no grace |
+
+      #### How it relates
+      - It pairs with a **Hard TTL** and is read out of the **Envelope**.
+
+  - term: Hard TTL
+    short: The physical expiry on the cache entry. Past it there is nothing to serve and the next reader waits.
+    see: [ Soft TTL, TTL jitter, swr window ]
+    detail: |
+      Set it to `soft + grace`, and jitter it. Two properties follow:
+
+      - **It bounds the damage** from a refresh loop that is failing: once it passes, the value is gone and the next reader gets a real rebuild or a real error, instead of indefinite silence.
+      - **It is what the eviction policy sees.** Under memory pressure, Redis may evict before the hard TTL anyway, which turns a stale-servable key into a cold miss. A cache sized so that hot keys are evicted early silently disables this whole pattern.
+
+      Jitter matters more here than for a plain TTL, because entries written together will also *fall out of grace* together — and that is the moment readers start blocking.
+
+      ```csharp
+      var hard = soft + grace;
+      var ttl  = hard * (1 + (Random.Shared.NextDouble() * 0.2 - 0.1));   // ±10%
+      ```
+
+      #### How it relates
+      - It is the outer bound of the **swr window**, and it needs **TTL jitter** for the same reason every TTL does.
+
+  - term: Envelope
+    short: The small wrapper around the value that carries its timestamps and build cost, so a reader can decide in one round trip.
+    see: [ Soft TTL, Age, Early refresh ]
+    detail: |
+      ```csharp
+      public sealed record Envelope<T>(
+          T Value,
+          DateTimeOffset BuiltAt,
+          DateTimeOffset SoftUntil,
+          TimeSpan BuildDuration,
+          int Version);
+      ```
+
+      Four fields, each earning its place: `BuiltAt` gives you age, `SoftUntil` gives you the refresh decision, `BuildDuration` enables probabilistic early refresh, and `Version` lets a deploy that changes the shape of the value ignore old entries instead of crashing on them.
+
+      The practical catch is that adopting it changes the serialised form of every cached value, so the rollout is a migration, not a flag. The usual approach: write the new shape under a new key prefix or with a version field, treat anything unrecognised as a miss, and let the old entries expire.
+
+      #### How it relates
+      - It is where the **Soft TTL** and **Age** live, and what makes **Early refresh** computable.
+
+  - term: Background revalidation
+    short: The refresh that runs off the request path. Its correctness depends entirely on it not being tied to the request that triggered it.
+    see: [ Revalidation stampede, Soft TTL, Request coalescing ]
+    detail: |
+      The reader that notices staleness starts a refresh and returns immediately. Three things routinely go wrong:
+
+      - **It inherits the request's lifetime.** `Task.Run(() => Refresh(key))` inside a request handler, using the request's `CancellationToken`, scoped `DbContext` or `HttpContext` — all of which are gone the moment the response is written. In ASP.NET Core use `IHostedService`, a channel consumer, or at minimum a root-scoped service and an independent token.
+      - **Nobody observes it.** A fire-and-forget task that throws is an unobserved exception: silently swallowed, invisible, and now the value is never refreshed. Always catch, log and count.
+      - **It is unbounded.** One refresh per stale read means a burst of stale reads is a burst of refreshes — see **Revalidation stampede**.
+
+      ```csharp
+      if (entry.IsStale && _refreshQueue.Writer.TryWrite(key))   // bounded channel
+          _metrics.Increment("cache.refresh.queued");            // never Task.Run here
+      return entry.Value;
+      ```
+
+      Prefer a bounded queue with a background consumer: it gives you a natural dedup point, a concurrency limit, and somewhere for the error to be logged.
+
+      #### How it relates
+      - Unbounded it becomes a **Revalidation stampede**; the usual guard is **Request coalescing**.
+
+  - term: Revalidation stampede
+    short: Every stale reader starting its own refresh — the stampede, moved off the request path but not removed.
+    see: [ Background revalidation, Cache stampede, Cache locks & leases ]
+    detail: |
+      Serving stale fixes *latency*: nobody waits. It does nothing about *load* on its own. Five thousand readers a second crossing the soft TTL will start five thousand refreshes unless something stops them — and because they are in the background, nobody notices until the origin falls over.
+
+      The combination that actually works is layered:
+
+      | Layer | What it stops |
+      | --- | --- |
+      | Serve stale | Anyone waiting |
+      | In-process coalescing | Duplicate refreshes within a pod |
+      | A lease, or a bounded refresh queue | Duplicate refreshes across the fleet |
+      | TTL jitter | Many keys crossing the soft TTL together |
+
+      Infrastructure usually gives you two of these for free: nginx's `proxy_cache_background_update on` with `proxy_cache_lock on` does serve-stale plus coalescing, and Varnish's grace mode fetches once per key.
+
+      #### How it relates
+      - It is a **Cache stampede** that moved rather than disappeared; the fix is coalescing, or **Cache locks & leases**.
+
+  - term: Early refresh
+    short: Refreshing before the soft TTL is reached, with a probability that rises as expiry approaches, so the window is crossed by a refresh rather than by readers.
+    see: [ Envelope, Background revalidation, swr window ]
+    detail: |
+      Also known as XFetch, from *Optimal Probabilistic Cache Stampede Prevention* (VLDB 2015). On every hit:
+
+      ```
+      if (now - buildDuration * beta * ln(rand())) >= softUntil: refresh now
+      ```
+
+      The elegance is that the eagerness scales with how *expensive* the value was to build, taken straight from `buildDuration` in the envelope. Cheap values refresh essentially at the deadline; expensive ones start noticeably earlier, so the stale window is rarely entered at all.
+
+      ```csharp
+      var xfetch = DateTimeOffset.UtcNow
+          - entry.BuildDuration * beta * Math.Log(Random.Shared.NextDouble());
+      if (xfetch >= entry.SoftUntil) QueueRefresh(key);
+      ```
+
+      `beta` is 1.0 by default; raising it refreshes earlier. It needs no lock and no coordination, which makes it a good fit for many warm keys where a lease on each would be overkill.
+
+      #### How it relates
+      - It reads the **Envelope** and feeds **Background revalidation** before the **swr window** is reached.
+
+  - term: Age ceiling
+    short: The maximum staleness you will serve, past which the system degrades or fails visibly instead of quietly serving older data.
+    see: [ stale-if-error, Age, Graceful degradation ]
+    detail: |
+      Without one, `stale-if-error` has no upper bound in practice — the entry simply keeps being served until the hard TTL, which may be a day away, and no signal moves.
+
+      A ceiling is two things: a number per class of data, and a decision about what happens beyond it.
+
+      | Data | Ceiling | Beyond it |
+      | --- | --- | --- |
+      | Price, stock | 2–5 min | Hide the field, show "check at checkout" |
+      | Recommendations | 1 h | Fall back to a static list |
+      | Article body | 24 h | Keep serving; page nobody |
+      | Permissions | 0 | Never serve stale |
+
+      Then make it observable: a histogram of served age, an alert when p99 crosses the ceiling, and — the part people skip — the ceiling expressed **in the response** so downstream consumers can make their own decision. `Age` and `Warning: 110 Response is stale` exist for exactly this.
+
+      #### How it relates
+      - It is the bound that makes **stale-if-error** responsible, measured with **Age**, and enforced through **Graceful degradation**.
+
+  - term: Client-side SWR
+    short: The same two-deadline idea inside a browser or mobile client — show the cached answer instantly, refresh behind it, re-render if it changed.
+    see: [ max-age, Age ceiling, Backend-for-Frontend ]
+    detail: |
+      SWR (Vercel) and TanStack Query made the name familiar in front-end code, with the same shape: `staleTime` is `max-age`, `gcTime` is the hard TTL, and a stale read returns the cached data and triggers a background fetch whose result re-renders the view.
+
+      ```js
+      useQuery({
+        queryKey: ['product', id],
+        staleTime: 60_000,      // fresh for a minute
+        gcTime:   600_000,      // keep it servable for ten
+      })
+      ```
+
+      Two things worth knowing from the backend side. First, it means your API is called again after every window even when nothing changed, so `ETag` plus `304 Not Modified` is doing real work — a 304 is a few hundred bytes rather than a full payload. Second, the client's own staleness **stacks** on top of the CDN's: a 60-second `max-age` at the edge plus a 60-second `staleTime` in the client is up to two minutes of staleness, not one.
+
+      #### How it relates
+      - It is **max-age** applied in the client, and its budget adds to everything upstream — so it needs its own **Age ceiling**.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: "put `Age` on a dashboard before you widen any window — you will change your mind about the numbers"
+  groups:
+    - group: "HTTP — the one-line version"
+      items:
+        - lang: markup
+          code: |
+            Cache-Control: public, max-age=60, stale-while-revalidate=300, stale-if-error=3600
+            Age: 61
+            Warning: 110 - "Response is stale"
+            ETag: "a1f3c9"
+          what: "Fresh for a minute, servable for five more while refreshing, for an hour if the origin is down."
+        - lang: markup
+          code: |
+            # shared caches hold it longer than browsers, because you can purge a CDN
+            Cache-Control: public, max-age=10, s-maxage=600, stale-while-revalidate=600
+
+            # never stale, no matter what anyone downstream prefers
+            Cache-Control: private, no-store
+          what: "`s-maxage` splits the CDN's lifetime from the browser's; `no-store` opts a response out entirely."
+    - group: "nginx and Varnish"
+      items:
+        - lang: bash
+          code: |
+            # nginx: serve stale while ONE request refreshes in the background
+            proxy_cache_path /var/cache/nginx keys_zone=app:100m inactive=24h;
+            proxy_cache            app;
+            proxy_cache_valid      200 60s;
+            proxy_cache_use_stale  updating error timeout http_500 http_502 http_503 http_504;
+            proxy_cache_background_update on;     # refresh behind the reader's back
+            proxy_cache_lock       on;            # exactly one refresh per key
+            add_header X-Cache-Status $upstream_cache_status always;
+          what: "The four directives that matter. Without `background_update`, `use_stale updating` still makes one reader wait."
+        - lang: bash
+          code: |
+            # Varnish: grace is the swr window, and it is on by default
+            sub vcl_backend_response {
+                set beresp.ttl   = 60s;
+                set beresp.grace = 5m;      # serve stale for 5 min while fetching
+            }
+            sub vcl_hit {
+                if (obj.ttl + obj.grace > 0s) { return (deliver); }   # stale is fine
+            }
+          what: "Varnish coalesces fetches per key by default, so grace alone gives you the whole pattern."
+    - group: "Application cache — two TTLs in one value"
+      items:
+        - lang: csharp
+          code: |
+            public sealed record Envelope<T>(
+                T Value, DateTimeOffset BuiltAt, DateTimeOffset SoftUntil,
+                TimeSpan BuildDuration, int Version = 1)
+            {
+                public TimeSpan Age   => DateTimeOffset.UtcNow - BuiltAt;
+                public bool IsStale   => DateTimeOffset.UtcNow >= SoftUntil;
+            }
+
+            public async Task<Feed> GetAsync(string key, CancellationToken ct)
+            {
+                var e = await ReadEnvelopeAsync<Feed>(key);
+
+                if (e is null)                                   // past the hard TTL: someone waits
+                    return await RebuildAndWriteAsync(key, ct);
+
+                _ageHistogram.Record(e.Age.TotalSeconds);        // measure what you SERVE
+
+                if (e.Age > _ceiling)                            // too old to pretend
+                    return await RebuildAndWriteAsync(key, ct);
+
+                if (e.IsStale && _refresh.Writer.TryWrite(key))  // bounded queue, not Task.Run
+                    _metrics.Increment("cache.refresh.queued");
+
+                return e.Value;                                  // always instant
+            }
+          what: "Soft TTL, age ceiling, bounded background refresh and the histogram, in one method."
+        - lang: csharp
+          code: |
+            // the refresh consumer: outside the request, deduplicated, concurrency-limited
+            public sealed class RefreshWorker(ChannelReader<string> reader, SingleFlight flight)
+                : BackgroundService
+            {
+                protected override async Task ExecuteAsync(CancellationToken stopping)
+                {
+                    await Parallel.ForEachAsync(
+                        reader.ReadAllAsync(stopping),
+                        new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = stopping },
+                        async (key, ct) =>
+                        {
+                            try { await flight.DoAsync(key, RebuildAndWriteAsync, ct); }
+                            catch (Exception ex) { _log.RefreshFailed(key, ex); }   // never unobserved
+                        });
+                }
+            }
+          what: "Background means background: its own lifetime, a concurrency cap, and the error actually logged."
+        - lang: python
+          code: |
+            from dataclasses import dataclass
+            from datetime import datetime, timedelta, timezone
+
+            @dataclass(slots=True)
+            class Envelope:
+                value: dict
+                built_at: datetime
+                soft_until: datetime
+                build_ms: int
+
+                @property
+                def age(self) -> timedelta:
+                    return datetime.now(timezone.utc) - self.built_at
+
+            async def get(key: str) -> dict:
+                e = await read_envelope(key)
+                if e is None or e.age > CEILING:
+                    return await rebuild_and_write(key)
+
+                age_histogram.observe(e.age.total_seconds())
+                if datetime.now(timezone.utc) >= e.soft_until:
+                    refresh_queue.put_nowait(key)        # bounded; a full queue just skips
+                return e.value
+          what: "The same shape in Python — note that a full queue simply drops the refresh, which is correct."
+    - group: "Probabilistic early refresh"
+      items:
+        - lang: csharp
+          code: |
+            // XFetch: refresh earlier the more expensive the value was to build
+            static bool ShouldRefreshEarly(Envelope<object> e, double beta = 1.0)
+            {
+                var xfetch = DateTimeOffset.UtcNow
+                    - e.BuildDuration * beta * Math.Log(Random.Shared.NextDouble());
+                return xfetch >= e.SoftUntil;
+            }
+          what: "No lock, no coordination: expensive values simply get refreshed before anyone sees them stale."
+    - group: "Measure it"
+      items:
+        - lang: promql
+          code: |
+            # how old the data you serve actually is — the number that justifies the window
+            histogram_quantile(0.99, sum by (le, key) (rate(cache_age_seconds_bucket[5m])))
+
+            # readers that had to block: this is what swr is supposed to drive to zero
+            rate(cache_blocking_rebuild_total[5m]) / rate(cache_reads_total[5m])
+
+            # refreshes failing behind stale-if-error — the alert nobody has
+            rate(cache_refresh_failed_total[5m])
+
+            # the one that pages: we are serving data older than we promised
+            max(cache_age_seconds) > 1800
+          what: "Hit ratio tells you nothing here. Age served and blocking rate are the real signals."
+        - lang: bash
+          code: |
+            curl -sI https://example.com/p/42 | grep -Ei 'age|cache|x-cache'
+            # Age: 61
+            # Cache-Control: public, max-age=60, stale-while-revalidate=300
+            # X-Cache-Status: STALE        <- nginx; HIT/MISS/STALE/UPDATING/REVALIDATED
+          what: "`X-Cache-Status: UPDATING` is the pattern working: stale served, refresh in flight."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - "The only stampede defence that removes the *wait* — p99 stops depending on origin latency."
+      - "For public content it is a response header, honoured by CDNs and browsers, with no code at all."
+      - "`stale-if-error` turns an origin outage into a non-event for anyone hitting a warm cache."
+      - "It makes locks and coalescing cheap to add, because the losers already have something to return."
+      - "Effective hit ratio rises: entries stay useful past their freshness deadline instead of becoming misses."
+      - "Staleness becomes a measurable, bounded quantity rather than an unexamined side effect."
+  bad:
+    heading: Cons
+    items:
+      - "Readers are served data that is knowingly out of date — a product decision, not a technical one."
+      - "It does not reduce origin load by itself: every stale reader can start a refresh unless something coalesces them."
+      - "`stale-if-error` hides outages from error-rate alerting, so a broken refresh can run for hours unnoticed."
+      - "Needs two TTLs, so an application cache needs an envelope — a serialisation migration, not a flag."
+      - "Background refreshes tied to a request's lifetime die with it, and their exceptions are silently swallowed."
+      - "Cold keys fall out of the grace window between reads, so they get none of the benefit."
+
+useCases:
+  - title: Product page behind a CDN
+    body: "`max-age=60, s-maxage=600, stale-while-revalidate=600` on the origin response. The edge serves every visitor instantly and refreshes once per key per window; a deploy that breaks the origin for ten minutes is invisible, because `stale-if-error` keeps the last good render in front of users."
+  - title: Home feed built from six services
+    body: "A 1.4 s fan-out, read 5,000 times a second. A soft TTL of 60 s with a 10-minute grace means the fan-out never touches a request: readers get the previous build in 0.3 ms while one background job rebuilds. Without the stale window, every refresh would put 1.4 s on somebody's p99."
+  - title: Feature flags and configuration
+    body: "Read on every request, changed a few times a day. A 30-second soft TTL with a one-hour grace and `stale-if-error` means the config service can be down for an hour with no effect — and because flags are read by every handler, the alternative is an outage with the config service as a hard dependency."
+  - title: Dashboard metrics
+    body: "Queries take seconds and the data is minutes old by nature. Serving the previous result instantly while recomputing matches what the user already expects, and the `Age` is worth showing in the UI — \"as of 2 minutes ago\" is more honest than a spinner."
+  - title: Mobile client over a flaky network
+    body: "TanStack Query or SWR with a `staleTime` of a minute renders instantly from cache and refreshes behind. Combined with `ETag` the refresh is usually a 304, so a bad connection costs a few hundred bytes rather than a blank screen."
+
+when:
+  note: "ask the product owner, not the architect: how old may this be before it is wrong?"
+  good:
+    heading: "Use it when…"
+    items:
+      - "Seconds or minutes of staleness are acceptable — which covers most read-heavy content."
+      - "The rebuild is slow enough that having it on the request path is what hurts your p99."
+      - "The key is hot: continuous traffic means the window is refreshed by its own readers and nobody blocks."
+      - "You want the origin to be able to fail without users noticing — add `stale-if-error`, with a ceiling."
+      - "You already run a CDN or reverse proxy: it is a header and two directives away."
+  bad:
+    heading: "Avoid it when…"
+    items:
+      - "A stale answer is a wrong answer: balances, permissions, stock at checkout, anything money touches."
+      - "The caller just wrote the value and expects to read it back. Bypass the cache for read-after-write."
+      - "The key is cold. It will have fallen out of grace before the next reader arrives — use refresh-ahead instead."
+      - "You cannot bound or observe staleness. Without an age metric this pattern fails silently; fix the telemetry first."
+      - "Correctness is enforced by the cache being empty. Then you want invalidation, not grace — see **Caching strategies**."
+
+gotchas:
+  items:
+    - mistake: "`proxy_cache_use_stale updating` without `proxy_cache_background_update on`."
+      why: "nginx serves the stale copy to everybody except the one request doing the refresh — which still waits. Your p99 is set by that unlucky request, and it looks like a random latency spike."
+      fix: "Turn on `proxy_cache_background_update`, and `proxy_cache_lock` so the refresh happens once per key."
+    - mistake: "Firing the refresh with `Task.Run` inside a request handler."
+      why: "It captures the request's cancellation token and scoped services, both of which disappear when the response is written. The refresh dies, silently, and the value goes stale forever."
+      fix: "Push the key to a bounded channel and refresh from a `BackgroundService` with its own lifetime — and log the exception."
+    - mistake: "Serving stale without coalescing the refresh."
+      why: "Five thousand stale readers start five thousand background refreshes. Nobody waits, so nothing looks slow, right up until the origin falls over for reasons that appear unrelated."
+      fix: "Single-flight the refresh per key, or use a lease, or a bounded refresh queue with a concurrency cap."
+    - mistake: "`stale-if-error` with no age ceiling and no age alert."
+      why: "The origin can be down for hours with a 100% availability SLO and a green dashboard, because no user ever saw an error. The damage is measured in wrong prices, not in failed requests."
+      fix: "Alert on p99 age served, set a ceiling per data class, and degrade visibly past it."
+    - mistake: "Treating `max-age` as a cache-sizing knob."
+      why: "Raising it to improve hit ratio changes a promise about correctness that nobody outside engineering agreed to — and does it invisibly."
+      fix: "Set `max-age` from the data's tolerance and raise the hit ratio with the grace window, which is explicitly about latency."
+    - mistake: "Forgetting that staleness stacks."
+      why: "A 60 s CDN `max-age` plus a 60 s client `staleTime` plus a 60 s in-process cache is up to three minutes of staleness. Each layer was reasonable; the total was never considered."
+      fix: "Write down the per-layer budget and sum it. `s-maxage` plus a small browser `max-age` keeps the tail under your control."
+    - mistake: "No version field in the envelope."
+      why: "A deploy that changes the shape of the cached value meets entries written by the old code and throws deserialising them — on the read path, for every key, until the TTLs expire."
+      fix: "Put a version in the envelope (or the key prefix) and treat anything unrecognised as a miss."
+    - mistake: "Assuming the cache keeps the entry until its hard TTL."
+      why: "Under memory pressure Redis evicts by policy, not by your intent, so a stale-but-servable entry can vanish and turn into a blocking miss exactly when the system is busiest."
+      fix: "Size the cache for the working set, watch `evicted_keys`, and treat a rising blocking-rebuild rate as a memory signal."
+
+alternatives:
+  columns: [ Approach, Who waits, Origin load, Staleness, "Key difference vs stale-while-revalidate" ]
+  rows:
+    - self: true
+      cells: [ "**Stale-while-revalidate**", "Nobody, inside the window", "One refresh per window, if coalesced", "Bounded by the window", "—" ]
+    - cells: [ "**Plain TTL**", "Everyone, at every expiry", "One rebuild per expiry per caller", "None past expiry", "Simpler, and every expiry is a latency spike" ]
+    - cells: [ "**Refresh-ahead**", "Nobody, ever", "Scales with keys, not traffic", "Up to one refresh period", "Push instead of pull: needs an enumerable hot set, wastes work on cold keys" ]
+    - cells: [ "**Lock / lease**", "Losers, unless given a fallback", "One rebuild per key", "None, unless combined with stale", "Reduces load; does not remove the wait. Pairs well with this" ]
+    - cells: [ "**Write-through**", "Writers", "None on reads", "None", "Cache is never stale, but every write pays and cold keys still miss" ]
+    - cells: [ "**Event-driven invalidation**", "Readers after an event", "On change only", "Until the event arrives", "Freshest option; needs a reliable change feed and careful ordering" ]
+  notes:
+    - "**Pick refresh-ahead** when the hot set is small and enumerable — nothing ever expires, so nothing ever waits."
+    - "**Pick write-through or event invalidation** when staleness is not negotiable and writes are rare."
+    - "**Pick a lease on top of this**, not instead of it: stale gives the losers something to return."
+    - "**Pick a plain TTL** when the rebuild is fast and the traffic is low — two deadlines is machinery you would not be using."
+
+resources:
+  - url: https://www.rfc-editor.org/rfc/rfc5861
+    title: "RFC 5861 — stale-while-revalidate and stale-if-error"
+    why: "Four pages, and it defines both directives precisely, including that they are hints."
+  - url: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Cache-Control
+    title: "MDN — Cache-Control"
+    why: "The reference for `max-age`, `s-maxage`, `immutable` and how `Age` interacts with all of them."
+  - url: https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_cache_background_update
+    title: "nginx proxy_cache_background_update"
+    why: "The directive that decides whether the refreshing request waits — the most commonly missed setting here."
+  - url: https://varnish-cache.org/docs/trunk/users-guide/vcl-grace.html
+    title: "Varnish grace mode"
+    why: "The same pattern with different vocabulary, and a good explanation of serving stale during a backend outage."
+  - url: https://tanstack.com/query/latest/docs/framework/react/guides/caching
+    title: "TanStack Query — caching"
+    why: "How `staleTime` and `gcTime` reproduce the two deadlines in a client, and what that adds to your staleness budget."

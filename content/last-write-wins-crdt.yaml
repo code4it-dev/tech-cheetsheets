@@ -1,0 +1,763 @@
+title: Last-Write-Wins & CRDTs
+slug: last-write-wins-crdt
+tagline: Two writes, no order between them. Someone decides — a clock, a user, or the shape of the data itself.
+asof: Dec 2026 · CRDT foundations Shapiro et al. 2011 · examples are Redis, Riak, Automerge, Yjs
+description: "Last-Write-Wins and CRDTs cheatsheet: why concurrent writes have no natural order, what LWW silently discards, version vectors and siblings, how state-based and operation-based CRDTs merge without loss, tombstones, and the invariants no CRDT can enforce."
+aliases:
+  - Last-Write-Wins & CRDTs
+  - LWW
+  - last write wins
+  - CRDT
+  - conflict resolution
+  - conflict-free replicated data type
+keywords:
+  - crdt
+  - lww
+  - conflict
+  - replication
+  - eventual-consistency
+  - vector-clock
+  - merge
+  - multi-region
+  - collaboration
+related: [ eventual-consistency, cap-pacelc, optimistic-locking ]
+category: "Data & databases"
+
+overview:
+  - "When two replicas accept a write to the same key without having seen each other's, the writes are **concurrent** — not \"one after the other\". There is no order to discover, because none exists. Something has to invent one, or arrange for the question not to need an answer."
+  - "**Last-write-wins** invents one with a timestamp: the higher value wins, the other is discarded. It is one line of code, it always converges, and it silently loses data — with clock skew deciding which. For a register whose values genuinely replace one another (a display name, a profile picture) that is often correct. For anything where both writes were intended — a cart, a set of tags, a counter — it is quietly wrong."
+  - "**CRDTs** — conflict-free replicated data types — take the other route: choose types whose merge function is commutative, associative and idempotent, so any two replicas that have seen the same updates agree, no matter what order they arrived in or how many times. There is no conflict-resolution step because the merge *is* the resolution. Counters, sets, maps, flags and ordered text all have well-studied designs."
+  - "Neither is free. LWW costs data and depends on clocks. CRDTs cost metadata — tags, version vectors, tombstones that must eventually be collected — and, more fundamentally, they can guarantee **convergence but not invariants**: nothing in a CRDT can keep a balance above zero or a seat from being sold twice. When a rule must hold globally, the answer is not a merge strategy; it is a single owner for that key."
+
+architecture:
+  svg: last-write-wins-crdt/architecture.svg
+  alt: Four strategies for concurrent writes — avoid them, last-write-wins, keep siblings, or use a CRDT — with what each loses and what each costs
+  caption: "Four options, one question: is one value meant to replace the other, or are both meant to count?"
+
+howItWorks:
+  - md: The first animation is LWW losing a write — and losing the *wrong* one, because a clock was fast. The second is an OR-Set merging the same kind of conflict with no decision to make at all.
+  - note: "concurrency is not a race you lost &mdash; it means there is genuinely no &ldquo;first&rdquo;"
+  - anim:
+      id: anim-lww
+      title: How last-write-wins loses a write
+      svg: last-write-wins-crdt/anim-lww.svg
+      alt: Animated LWW conflict where a fast clock makes an earlier write win and a later write is discarded
+      steps:
+        - say: "One shopping cart, replicated in two regions, currently holding a book. The EU host's clock runs **300 ms fast** — which is unremarkable: NTP keeps machines within tens of milliseconds on a good day, and a VM that has just migrated can be far worse."
+          hl: [ w2-eu ]
+        - say: "The regions lose contact. Both keep accepting writes, which is the point of an AP design — the customer must be able to shop."
+          unhl: [ w2-eu ]
+          text:
+            w2-caption: Partitioned. Both regions still serve, as designed.
+            w2-line-t: partition begins
+        - say: "At real time `12:00:00.100` a customer adds a **pen** in Europe. The write is stamped with the local clock, which reads `.400` — three hundred milliseconds into a future that has not happened yet."
+          hl: [ w2-eu ]
+          text:
+            w2-eu-op: adds “pen”
+            w2-eu-real: "real time: 12:00:00.100"
+            w2-eu-stamp: "stamped: 12:00:00.400"
+            w2-line-t: "12:00:00.100 — pen added (EU)"
+        - say: "At real time `.300` — two hundred milliseconds **later** — the same customer, on their phone in the US, adds a **lamp**. That replica's clock is correct, so the write is stamped `.300`."
+          hl: [ w2-us ]
+          unhl: [ w2-eu ]
+          text:
+            w2-us-op: adds “lamp”
+            w2-us-real: "real time: 12:00:00.300"
+            w2-us-stamp: "stamped: 12:00:00.300"
+            w2-line-t: "12:00:00.100 pen (EU) → 12:00:00.300 lamp (US)"
+            w2-caption: Two additions, both deliberate, two hundred milliseconds apart.
+        - say: "The partition heals and last-write-wins compares the stamps. `.400` beats `.300`, so the **pen** wins and the **lamp** is discarded — even though the lamp was added later in reality. The clock decided, and it was wrong."
+          hl: [ w2-cart ]
+          unhl: [ w2-us ]
+          fill:
+            w2-cart: "#f9e3df"
+          text:
+            w2-cart-v: "{ book, pen }"
+            w2-cart-lost: lamp — discarded, no error, no log
+            w2-cart-user: the customer sees an item vanish
+            w2-caption: The later write lost. No exception, no conflict, no trace in any log.
+        - say: "Now fix the clocks perfectly and run it again. LWW **still** gives the wrong answer, because the premise is wrong: \"add a pen\" and \"add a lamp\" were never competing values. Neither was meant to replace the other. LWW is a rule for registers, applied here to a set."
+          unhl: [ w2-cart ]
+          text:
+            w2-eu-skew: clock perfect
+            w2-cart-v: "{ book, lamp }"
+            w2-cart-lost: pen — discarded, correctly ordered, still lost
+            w2-caption: Correct clocks, correct ordering, still the wrong answer.
+        - say: "An **OR-Set** gives the only answer the customer would accept: the union. Both additions happened; both are kept; the merge needs no timestamps and no decision. That is what the rest of this page is about."
+          hl: [ w2-cart ]
+          fill:
+            w2-cart: "#e3eedc"
+          text:
+            w2-cart-rule: "rule: merge = union of adds"
+            w2-cart-v: "{ book, pen, lamp }"
+            w2-cart-lost: nothing lost
+            w2-cart-user: the cart matches what they did
+          show: [ w2-note ]
+  - anim:
+      id: anim-crdt
+      title: An OR-Set merging, with nothing to decide
+      svg: last-write-wins-crdt/anim-crdt.svg
+      alt: Animated OR-Set with tagged adds and tombstoned removes converging identically on both replicas
+      steps:
+        - say: "The same cart as a set CRDT. Each **add** records a unique tag — `book@a1` — and each **remove** records the tags it saw, not the value. Both replicas start identical."
+          hl: [ o-a, o-b ]
+        - say: "They partition. Each will now accept local updates with no coordination at all, which is exactly what an AP design promises."
+          show: [ o-cut ]
+          unhl: [ o-a, o-b ]
+          text:
+            o-caption: Partitioned. No coordination, no blocking, no errors.
+        - say: "Replica A adds a pen, tagged `a2`. The tag is unique per add — a replica id plus a counter is enough — and it is the whole mechanism: it makes every add individually identifiable."
+          hl: [ o-a ]
+          text:
+            o-a-adds: "adds: book@a1, pen@a2"
+            o-a-view: "{ book, pen }"
+        - say: "Replica B removes the book. It does not delete a value; it records the **tag it saw**, `a1`, in its removed set. The distinction looks pedantic and is the reason the next step works."
+          hl: [ o-b ]
+          unhl: [ o-a ]
+          text:
+            o-b-rem: "removed tags: {a1}"
+            o-b-view: "{ }"
+            o-caption: A remove is a statement about the add it observed, not about the value.
+        - say: "Meanwhile A — which never saw that removal — adds the book **again**, tagged `a3`. Concurrently: a remove of `a1` on one side, a fresh add of `a3` on the other."
+          hl: [ o-a ]
+          unhl: [ o-b ]
+          text:
+            o-a-adds: "adds: book@a1, pen@a2, book@a3"
+            o-a-view: "{ book, pen }"
+        - say: "The link heals and the states merge: **union the adds, union the removes, subtract**. `a1` is tombstoned, `a3` is not, so the book is present; the pen is present. Both replicas compute the same answer from the same inputs, in any order, however many times."
+          hide: [ o-cut ]
+          hl: [ o-merge ]
+          unhl: [ o-a ]
+          text:
+            o-a-adds: "adds: book@a1, pen@a2, book@a3"
+            o-a-rem: "removed tags: {a1}"
+            o-b-adds: "adds: book@a1, pen@a2, book@a3"
+            o-b-rem: "removed tags: {a1}"
+            o-a-view: "{ book, pen }"
+            o-b-view: "{ book, pen }"
+            o-result: "{ book, pen }"
+            o-caption: Add-wins, deterministically. There was never a conflict to resolve.
+        - say: "Compare a naive **2P-Set**, which tombstones *values*: the book was removed, so it can never be added again, and the user's re-add silently does nothing. The tag is what makes re-adding possible."
+          hl: [ o-note-box ]
+          unhl: [ o-merge ]
+          fill:
+            o-note-box: "#f9e3df"
+          text:
+            o-note-t: 2P-Set tombstones the VALUE — the book can never come back. OR-Set tombstones the TAG.
+            o-caption: The difference between a usable set and a frustrating one is one level of indirection.
+        - say: "The bill: those tombstones are kept forever unless you collect them, and metadata grows with the number of updates. And the hard limit — **no CRDT can enforce an invariant**. It will happily converge on a cart with twelve of an item you have three of."
+          show: [ o-hand ]
+          unhl: [ o-note-box ]
+          fill:
+            o-note-box: "#e8ece2"
+          text:
+            o-note-t: converges always · loses nothing · enforces nothing — invariants need one owner
+
+concepts:
+  - term: Concurrency
+    short: Two writes neither of which saw the other. Not a race — there is genuinely no order between them.
+    see: [ Version vector, Last-write-wins, Siblings ]
+    detail: |
+      Lamport's happens-before relation (1978) defines the only ordering a distributed system actually has: event A happens-before B if A is earlier in the same process, or A is a send whose receive precedes B, or by transitivity. If neither A → B nor B → A, they are **concurrent**, written `A ∥ B`.
+
+      Concurrency is a property of information flow, not of time. Two writes a full minute apart are concurrent if the second writer had not seen the first; two writes a microsecond apart are ordered if one read the other's result.
+
+      This is why wall-clock timestamps are a poor ordering tool: they report *time*, and the system's semantics depend on *knowledge*. Version vectors track knowledge, which is why they can tell a genuine overwrite from a genuine conflict — something timestamps can never do.
+
+      The practical consequence: before choosing a merge rule, decide whether your system can even *detect* concurrency. If it cannot, every conflict looks like a sequence, and you will discard writes without knowing it.
+
+      #### How it relates
+      - A **Version vector** detects it; **Last-write-wins** hides it; **Siblings** surface it.
+
+  - term: Last-write-wins
+    short: Resolve by keeping the value with the highest timestamp and discarding the rest. Always converges; always loses something.
+    see: [ Clock skew, Hybrid logical clock, LWW-Register, Concurrency ]
+    detail: |
+      One comparison, total order, no metadata to keep. It converges by construction, which is why it is the default in Cassandra, in Redis active-active registers and in countless hand-rolled replication schemes.
+
+      When it is genuinely right:
+
+      - The value is a **register** — a display name, a status, a profile picture — where one value truly supersedes another.
+      - A human can repeat the write if it is lost, and would notice.
+      - Writes to one key are rare, so concurrency is unlikely in the first place.
+
+      When it is wrong, and usually unnoticed:
+
+      - **Sets and collections.** Adding a pen does not supersede adding a lamp.
+      - **Counters.** Two increments become one, and the number is simply wrong.
+      - **Partial updates to a document.** A whole-document LWW discards fields the other writer changed — the classic "my edit disappeared".
+
+      Make the loss visible: count resolutions, log the discarded value, and keep it somewhere for a while. A silently discarded write is indistinguishable from a bug for everyone except the data.
+
+      #### How it relates
+      - Its correctness depends on **Clock skew**; a **Hybrid logical clock** makes it deterministic but no less lossy.
+
+  - term: Clock skew
+    short: The difference between two machines' clocks — tens of milliseconds normally, and arbitrarily large occasionally. Under LWW, it decides who wins.
+    see: [ Last-write-wins, Hybrid logical clock, "CAP & PACELC" ]
+    detail: |
+      | Source | Typical magnitude |
+      | --- | --- |
+      | NTP over the internet | 1–50 ms |
+      | NTP on a well-run LAN | 0.1–5 ms |
+      | PTP with hardware timestamps | microseconds |
+      | A VM after live migration | tens of ms to seconds |
+      | A host with a broken or unreachable NTP | unbounded, and silent |
+      | Leap-second smearing | up to ~1 s, for a day, depending on vendor |
+
+      Under LWW, skew does not cause an error — it causes a **wrong winner**, with no signal anywhere. A machine whose clock runs 300 ms fast wins every conflict it participates in, so one host quietly becomes authoritative for the whole dataset.
+
+      Worse, a clock that jumps **backwards** can make new writes appear older than existing ones, so they are discarded on arrival and the write simply does not take effect.
+
+      Mitigations: monitor offset as a first-class metric and alert on it; prefer logical or hybrid clocks for ordering; never let application code call `DateTime.UtcNow` to stamp a replicated write when the store offers its own ordering.
+
+      #### How it relates
+      - It is the hidden dependency of **Last-write-wins**, fixed in part by a **Hybrid logical clock**.
+
+  - term: Hybrid logical clock
+    short: A timestamp combining physical time with a logical counter, so it respects causality even when clocks disagree.
+    see: [ Clock skew, Version vector, Last-write-wins ]
+    detail: |
+      An HLC (Kulkarni et al., 2014) is a pair `(physical, counter)`. On a local event, take `max(local physical clock, last physical) `; if it did not advance, increment the counter. On receiving a message, take the maximum of both components. The result is close to wall-clock time — so it is human-readable and usable for range queries — while guaranteeing that if A happens-before B, then `HLC(A) < HLC(B)`.
+
+      ```
+      send:    l' = max(l, pt);          c' = (l' == l) ? c + 1 : 0
+      receive: l' = max(l, l_msg, pt);   c' = ... max of the relevant counters ...
+      ```
+
+      CockroachDB and YugabyteDB use HLCs for transaction ordering; MongoDB's cluster time is the same idea.
+
+      What it fixes: causally related writes can no longer be mis-ordered by a bad clock, so LWW stops discarding a write that demonstrably came after.
+
+      What it does not fix: **concurrent** writes are still concurrent, and LWW still picks one arbitrarily. An HLC makes the choice deterministic and causality-respecting, not lossless.
+
+      #### How it relates
+      - It repairs ordering broken by **Clock skew**; a **Version vector** detects concurrency that an HLC still flattens.
+
+  - term: Version vector
+    short: A per-replica counter map carried with a value, which can tell a genuine overwrite from a genuine conflict.
+    see: [ Concurrency, Siblings, Dotted version vector ]
+    detail: |
+      A map from replica id to a counter: `{A: 3, B: 1}`. Each replica increments its own entry when it writes. Compare two vectors:
+
+      | Comparison | Meaning |
+      | --- | --- |
+      | Every entry in X ≤ Y, at least one < | X happened-before Y — safe to overwrite |
+      | Every entry in Y ≤ X, at least one < | Y happened-before X |
+      | Identical | Same version |
+      | Each has an entry greater than the other | **Concurrent** — a real conflict |
+
+      This is the mechanism behind Dynamo-style stores: a write that includes the current version is a safe update, and a write without it — or with a concurrent one — produces siblings.
+
+      The cost is size: one entry per replica that has ever written. Dynamo bounded it by truncating old entries, which can resurrect data. **Dotted version vectors** solve it properly.
+
+      In practice you meet version vectors as an opaque token — Riak's `vclock`, an `If-Match` ETag, a `_rev` in CouchDB. Passing it back unchanged is what makes your write conditional rather than blind.
+
+      #### How it relates
+      - It detects **Concurrency**, which is what lets a store return **Siblings** instead of silently picking.
+
+  - term: Siblings
+    short: Keeping all concurrent versions and handing them to the application, which decides. Honest, and contagious.
+    see: [ Version vector, Concurrency, CRDT ]
+    detail: |
+      Riak's default, CouchDB's conflict model, and what S3 does with versioning: when a conflict is detected, nothing is thrown away. The next read returns several values.
+
+      It is the most *honest* option — no data is lost and no clock is trusted — and it moves the problem rather than solving it. Now every read path has to merge, including the ones written in a hurry three years ago, and a key that collects siblings faster than they are resolved grows without bound (Riak calls this sibling explosion, and it has taken clusters down).
+
+      When it works well:
+
+      - The merge is obvious and local: union the cart, take the max, concatenate and de-duplicate.
+      - A human can arbitrate — a document editor showing "two versions of this page".
+      - Conflicts are rare, so the merge path is an exception rather than the norm.
+
+      If you find yourself writing the same merge function at every call site, that function *is* a CRDT, and moving it into the type is strictly better.
+
+      #### How it relates
+      - They are produced when a **Version vector** detects **Concurrency**; a **CRDT** is the same merge, made part of the data type.
+
+  - term: CRDT
+    short: A data type whose merge is commutative, associative and idempotent, so replicas converge no matter the order or the duplicates.
+    see: [ State-based CRDT, Operation-based CRDT, Invariant limit ]
+    detail: |
+      Conflict-free Replicated Data Types, formalised by Shapiro, Preguiça, Baquero and Zawirski in 2011. The three algebraic properties are the entire content of the idea:
+
+      | Property | Means | Why you need it |
+      | --- | --- | --- |
+      | **Commutative** | `a ⊔ b = b ⊔ a` | Messages arrive in different orders |
+      | **Associative** | `(a ⊔ b) ⊔ c = a ⊔ (b ⊔ c)` | Replicas merge in different groupings |
+      | **Idempotent** | `a ⊔ a = a` | Messages arrive more than once |
+
+      Together they mean *strong eventual consistency*: any two replicas that have received the same set of updates are in the same state — no consensus, no coordination, no conflict-resolution callback.
+
+      It is not magic; it is a restriction. You give up arbitrary operations and accept a catalogue of types whose merges are known: counters, sets, maps, flags, registers, ordered sequences. Within that catalogue you get availability under partition with no data loss, which is the best any AP design can do.
+
+      #### How it relates
+      - It comes in **State-based** and **Operation-based** flavours, and both share the **Invariant limit**.
+
+  - term: State-based CRDT
+    short: Replicas exchange whole states and merge with a join; the state space is a lattice and the merge is its least upper bound.
+    see: [ CRDT, Operation-based CRDT, Delta CRDT ]
+    detail: |
+      A CvRDT ("convergent"): each replica holds a value in a join-semilattice, updates only ever move *up* the lattice, and `merge` takes the least upper bound of two states.
+
+      Because the merge is a lattice join, it is automatically commutative, associative and idempotent — so the transport may duplicate, reorder and redeliver with no consequence at all. Gossip is enough; no reliable broadcast, no exactly-once.
+
+      ```csharp
+      // G-Counter: a map of per-replica counts; merge takes the max of each entry
+      public sealed record GCounter(ImmutableDictionary<string, long> Counts)
+      {
+          public long Value => Counts.Values.Sum();
+
+          public GCounter Increment(string replica, long by = 1) =>
+              new(Counts.SetItem(replica, Counts.GetValueOrDefault(replica) + by));
+
+          public GCounter Merge(GCounter other) =>                    // ⊔ = per-key max
+              new(Counts.ToImmutableDictionary()
+                  .SetItems(other.Counts.Select(kv => KeyValuePair.Create(kv.Key,
+                      Math.Max(kv.Value, Counts.GetValueOrDefault(kv.Key))))));
+      }
+      ```
+
+      The weakness is bandwidth: shipping the whole state on every sync is fine for a counter and ruinous for a large set. **Delta CRDTs** fix that by shipping only the join-irreducible parts that changed.
+
+      #### How it relates
+      - It is the simplest form of a **CRDT**; **Operation-based CRDT** trades transport guarantees for smaller messages, and **Delta CRDT** gets both.
+
+  - term: Operation-based CRDT
+    short: Replicas broadcast operations rather than states; the operations commute, so any delivery order converges.
+    see: [ State-based CRDT, CRDT, Causal stability ]
+    detail: |
+      A CmRDT ("commutative"): instead of a whole state, a replica sends `add("pen", tag=a2)` or `increment(1)`. Messages are tiny, which matters for large sets and for collaborative text where every keystroke is an operation.
+
+      The price is stricter transport. Operations must be delivered **exactly once** and, for most designs, in **causal order**. The system has to provide that — a reliable causal broadcast layer, or per-replica sequence numbers plus a buffer for out-of-order arrivals — and that layer is usually more code than the CRDT itself.
+
+      | | State-based | Operation-based |
+      | --- | --- | --- |
+      | Message size | Whole state (or delta) | One operation |
+      | Transport needs | None — any order, any duplicates | Exactly-once, usually causal |
+      | Sync model | Gossip, anti-entropy | Broadcast |
+      | Typical use | Databases, caches | Collaborative editors |
+
+      In practice the line is blurred: Yjs and Automerge are op-based with state-based sync for catch-up, which is the pragmatic combination.
+
+      #### How it relates
+      - It is the dual of a **State-based CRDT** and it is what makes **Causal stability** a requirement rather than an optimisation.
+
+  - term: Delta CRDT
+    short: A state-based CRDT that ships only the part of the state that changed, keeping lattice semantics without whole-state transfers.
+    see: [ State-based CRDT, CRDT, Tombstone ]
+    detail: |
+      Almeida, Shoker and Baquero (2018). The insight: in a lattice, a mutation produces a *delta* — a small state that, joined with the old state, gives the new one. Ship the delta instead of the whole thing, join it on arrival, and all three algebraic properties still hold.
+
+      You get op-based message sizes with state-based robustness: deltas can be lost, duplicated or reordered, because joining is idempotent. Replicas keep a delta buffer and fall back to a full state transfer when a peer has been gone too long.
+
+      This is the design most production CRDT systems actually use. Akka Distributed Data ships delta-CRDTs; Redis CRDTs (Active-Active in Redis Enterprise) propagate effects rather than full keys; Automerge syncs with a compressed change set rather than whole documents.
+
+      The remaining cost is the one no variant escapes: metadata. Tags, version vectors and tombstones grow with the number of updates, and something has to collect them.
+
+      #### How it relates
+      - It is a **State-based CRDT** optimised for bandwidth; the leftover cost is the **Tombstone**.
+
+  - term: Counters
+    short: G-Counter counts up only; PN-Counter keeps an up-count and a down-count. Both merge by taking the max per replica.
+    see: [ State-based CRDT, Invariant limit, OR-Set ]
+    detail: |
+      The simplest useful CRDT, and the clearest demonstration of why naive replication fails. A plain integer with LWW merge turns two concurrent `+1`s into one `+1`. A G-Counter keeps a count **per replica** and sums them:
+
+      ```
+      A: {A:3, B:0}   +1 ->  {A:4, B:0}        value 4
+      B: {A:3, B:0}   +1 ->  {A:3, B:1}        value 4
+      merge (per-key max): {A:4, B:1}          value 5   ✓
+      ```
+
+      Decrements cannot simply subtract, because max-merge would discard them. A **PN-Counter** keeps two G-Counters, `P` and `N`, and reports `sum(P) − sum(N)`.
+
+      #### Common values
+      | Use | Type | Note |
+      | --- | --- | --- |
+      | Page views, likes | G-Counter | Monotonic by nature |
+      | Votes, score | PN-Counter | Up and down |
+      | Inventory | **Neither** | Needs `≥ 0`, which no counter can promise |
+      | Rate limiting | G-Counter per window | Approximate, and that is usually fine |
+
+      That third row is the whole of the next concept.
+
+      #### How it relates
+      - They are the canonical **State-based CRDT**, and the inventory row is the **Invariant limit**.
+
+  - term: OR-Set
+    short: An observed-remove set, where each add carries a unique tag and a remove tombstones the tags it saw. Add-wins, re-addable, deterministic.
+    see: [ Tombstone, CRDT, Siblings ]
+    detail: |
+      The default set CRDT, because the naive designs are all unusable:
+
+      | Design | Problem |
+      | --- | --- |
+      | **G-Set** (grow-only) | Nothing can ever be removed |
+      | **2P-Set** | A removed element can never be re-added |
+      | **LWW-Set** | Concurrent add and remove resolved by clock skew |
+      | **OR-Set** | Works — at the cost of a tag per add |
+
+      The tag is the whole trick. `add(x)` records `(x, unique_tag)`; `remove(x)` records every tag for `x` that this replica has **observed**. Merge unions both sets and subtracts. A concurrent add therefore survives a remove that never saw it, which gives the intuitive "add wins" semantics — the right default, because a user who just added something expects it to be there.
+
+      ```
+      A: adds {book@a1, book@a3}   removes {}
+      B: adds {book@a1}            removes {a1}
+      merge: adds {book@a1, book@a3} - removes {a1} = { book }   ✓ re-add survived
+      ```
+
+      Riak sets, Redis Enterprise sets and Automerge's maps and lists all use this shape.
+
+      #### How it relates
+      - Its removed-tag set is a **Tombstone**, and it is the type that replaces hand-merged **Siblings**.
+
+  - term: Tombstone
+    short: A record that something was deleted, kept because a replica that has not seen the delete would otherwise resurrect it.
+    see: [ OR-Set, Causal stability, Delta CRDT ]
+    detail: |
+      Deletion is the hard part of replication. If a replica simply forgets an element, the next sync with a peer that still has it will "helpfully" bring it back. So deletes are recorded as data — a removed-tag set, a `deleted: true` flag, Cassandra's per-cell tombstones.
+
+      Which means deletes **grow** the state. A set with a million adds and a million removes may hold two million entries and look empty. Known consequences:
+
+      - **Cassandra**: a query crossing many tombstones gets slower and eventually fails at `tombstone_failure_threshold`. A delete-heavy table is a classic incident.
+      - **CRDT sets**: metadata outgrows the data, so sync traffic and memory grow with history rather than with content.
+
+      Collection requires knowing that **every** replica has seen the delete — that the operation is causally stable. Without that knowledge, collecting early resurrects data, which is worse than growth. Cassandra uses `gc_grace_seconds` (10 days by default) plus repair; CRDT systems use causal stability or version-vector watermarks.
+
+      #### How it relates
+      - It is created by an **OR-Set** remove and collected only once **Causal stability** is established.
+
+  - term: Causal stability
+    short: The point at which every replica is known to have seen an update, so its metadata can safely be discarded.
+    see: [ Tombstone, Operation-based CRDT, Version vector ]
+    detail: |
+      An update is causally stable when no future update can be concurrent with it — which is knowable only once every replica has acknowledged it. Until then, its tag or tombstone must be kept, because an unseen replica could still produce something concurrent.
+
+      Establishing it requires knowing the full membership and the slowest member's progress — typically a matrix of version vectors, or a watermark gossiped around the cluster. Two uncomfortable consequences:
+
+      - **One offline replica blocks collection for everyone.** A laptop that has been shut for a month keeps a month of tombstones alive across the system.
+      - **Membership must be known.** Open systems with transient clients — browsers in a collaborative editor — cannot establish it, which is why they use a time-based heuristic instead and accept the small risk.
+
+      Practical compromises: a grace period (Cassandra's `gc_grace_seconds` with mandatory repair inside it); evicting replicas that fall too far behind and forcing a full state transfer when they return; periodic compaction into a fresh snapshot that drops history altogether.
+
+      #### How it relates
+      - It is the precondition for collecting a **Tombstone**, and it is tracked with **Version vector**-style metadata.
+
+  - term: Sequence CRDT
+    short: An ordered list where concurrent inserts at the same position resolve deterministically. What collaborative text editors run on.
+    see: [ Operation-based CRDT, Tombstone, CRDT ]
+    detail: |
+      Text is the hardest common case: two people typing at the same offset must converge on the same string, and "position 7" means different things once someone else has inserted at position 3.
+
+      Sequence CRDTs give every character a stable identity instead of an index — a dense, totally ordered id (RGA, LSEQ, Logoot, Fugue) such that a new id can always be generated between two existing ones. Inserts reference neighbouring ids rather than offsets, so concurrent edits interleave deterministically; deletes tombstone the character.
+
+      | Library | Approach | Notes |
+      | --- | --- | --- |
+      | **Yjs** | YATA, op-based | Fast, compact; widely used in editors |
+      | **Automerge** | RGA-like, columnar storage | Whole-document JSON CRDT with history |
+      | **Loro, Collabs** | Fugue / newer designs | Better interleaving behaviour |
+
+      Caveats worth knowing before adopting one: the document carries history, so a long-lived file can be far larger than its text; "deterministic" is not "what the user expected" when two people edit the same word; and rich-text formatting is substantially harder than plain text, with marks and ranges needing their own CRDT treatment.
+
+      #### How it relates
+      - It is an **Operation-based CRDT** in practice, and its deletes are **Tombstone**s like any other.
+
+  - term: Invariant limit
+    short: CRDTs guarantee that replicas agree. They cannot guarantee that what they agree on is allowed.
+    see: [ CRDT, Counters, "CAP & PACELC" ]
+    detail: |
+      A PN-Counter will happily converge to −3. An OR-Set will converge to a set of eleven seats on a ten-seat flight. Both are *correct* CRDT behaviour: convergence is a statement about agreement, not about validity.
+
+      Anything requiring a **global invariant** — a non-negative balance, a unique username, a capacity limit, a uniqueness constraint — needs coordination at the moment of the write. That is the CAP trade, and no data type removes it.
+
+      The usual accommodations:
+
+      | Need | Approach |
+      | --- | --- |
+      | Stock, seats, balance | Single owner per key, or reserve a quota per region (escrow) |
+      | Unique username | One global authority for the namespace |
+      | Spend limits | Per-region budget, reconciled centrally — overshoot bounded by the budget |
+      | Approximate limits | A CRDT counter and an accepted error margin |
+
+      **Escrow** is the underrated middle: pre-allocate 100 units of a 1,000-unit stock to each of ten regions. Each region sells its allocation without coordinating; only redistribution needs it. The invariant holds globally, availability stays local.
+
+      #### How it relates
+      - It is the boundary of every **CRDT**, visible most clearly in **Counters**, and it is the same trade **CAP & PACELC** describes.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: "if you are writing the same merge function at three call sites, that function wants to be a type"
+  groups:
+    - group: "Make LWW honest"
+      items:
+        - lang: csharp
+          code: |
+            // If you must use LWW, at least make the loss visible and the clock explicit.
+            public sealed record Versioned<T>(T Value, long Hlc, string Replica);
+
+            public Versioned<T> Resolve<T>(Versioned<T> a, Versioned<T> b)
+            {
+                if (a.Hlc == b.Hlc && a.Replica == b.Replica) return a;
+
+                var (winner, loser) = (a.Hlc, a.Replica).CompareTo((b.Hlc, b.Replica)) >= 0
+                    ? (a, b) : (b, a);                       // replica id breaks exact ties
+
+                _metrics.Increment("lww.resolved");
+                _conflictLog.Record(loser);                  // keep it: someone will ask
+                return winner;
+            }
+          what: "A deterministic tie-break, a counter and the discarded value kept somewhere readable."
+        - lang: promql
+          code: |
+            # clock offset is a correctness metric when you use LWW — treat it like one
+            max(abs(node_timex_offset_seconds)) > 0.05
+
+            # writes discarded by conflict resolution
+            rate(lww_resolved_total[5m])
+          what: "Under LWW, a drifting clock is a data-loss bug. Alert on it as one."
+    - group: "Counters that survive concurrency"
+      items:
+        - lang: csharp
+          code: |
+            // PN-Counter: two grow-only counters, merged per-replica by max
+            public sealed record PnCounter(
+                ImmutableDictionary<string, long> P,
+                ImmutableDictionary<string, long> N)
+            {
+                public static readonly PnCounter Empty = new(
+                    ImmutableDictionary<string, long>.Empty,
+                    ImmutableDictionary<string, long>.Empty);
+
+                public long Value => P.Values.Sum() - N.Values.Sum();
+
+                public PnCounter Add(string replica, long by) => by >= 0
+                    ? this with { P = Bump(P, replica, by) }
+                    : this with { N = Bump(N, replica, -by) };
+
+                public PnCounter Merge(PnCounter other) =>
+                    new(MaxMerge(P, other.P), MaxMerge(N, other.N));
+
+                static ImmutableDictionary<string, long> Bump(
+                    ImmutableDictionary<string, long> m, string k, long by) =>
+                    m.SetItem(k, m.GetValueOrDefault(k) + by);
+
+                static ImmutableDictionary<string, long> MaxMerge(
+                    ImmutableDictionary<string, long> a, ImmutableDictionary<string, long> b) =>
+                    a.ToBuilder() is var builder && b.Aggregate(builder, (acc, kv) =>
+                    {
+                        acc[kv.Key] = Math.Max(acc.GetValueOrDefault(kv.Key), kv.Value);
+                        return acc;
+                    }).ToImmutable();
+            }
+          what: "Merge is per-replica max, which is why it is commutative, associative and idempotent."
+        - lang: python
+          code: |
+            from dataclasses import dataclass, field
+
+            @dataclass(slots=True)
+            class PNCounter:
+                p: dict[str, int] = field(default_factory=dict)
+                n: dict[str, int] = field(default_factory=dict)
+
+                @property
+                def value(self) -> int:
+                    return sum(self.p.values()) - sum(self.n.values())
+
+                def add(self, replica: str, by: int) -> None:
+                    target = self.p if by >= 0 else self.n
+                    target[replica] = target.get(replica, 0) + abs(by)
+
+                def merge(self, other: "PNCounter") -> "PNCounter":
+                    mx = lambda a, b: {k: max(a.get(k, 0), b.get(k, 0)) for k in a | b}
+                    return PNCounter(mx(self.p, other.p), mx(self.n, other.n))
+          what: "The same lattice join in fifteen lines — merge must never subtract, only take the max."
+    - group: "OR-Set"
+      items:
+        - lang: csharp
+          code: |
+            public sealed record OrSet<T>(
+                ImmutableHashSet<(T Value, Guid Tag)> Adds,
+                ImmutableHashSet<Guid> Removed) where T : notnull
+            {
+                public IEnumerable<T> Values =>
+                    Adds.Where(a => !Removed.Contains(a.Tag)).Select(a => a.Value).Distinct();
+
+                public OrSet<T> Add(T value) =>
+                    this with { Adds = Adds.Add((value, Guid.NewGuid())) };   // a NEW tag each time
+
+                public OrSet<T> Remove(T value) =>                            // only observed tags
+                    this with { Removed = Removed.Union(
+                        Adds.Where(a => EqualityComparer<T>.Default.Equals(a.Value, value))
+                            .Select(a => a.Tag)) };
+
+                public OrSet<T> Merge(OrSet<T> other) =>
+                    new(Adds.Union(other.Adds), Removed.Union(other.Removed));
+            }
+          what: "Add-wins by construction: a concurrent add has a tag the remove never observed."
+        - lang: bash
+          code: |
+            # Redis Enterprise Active-Active: the types are CRDTs, so this just works
+            # region EU
+            SADD cart:42 pen
+            # region US, concurrently, while partitioned
+            SADD cart:42 lamp
+            # after merge
+            SMEMBERS cart:42   # 1) book  2) pen  3) lamp   -- union, nothing lost
+
+            INCRBY views:home 1   # counters merge as PN-Counters across regions
+          what: "Sets and counters converge by union and sum; plain `SET` is still LWW."
+    - group: "Collaborative documents"
+      items:
+        - lang: markup
+          code: |
+            import * as Y from 'yjs'
+
+            const doc  = new Y.Doc()
+            const text = doc.getText('body')
+            text.insert(0, 'Hello world')
+
+            // the update is a small binary delta, safe to send over anything
+            const update = Y.encodeStateAsUpdate(doc)
+
+            // on the other side, in any order, any number of times
+            Y.applyUpdate(remoteDoc, update)       // idempotent and commutative
+          what: "A sequence CRDT: concurrent edits interleave deterministically with no merge code."
+        - lang: python
+          code: |
+            # Automerge: whole-document JSON CRDT with history
+            import automerge
+
+            doc = automerge.init()
+            with doc.transaction() as tx:
+                tx["cart"] = ["book"]
+                tx["cart"].append("pen")
+
+            changes = automerge.get_changes(automerge.init(), doc)   # ship these
+            merged  = automerge.merge(other_doc, doc)                # converges either way
+          what: "Documents merge by type, not by a callback. The history is kept, which is the size cost."
+    - group: "Escrow — an invariant without coordination"
+      items:
+        - lang: csharp
+          code: |
+            // 1,000 units of stock, split as local allocations. Each region sells its own.
+            record Escrow(string Region, long Allocated, long Sold)
+            {
+                public long Available => Allocated - Sold;
+                public bool TrySell(long qty) => qty <= Available;   // no coordination at all
+            }
+
+            // only redistribution needs coordination, and it is rare and asynchronous
+            // total sold can never exceed total allocated -> the global invariant holds
+          what: "The standard way to keep a hard limit while staying available — bounded local authority."
+
+prosCons:
+  good:
+    heading: "What CRDTs give you"
+    items:
+      - "Writes always succeed locally: no coordination, no quorum, no waiting for another region."
+      - "Convergence is guaranteed by the type, so there is no conflict-resolution callback to get wrong."
+      - "Message loss, duplication and reordering are harmless — gossip is a sufficient transport for state-based types."
+      - "They work offline, which is what makes local-first and collaborative applications possible at all."
+      - "Well-studied catalogue: counters, sets, maps, flags, registers and sequences all have known designs."
+      - "Available in production systems — Riak, Redis Enterprise, Akka Distributed Data, Yjs, Automerge."
+  bad:
+    heading: "What they cost"
+    items:
+      - "Metadata grows with the number of updates, not the size of the data — tags, vectors, tombstones."
+      - "Tombstones can only be collected once every replica has seen the delete, and one absent replica blocks it."
+      - "No global invariant is possible: no non-negative balance, no uniqueness, no capacity limit."
+      - "You are restricted to the catalogue; an arbitrary business operation is usually not a CRDT."
+      - "\"Deterministic\" is not \"what the user expected\" — converged text can read oddly after concurrent edits."
+      - "Debugging means reasoning about lattices and causal history, which is a real step up in difficulty."
+
+useCases:
+  - title: Shopping cart across regions
+    body: "The canonical Dynamo example. Adds are an OR-Set so no item is ever silently dropped; the user may occasionally see a removed item return after a partition, which is a far better failure than a purchase vanishing. Quantity caps stay in checkout, where coordination happens anyway."
+  - title: Collaborative editing
+    body: "Yjs or Automerge in the client, with a relay server that does not need to understand the document. Every participant edits offline, merges on reconnect, and no operational-transform server is required — which is the architectural simplification that made this pattern spread."
+  - title: Presence, likes and view counts
+    body: "G-Counters per region summed for display. Exactness is not required and coordination would be absurd at the volume involved. The number is eventually right and always available, which is the correct trade for a like count."
+  - title: Mobile and offline-first apps
+    body: "The device is a replica. Edits apply locally with no network, and sync on reconnect merges by type rather than by a hand-written three-way merge with a conflict dialog nobody reads."
+  - title: Feature flags and configuration at the edge
+    body: "An LWW-Register per flag, propagated to hundreds of edge locations. Flags genuinely are registers — a new value replaces the old — so LWW is correct here, and the only requirement is a sane clock or a monotonic version from the control plane."
+
+when:
+  note: "ask whether the two writes were meant to replace each other, or to both count"
+  good:
+    heading: "Use LWW when…"
+    items:
+      - "The value is a register and a new one genuinely supersedes the old: display name, avatar, status, config value."
+      - "Concurrent writes to one key are rare, and a lost one is recoverable by repeating it."
+      - "You have logical or hybrid clocks, so causally ordered writes are never mis-ordered."
+      - "The merge must be cheap and stateless — an edge cache, a config fan-out, a denormalised projection."
+      - "Both writers are the same user on two devices, so a lost write is a small annoyance rather than lost business."
+  bad:
+    heading: "Use a CRDT instead when…"
+    items:
+      - "Both writes were intended to count: carts, tag sets, counters, collaborative documents."
+      - "Clients work offline and must merge on reconnect without asking the user to arbitrate."
+      - "You are already writing the same merge function at several call sites — move it into the type."
+      - "Losing a write silently would be a data-integrity incident rather than an inconvenience."
+      - "Writes originate in several regions and **CAP & PACELC** has already pushed you to an AP design."
+
+gotchas:
+  items:
+    - mistake: "LWW on a whole document."
+      why: "Two users editing different fields produce two full documents; the loser's field changes vanish with it. The classic \"my edit disappeared\" bug, and it leaves no trace anywhere."
+      fix: "Merge per field, or use a map CRDT where each field is its own register. If you must do whole-document LWW, log the discarded version."
+    - mistake: "Trusting `DateTime.UtcNow` to order replicated writes."
+      why: "A host 300 ms fast wins every conflict it is in; a host that jumps backwards has its writes discarded on arrival. Neither produces an error — only wrong data."
+      fix: "Use the store's own ordering, or a hybrid logical clock. Monitor clock offset and alert on it as a correctness signal."
+    - mistake: "A counter stored as a plain integer with LWW merge."
+      why: "Two concurrent `+1`s converge to `+1`. The count is simply wrong, drifts further with every conflict, and nothing reconciles it."
+      fix: "A G-Counter or PN-Counter — per-replica counts merged by max. Never merge counters by comparing totals."
+    - mistake: "Using a 2P-Set or LWW-Set for anything users touch."
+      why: "2P-Set makes a removed element permanently un-addable; LWW-Set resolves a concurrent add and remove by clock skew. Both produce behaviour users experience as broken."
+      fix: "Use an OR-Set. The tag per add is what makes re-adding work and gives add-wins semantics."
+    - mistake: "Never collecting tombstones."
+      why: "A set with a million adds and a million removes holds two million entries and looks empty. In Cassandra the reads get slower until queries fail at the tombstone threshold."
+      fix: "Establish causal stability or a grace period plus repair, and alert on metadata size relative to live data."
+    - mistake: "Collecting tombstones too early."
+      why: "A replica that has not seen the delete re-introduces the element on the next sync. Deleted data comes back, which is worse than unbounded growth and far harder to explain."
+      fix: "Only collect once every replica has acknowledged — or run repair inside the grace window religiously, as Cassandra requires."
+    - mistake: "Expecting a CRDT to enforce a limit."
+      why: "A PN-Counter converges to −3 without complaint and an OR-Set will hold eleven seats on a ten-seat flight. Convergence is agreement, not validity."
+      fix: "Coordinate at the write for real invariants — a single owner per key — or use escrow to pre-allocate local budgets that sum to the global limit."
+    - mistake: "Shipping whole CRDT states on every change."
+      why: "A state-based set with 100,000 entries transferred on every update saturates the link and makes sync time grow with data size rather than with change rate."
+      fix: "Use delta-CRDTs, or an op-based design with a causal broadcast layer, with full state transfer only as a catch-up path."
+
+alternatives:
+  columns: [ Strategy, "Loses data?", "Needs clocks?", "Metadata", "Key difference vs CRDT" ]
+  rows:
+    - self: true
+      cells: [ "**CRDT**", "No", "No", "Tags, vectors, tombstones", "—" ]
+    - cells: [ "**Last-write-wins**", "Yes, silently", "Yes, critically", "One timestamp", "Trivial to implement; the loss is invisible" ]
+    - cells: [ "**Siblings**", "No", "No", "Version vector per value", "Every reader merges by hand; unbounded if unresolved" ]
+    - cells: [ "**Single writer per key**", "No", "No", "None", "No conflicts at all; cross-region writes pay a round trip" ]
+    - cells: [ "**Consensus (Raft, Paxos)**", "No", "No", "A log", "Enforces invariants; unavailable on the minority side of a split" ]
+    - cells: [ "**Operational transform**", "No", "No", "Server-held history", "Comparable results for text; needs a central server, which CRDTs do not" ]
+  notes:
+    - "**Pick a single writer per key** whenever the data has a natural owner — a tenant, a user, a region. It removes the whole category."
+    - "**Pick consensus** when an invariant must hold: balances, seats, uniqueness. Then accept the availability cost deliberately."
+    - "**Pick LWW** for genuine registers with logical clocks, and log what it discards."
+    - "**Pick siblings** when a human can arbitrate and conflicts are rare enough that they will actually look."
+
+resources:
+  - url: https://inria.hal.science/inria-00555588/document
+    title: "A comprehensive study of Convergent and Commutative Replicated Data Types"
+    why: "Shapiro et al. 2011 — the foundational catalogue, with the lattice argument and every classic type."
+  - url: https://crdt.tech/
+    title: "crdt.tech"
+    why: "A maintained index of papers, implementations and libraries, and the fastest way to find a type that fits."
+  - url: https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf
+    title: "Dynamo: Amazon's Highly Available Key-value Store"
+    why: "Where version vectors, siblings and the shopping-cart example entered mainstream practice."
+  - url: https://jepsen.io/analyses/redis-raft-1b3fbf6
+    title: "Jepsen analyses"
+    why: "What conflict resolution does under real partitions, measured rather than claimed."
+  - url: https://automerge.org/docs/under-the-hood/merge_rules/
+    title: "Automerge — merge rules"
+    why: "A production JSON CRDT explaining exactly what happens to each type on a concurrent change."

@@ -1,0 +1,655 @@
+title: CAP & PACELC
+slug: cap-pacelc
+tagline: During a partition you choose. The rest of the time you are still choosing — just about latency.
+asof: Dec 2026 · CAP (Brewer 2000, proved 2002) · PACELC (Abadi 2010/2012)
+description: "CAP and PACELC cheatsheet: what the CAP theorem actually says, why 'pick two of three' is wrong, how PACELC adds the latency-versus-consistency choice you make on every request, quorums, session guarantees and where real databases sit."
+aliases:
+  - CAP & PACELC
+  - CAP theorem
+  - CAP
+  - PACELC
+  - consistency availability partition tolerance
+keywords:
+  - cap
+  - pacelc
+  - consistency
+  - availability
+  - partition
+  - quorum
+  - linearizability
+  - distributed-systems
+  - replication
+related: [ eventual-consistency, wide-column-database, optimistic-locking ]
+category: "Data & databases"
+
+overview:
+  - "CAP is a statement about one specific moment: when the network splits a replicated system in two, a node that cannot reach its peers must either answer anyway — risking an answer that disagrees with the other side — or refuse to answer. It cannot do both. That is the whole theorem, and it was proved by Gilbert and Lynch in 2002 for the strict definitions of consistency (linearizability) and availability (every non-failing node answers)."
+  - "The popular reading — \"pick two of C, A and P\" — is wrong in a way that matters. Partition tolerance is not a property you choose; partitions are something the network does to you. A distributed system has to tolerate them in the sense of continuing to exist, so the real choice is binary and only arises during a partition: give up consistency, or give up availability, for the duration."
+  - "PACELC, from Daniel Abadi, adds the half that CAP leaves out and that dominates daily life: **if P, then A or C; else, L or C**. With the network perfectly healthy, a system that wants strong consistency across replicas must still coordinate before answering, and coordination costs a round trip — 1 ms within a datacentre, 90 ms between continents. You pay that on every request, not on the rare bad day."
+  - "In practice the useful questions are narrower than the theorems. What does this specific operation need — linearizability, causal order, read-your-writes, or eventual convergence? What should happen on the minority side of a split: errors, or stale answers? And what reconciles the divergence afterwards? Most systems end up mixing: a quorum read for the balance, a local read for the avatar."
+
+architecture:
+  svg: cap-pacelc/architecture.svg
+  alt: The PACELC decision tree — availability or consistency during a partition, latency or consistency otherwise — with real databases placed in the four combinations
+  caption: Two questions, not one. The second applies to every request your system has ever served.
+
+howItWorks:
+  - md: The first animation is CAP — one partition, two possible answers, and what each costs when the network heals. The second is the PACELC "else" branch, where the network is perfectly healthy and the choice is still there.
+  - note: "the question is never \"is this system CP or AP\" &mdash; it is \"what does *this operation* need\""
+  - anim:
+      id: anim-partition
+      title: What a partition forces
+      svg: cap-pacelc/anim-partition.svg
+      alt: Animated partition of a three-node cluster, contrasting the CP response with the AP response
+      steps:
+        - say: "Three replicas of one value, two regions: two nodes in Europe, one in Virginia. A write goes to a quorum, both regions read the same `x = 1`, and nobody is thinking about CAP."
+          hl: [ p-dc1, p-dc2 ]
+        - say: "The transatlantic link fails. Each side can see itself and not the other — and, crucially, **cannot tell whether the far side is dead or merely unreachable**. That ambiguity is the whole source of the problem."
+          show: [ p-cut ]
+          hl: [ p-link ]
+          unhl: [ p-dc1, p-dc2 ]
+          fill:
+            p-dc2: "#f9e3df"
+          text:
+            p-link-t: "replication: BROKEN"
+            p-mode: partitioned — now you must choose
+            p-caption: Neither side knows if the other is dead or just unreachable.
+        - say: "**Choice one — CP.** The minority side refuses. Node 3 cannot reach a quorum, so it answers errors rather than risk serving something the majority has moved past. The US client is down; the data is never wrong."
+          hl: [ p-n3 ]
+          unhl: [ p-link ]
+          fill:
+            p-n3: "#f9e3df"
+          text:
+            p-c2-s: 503 unavailable
+            p-n3-v: refuses
+            p-mode: CP — consistency kept
+            p-eu: "EU: reads and writes, quorum of 2 of 3"
+            p-us: "US: errors — no quorum reachable"
+            p-cons: one value of x, always
+            p-cost: "cost: the US is down for the whole partition"
+            p-after: "when it heals: node 3 catches up, nothing to merge"
+        - say: "The majority carries on. Node 1 and node 2 still form a quorum, so EU writes `x = 2` and the system is, from Europe's point of view, entirely healthy. This asymmetry is what a CP system means by *available*: a majority of nodes, not all of them."
+          hl: [ p-dc1 ]
+          unhl: [ p-n3 ]
+          text:
+            p-c1-s: set x = 2 → OK
+            p-n1-v: x = 2
+            p-n2-v: x = 2
+            p-caption: Majority serves, minority refuses. Half your users are down.
+        - say: "**Choice two — AP.** Rewind. Node 3 accepts reads and writes on its own authority: the US client writes `x = 3` and is served normally. Both regions are up. Neither is lying — they simply know different things."
+          hl: [ p-n3, p-dc2 ]
+          unhl: [ p-dc1 ]
+          fill:
+            p-n3: "#fbf3c4"
+            p-dc2: "#fbf3c4"
+          text:
+            p-c2-s: set x = 3 → OK
+            p-n3-v: x = 3
+            p-mode: AP — availability kept
+            p-eu: "EU: reads and writes → x = 2"
+            p-us: "US: reads and writes → x = 3"
+            p-cons: two values of x, both “correct”
+            p-cost: "cost: the divergence is now yours to resolve"
+            p-after: "when it heals: 2 vs 3 — somebody must decide"
+            p-caption: Both sides up, both sides right, and they disagree.
+        - say: "The link comes back and the bill arrives: `x = 2` and `x = 3`, with no record of which should win. Something must decide — last-write-wins by timestamp, a CRDT that merges by construction, or a human looking at a conflict queue."
+          hl: [ p-link ]
+          unhl: [ p-n3, p-dc2 ]
+          hide: [ p-cut ]
+          text:
+            p-link-t: "replication: healed"
+            p-mode: reconciliation — the deferred cost of AP
+            p-cons: "conflict: 2 vs 3"
+            p-after: "LWW loses a write; a CRDT merges; a human is slow"
+            p-caption: AP does not avoid the cost. It moves it to after the partition.
+        - say: "Which is right depends on the operation, not the system. \"Did this coupon get used?\" must be CP — serving a stale *no* costs real money. \"How many likes?\" can be AP all day; converging a few seconds later harms nobody."
+          unhl: [ p-link ]
+          text:
+            p-mode: the choice belongs to the operation
+            p-caption: Most real systems are CP for some keys and AP for others.
+        - say: "And the part the diagram cannot show: **you never chose P**. The partition happened. CAP only tells you what the system is permitted to do once it has — which is why \"pick two of three\" is a misreading."
+          show: [ p-note ]
+  - anim:
+      id: anim-else
+      title: The ELSE branch, where you actually live
+      svg: cap-pacelc/anim-else.svg
+      alt: Animated latency-versus-consistency trade with a healthy network, from W=1 through quorum to bounded staleness
+      steps:
+        - say: "No partition. Every link is healthy, every node is up. A writer in Europe sets `x = 2`; a reader in Virginia will ask for `x` a moment later. Replication between them takes 90 ms, because the Atlantic is wide and light is finite."
+          hl: [ n-eu ]
+        - say: "With `W = 1` the EU replica acknowledges as soon as it has the write — **2 ms**. Excellent latency, and the system is behaving exactly as configured."
+          text:
+            n-eu-v: x = 2
+            n-w-ack: ack in 2 ms
+            n-caption: Acknowledged locally in 2 ms. Replication is still in flight.
+          fill:
+            n-eu: "#e3eedc"
+        - say: "Thirty milliseconds later the US reader asks. Replication has not arrived — it needs 90 ms — so the reader is served `x = 1`. **This is not a bug, a partition or a failure.** It is the configuration doing what it was asked."
+          hl: [ n-us, n-r ]
+          unhl: [ n-eu ]
+          fill:
+            n-us: "#fbf3c4"
+          text:
+            n-r-saw: "saw: x = 1"
+            n-us-v: x = 1 (90 ms behind)
+            n-caption: A stale read with a perfectly healthy network. This is the L in PACELC.
+        - say: "Turn the dial the other way: `W = 2` of 3 means the write is not acknowledged until a quorum has it — and the nearest second replica is across the ocean. The write now takes **92 ms**, and the writer feels every millisecond."
+          hl: [ n-w, n-us ]
+          unhl: [ n-r ]
+          fill:
+            n-us: "#e3eedc"
+          text:
+            n-w-mode: W = 2 of 3
+            n-w-ack: ack in 92 ms
+            n-us-v: x = 2
+            n-caption: Consistency bought with a cross-ocean round trip, on every write.
+        - say: "Now the reader sees `x = 2` whichever replica it asks, because `R + W > N` guarantees the read set and the write set overlap by at least one node. That inequality is the entire mechanism: overlap, not magic."
+          hl: [ n-r ]
+          unhl: [ n-w, n-us ]
+          text:
+            n-r-mode: R = 2 of 3
+            n-r-saw: "saw: x = 2"
+            n-caption: R + W > N. The sets overlap, so somebody in the read set has the write.
+        - say: "There is a middle setting that is often the right one. **Bounded staleness** promises \"no more than k versions or t seconds behind\" — a 2 ms local read with a stated upper bound on how wrong it can be. Cosmos DB exposes it directly; a read replica with monitored lag is the same idea by hand."
+          hl: [ n-dial ]
+          unhl: [ n-r ]
+          text:
+            n-caption: "Bounded staleness: local latency, with the staleness written down rather than hoped for."
+        - say: "The point of PACELC: a partition might cost you an hour a year, while **this** trade is charged on every request ever served. A team that has argued about CP versus AP and never measured its replication lag has been debating the rarer half."
+          show: [ n-score, n-note ]
+          unhl: [ n-dial ]
+
+concepts:
+  - term: Partition
+    short: A network split where some nodes cannot reach others, and no one can tell the difference between a dead peer and an unreachable one.
+    see: [ CAP theorem, Split brain, Availability ]
+    detail: |
+      A partition is not only a cut cable. Anything that makes a node unreachable within the timeout the system uses looks identical from the inside:
+
+      | Cause | Typical duration |
+      | --- | --- |
+      | Switch or link failure, BGP flap | seconds to hours |
+      | A misapplied firewall or security-group rule | until someone notices |
+      | GC pause, VM migration, CPU steal | 100 ms to tens of seconds |
+      | Overload: queues full, timeouts firing | as long as the load lasts |
+      | One-way reachability (asymmetric routes) | the nastiest, because A sees B but B does not see A |
+
+      This is why "we will just avoid partitions" is not a design. Jepsen's testing has found partition-related correctness bugs in nearly every distributed database it has examined, usually not because the vendor was careless but because the failure modes are genuinely subtle — especially partial and asymmetric partitions.
+
+      The detection mechanism is always a timeout, and a timeout cannot distinguish *slow* from *dead*. Every consequence in CAP follows from that single undecidable question.
+
+      #### How it relates
+      - It is the P in the **CAP theorem**; mishandled it produces **Split brain**.
+
+  - term: Availability
+    short: In CAP's strict sense, every request to a non-failing node returns a non-error response. Stricter than any SLA you have ever written.
+    see: [ CAP theorem, Harvest and yield, Partition ]
+    detail: |
+      Gilbert and Lynch's definition is deliberately extreme: *every* request to *every* non-failing node must eventually return a non-error result. One node returning `503` makes the system unavailable by that definition, even if 99 others are serving happily.
+
+      Operational availability is a different thing — a percentage over a window, measured at the edge, with a budget. A "CP" system like CockroachDB or etcd can have five-nines operational availability while being, in CAP terms, not available at all: during a partition the minority refuses, and in CAP that is enough to disqualify it.
+
+      Reading the theorem with the operational definition in mind is where most confusion starts. When someone says "we need AP because we need high availability", the useful question is: *on the minority side of a split, would you rather serve an error or a possibly-wrong answer?* That is a product question with a concrete answer, and it is the only one CAP asks.
+
+      #### How it relates
+      - It is the A in the **CAP theorem**; the useful middle ground is **Harvest and yield**.
+
+  - term: Linearizability
+    short: The strong consistency CAP means — every operation appears to take effect instantaneously, in real-time order, on a single copy of the data.
+    see: [ CAP theorem, Quorum, Causal consistency, Clock-based ordering ]
+    detail: |
+      The intuition: as soon as a write completes, every subsequent read — by anybody, anywhere — sees it or something later. The system behaves as though there is one copy, even though there are five.
+
+      It is stronger than "serializable", and the two are often confused:
+
+      | Guarantee | About | Example |
+      | --- | --- | --- |
+      | **Linearizability** | A single object, real-time order | A compare-and-set on one key |
+      | **Serializability** | Multiple objects, some serial order | A transaction over three tables |
+      | **Strict serializability** | Both | Spanner's default |
+      | **Sequential consistency** | Some order, same for everyone, not necessarily real-time | Easier, and usually enough |
+
+      The cost is coordination. A linearizable read must confirm it is not reading from a stale replica, which means contacting a quorum or holding a lease — a round trip, charged every time, which is exactly the EC in PACELC.
+
+      #### How it relates
+      - It is the C in both the **CAP theorem** and PACELC, usually implemented with a **Quorum** or **Clock-based ordering**.
+
+  - term: CAP theorem
+    short: During a network partition, a replicated system can be linearizable or available to every node, but not both.
+    see: [ Partition, Availability, Linearizability, The two-of-three myth ]
+    detail: |
+      Brewer stated it as a conjecture in 2000; Gilbert and Lynch proved it in 2002. The proof is short and worth internalising, because it shows the result is not about engineering effort:
+
+      1. The network splits nodes into G1 and G2.
+      2. A client writes `x = 2` to G1. For *availability*, G1 must answer without hearing from G2.
+      3. A client reads `x` from G2. For *availability*, G2 must answer without hearing from G1.
+      4. G2 has no way of knowing about the write. It returns the old value.
+      5. That violates linearizability. Therefore you cannot have both.
+
+      What the theorem does **not** say, and is routinely claimed to:
+
+      - It does not say anything about a healthy network.
+      - It does not classify whole databases; it constrains individual operations.
+      - It does not mean an AP system is inconsistent, only that it is not linearizable during a partition.
+      - It does not mean a CP system goes down: the majority keeps serving.
+
+      Brewer's own 2012 retrospective, *CAP Twelve Years Later*, is the best correction to the folklore — including his point that the 2-of-3 framing was always misleading.
+
+      #### How it relates
+      - It constrains behaviour during a **Partition**; **PACELC** extends it to the rest of the time.
+
+  - term: The two-of-three myth
+    short: "\"Pick two of C, A and P\" — the popular summary, and the main reason the theorem is misapplied."
+    see: [ CAP theorem, PACELC, Partition ]
+    detail: |
+      Three things are wrong with it.
+
+      **P is not a choice.** Partitions are events, not design options. "We picked CA" usually means "we have one node", or "we have not thought about what happens when the link drops" — and the second case is where outages come from.
+
+      **The choice is temporary.** A CP system is only unavailable *during* a partition, on the minority side. The rest of the time it is both consistent and available. Treating CP as a permanent handicap, or AP as a permanent flaw, misreads the scope.
+
+      **It is not binary per system.** DynamoDB offers eventually consistent and strongly consistent reads on the same table. Cassandra sets consistency per query. Cosmos DB has five levels. The honest question is per operation: a balance check and an avatar lookup in the same application can and should sit on different points.
+
+      A better summary: *when the network splits, does this operation return an error or a possibly stale answer?*
+
+      #### How it relates
+      - It is the misreading of the **CAP theorem** that **PACELC** was partly written to correct.
+
+  - term: PACELC
+    short: "If Partition, then Availability or Consistency; Else, Latency or Consistency. The second half is the one you pay for daily."
+    see: [ CAP theorem, Quorum, Bounded staleness ]
+    detail: |
+      Daniel Abadi's 2010 formulation, published in IEEE Computer in 2012. The insight is that CAP covers a rare case while saying nothing about the common one — and the common one has the same shape.
+
+      With a perfectly healthy network, a system that answers from one replica is fast and may be behind; a system that coordinates before answering is correct and pays a round trip. Within a datacentre that is ~1 ms; across regions, 30–150 ms. On every request.
+
+      #### Classifying real systems
+      | System | Partition | Else | Note |
+      | --- | --- | --- | --- |
+      | Cassandra, Riak, Dynamo | PA | EL | Tunable; defaults favour latency |
+      | DynamoDB | PA | EL | Strongly-consistent reads opt into EC per call |
+      | MongoDB | PA | EC | Writes go to a primary; read concern tunes it |
+      | Cosmos DB | PC | EL | Five levels, including bounded staleness |
+      | Spanner, CockroachDB | PC | EC | Pays latency for strict serializability |
+      | etcd, ZooKeeper | PC | EC | Minority refuses, by design |
+
+      Treat the labels as defaults, not identities: nearly all of these are tunable per operation, and that is the point.
+
+      #### How it relates
+      - It extends the **CAP theorem** past the partition; the EL/EC dial is usually a **Quorum** setting or **Bounded staleness**.
+
+  - term: Quorum
+    short: Requiring R replicas to answer a read and W to acknowledge a write, so that R + W > N forces the sets to overlap.
+    see: [ Linearizability, PACELC, Convergence ]
+    detail: |
+      With N replicas, if every read consults R and every write is acknowledged by W, and `R + W > N`, then any read set shares at least one node with any write set — so a read cannot miss a completed write.
+
+      #### Common configurations
+      | N | W | R | Overlap? | Character |
+      | --- | --- | --- | --- | --- |
+      | 3 | 1 | 1 | no | Fastest; stale reads expected |
+      | 3 | 2 | 2 | yes | The usual balance |
+      | 3 | 3 | 1 | yes | Fast reads, writes fail if any replica is down |
+      | 3 | 1 | 3 | yes | Fast writes, reads fail if any replica is down |
+      | 5 | 3 | 3 | yes | Survives two failures |
+
+      Two caveats that get people into trouble. Quorums give you overlap, not linearizability: without read-repair or a leader lease, a read can still observe an in-progress write and a later read can observe the older one. And in Cassandra, `QUORUM` is per datacentre or global depending on the level chosen — `LOCAL_QUORUM` is fast and gives you nothing across regions.
+
+      #### How it relates
+      - It is the usual implementation of **Linearizability**, and the knob behind PACELC's **EL/EC** choice.
+
+  - term: Session guarantees
+    short: Per-client promises — read-your-writes, monotonic reads, monotonic writes, writes-follow-reads — that fix most of what users actually notice.
+    see: [ Causal consistency, Convergence, Bounded staleness ]
+    detail: |
+      Global linearizability is expensive and usually overkill. What users notice is their *own* story being inconsistent: they post a comment and it is gone when the page reloads; they refresh and the counter goes backwards.
+
+      The four classic guarantees, from the Bayou work:
+
+      | Guarantee | Promise | Typical implementation |
+      | --- | --- | --- |
+      | **Read-your-writes** | You see your own write | Route to the primary, or pin to a replica, for N seconds after writing |
+      | **Monotonic reads** | Time never goes backwards for you | Sticky routing to one replica |
+      | **Monotonic writes** | Your writes apply in order | Per-session sequencing |
+      | **Writes-follow-reads** | A reply cannot appear before what it replies to | Causal tokens |
+
+      The cheapest version in practice: after a write, set a short cookie or session flag that routes this user's reads to the primary for a few seconds. It costs nothing globally and removes almost every complaint.
+
+      #### How it relates
+      - They are the practical subset of **Causal consistency**, and they coexist with **Convergence**.
+
+  - term: Causal consistency
+    short: Operations that are causally related are seen in the same order by everyone; unrelated ones may be seen in any order.
+    see: [ Session guarantees, Linearizability, Convergence ]
+    detail: |
+      The strongest model that remains available during a partition — a result from the COPS and Bolt-on work, and the reason it is worth knowing about: it is the ceiling for an AP system.
+
+      If a reply causally follows a post, nobody can see the reply without the post. Two unrelated posts may appear in different orders in different places, which almost nobody notices or minds.
+
+      Implemented by attaching causal metadata to writes: vector clocks, dotted version vectors, or hybrid logical clocks. The cost is metadata that grows with the number of writers, which is why real systems bound it — per-session rather than per-actor, or pruned on a schedule.
+
+      MongoDB's causally consistent sessions and Cosmos DB's Session level both expose this directly, and for the common case — one user, several devices — it is exactly the right level: no cross-region coordination, no surprising reorderings.
+
+      #### How it relates
+      - It is stronger than **Convergence** and weaker than **Linearizability**; **Session guarantees** are its per-client slice.
+
+  - term: Bounded staleness
+    short: A read may be behind, but by no more than k versions or t seconds — staleness as a stated number rather than a hope.
+    see: [ PACELC, Session guarantees, Quorum ]
+    detail: |
+      The useful middle of the EL/EC dial: a local read at local latency, with an explicit ceiling on how far behind it can be. Cosmos DB implements it as a first-class level; with read replicas you approximate it by measuring replication lag and refusing to serve a replica that exceeds the bound.
+
+      ```sql
+      -- PostgreSQL: how far behind is this replica, right now?
+      SELECT now() - pg_last_xact_replay_timestamp() AS lag;
+      ```
+
+      What makes it valuable is not the latency — it is that the staleness becomes a number you can put in a product conversation. "Stock levels may be up to five seconds old" is a sentence a business owner can accept or reject. "Eventually consistent" is not.
+
+      The operational requirement is real, though: the bound must be enforced, not documented. That means routing away from a lagging replica, alerting when the bound is approached, and deciding what a reader gets when every replica is too far behind — an error, or the stale value with a warning.
+
+      #### How it relates
+      - It is a named point between the L and the C of **PACELC**, and it composes with **Session guarantees**.
+
+  - term: Convergence
+    short: The promise that if writes stop, all replicas eventually agree. It says nothing about when, or about what they agree on.
+    see: [ Causal consistency, Conflict, Eventual consistency ]
+    detail: |
+      "Eventually consistent" is a liveness property with two famous weaknesses: *eventually* is unbounded, and the model says nothing about which value wins.
+
+      That second gap is the one that bites. Convergence requires a merge rule, and the rule is a design decision with real consequences:
+
+      | Rule | Converges? | Loses data? |
+      | --- | --- | --- |
+      | Last-write-wins by wall clock | Yes | Yes — silently, and clock skew decides |
+      | Last-write-wins by logical clock | Yes | Yes, but deterministically |
+      | Sibling values returned to the client | Yes | No, but the application must merge |
+      | CRDT | Yes | No, by construction |
+
+      Which is why a system described as "eventually consistent" is under-specified until you also know its conflict-resolution rule. Riak and Dynamo return siblings; Cassandra uses timestamp LWW; CRDT stores merge.
+
+      #### How it relates
+      - It is the weakest useful model, strengthened by **Causal consistency**; the merge rule is the subject of **Conflict**.
+
+  - term: Conflict
+    short: Two concurrent writes to the same key on different sides of a partition, with no ordering between them.
+    see: [ Convergence, Split brain, Last-Write-Wins & CRDTs ]
+    detail: |
+      The deferred bill for choosing availability. When the partition heals there are two versions of the truth and nothing in the data says which came "first" — concurrency means precisely that no causal order exists.
+
+      Four ways out, in increasing order of effort and fidelity:
+
+      1. **Last-write-wins.** Pick by timestamp. Simple, total, and silently discards one write — with clock skew deciding which.
+      2. **Return siblings.** Hand both versions to the application and make it decide. Honest, and it moves the problem rather than solving it.
+      3. **CRDTs.** Choose data types whose merge is mathematically defined — counters, sets, registers — so concurrent updates combine with no loss.
+      4. **Avoid concurrency.** Partition ownership so one region owns each key. No concurrent writes, no conflicts; cross-region writes become someone else's problem.
+
+      The fourth is underrated: for many systems, home-region ownership per tenant removes the entire category.
+
+      #### How it relates
+      - It is the cost of choosing A during a **Partition**, and the subject of **Last-Write-Wins & CRDTs**.
+
+  - term: Split brain
+    short: Two halves of a cluster both believing they are in charge, each accepting writes the other cannot see.
+    see: [ Partition, Quorum, Conflict ]
+    detail: |
+      The failure that CP designs exist to prevent and AP designs accept deliberately. The danger is the accidental third case: a system *intended* to be CP that elects two leaders because its fencing is wrong.
+
+      The standard prevention is **majority quorum**: with N nodes, only a group of more than N/2 may act, and two such groups cannot exist simultaneously. Hence odd cluster sizes — 3, 5, 7 — because a 4-node cluster tolerates the same single failure as a 3-node one while having more ways to split evenly.
+
+      Where it goes wrong in practice:
+
+      - **Two datacentres, no tiebreaker.** A 2+2 split has no majority anywhere, so a correctly built CP system goes fully unavailable. Three sites, or two plus a witness, is the minimum for survivable CP.
+      - **A paused leader.** It wakes still believing it leads. Only a fencing token checked at the storage layer stops its writes.
+      - **Manual overrides.** `--force-new-cluster` and its equivalents end partitions by creating two universes. It is the right command roughly once a career.
+
+      #### How it relates
+      - It is the worst outcome of a **Partition**; **Quorum** is the standard defence, and the aftermath is **Conflict**.
+
+  - term: Harvest and yield
+    short: Fox and Brewer's more useful axes — yield is the fraction of requests answered, harvest the fraction of data reflected in an answer.
+    see: [ Availability, Graceful degradation, CAP theorem ]
+    detail: |
+      From *Harvest, Yield, and Scalable Tolerant Systems* (1999), and a far better fit for real engineering than CAP's binary.
+
+      - **Yield** — what fraction of requests get an answer. Roughly, availability as measured.
+      - **Harvest** — what fraction of the intended data is in that answer.
+
+      It reframes the choice as a dial. A search index missing one shard can return results from the other nine with `completeness: 0.9` — full yield, reduced harvest. That is almost always better than failing, and CAP has no vocabulary for it.
+
+      Design consequences worth taking:
+
+      - **Say what is missing.** A response that is partial should say so in a field, so callers can decide.
+      - **Reduce harvest before yield** for aggregates, feeds and search.
+      - **Protect harvest absolutely** for balances, permissions and anything where a partial answer is a wrong answer.
+
+      #### How it relates
+      - It is a usable version of **Availability**, and the theoretical backing for **Graceful degradation**.
+
+  - term: Clock-based ordering
+    short: Using physical clocks — with known error bounds — to order events without a coordination round trip on every operation.
+    see: [ Linearizability, PACELC, Convergence ]
+    detail: |
+      Spanner's TrueTime exposes time as an *interval* `[earliest, latest]` with a bounded error, kept small by GPS receivers and atomic clocks in every datacentre. To make a write linearizable, Spanner waits out the uncertainty — typically a few milliseconds — so no later reader can observe the events out of order. It buys external consistency without a global coordination round trip, at the price of hardware and a deliberate `commit-wait`.
+
+      **Hybrid Logical Clocks** (HLC) are the commodity version, used by CockroachDB and YugabyteDB: a physical timestamp combined with a logical counter, which keeps causality correct even when clocks disagree, without requiring special hardware. The trade is that uncertainty is handled by retrying transactions rather than by waiting.
+
+      The warning that applies to everyone else: **wall-clock timestamps are not an ordering mechanism**. NTP skew of tens of milliseconds, leap-second smearing and VM clock jumps are all normal, and last-write-wins by `now()` quietly resolves conflicts in favour of whichever machine's clock runs fast.
+
+      #### How it relates
+      - It is an implementation strategy for **Linearizability** that changes PACELC's EC cost; without bounds, it degrades into timestamp-based **Convergence**.
+
+commands:
+  heading: Essential settings & queries
+  tocLabel: Settings
+  note: "every one of these is a per-operation decision &mdash; the database is not CP or AP, this call is"
+  groups:
+    - group: "Tuning the dial per query"
+      items:
+        - lang: sql
+          code: |
+            -- Cassandra: consistency is per statement, not per cluster
+            CONSISTENCY LOCAL_QUORUM;   -- fast: quorum within this datacentre only
+            SELECT * FROM orders WHERE id = ?;
+
+            CONSISTENCY QUORUM;         -- global quorum: survives a DC loss, costs a WAN hop
+            SELECT balance FROM accounts WHERE id = ?;
+
+            CONSISTENCY ONE;            -- lowest latency, may read the past
+            SELECT avatar_url FROM users WHERE id = ?;
+          what: "The same table, three different points on the PACELC dial, chosen by what the data is for."
+        - lang: csharp
+          code: |
+            // DynamoDB: eventually consistent by default; strong reads are an opt-in per call
+            var fast = await client.GetItemAsync(new GetItemRequest {
+                TableName = "orders", Key = key, ConsistentRead = false });   // ~1 RCU, may lag
+
+            var safe = await client.GetItemAsync(new GetItemRequest {
+                TableName = "orders", Key = key, ConsistentRead = true });    // 2 RCU, leader read
+          what: "`ConsistentRead` costs twice the capacity and does not work on a global secondary index."
+        - lang: csharp
+          code: |
+            // MongoDB: write concern and read concern are separate dials
+            var opts = new MongoCollectionSettings {
+                WriteConcern = WriteConcern.WMajority.With(journal: true),  // durable on a majority
+                ReadConcern  = ReadConcern.Majority                         // never read a rollback
+            };
+
+            // and session guarantees without paying for global consistency
+            using var session = await client.StartSessionAsync(
+                new ClientSessionOptions { CausalConsistency = true });
+          what: "`majority` + a causally consistent session is the usual sweet spot."
+        - lang: python
+          code: |
+            # Cosmos DB: five named levels, settable per request
+            container.read_item(
+                item=id, partition_key=pk,
+                # Strong | BoundedStaleness | Session | ConsistentPrefix | Eventual
+                consistency_level="Session")
+          what: "`Session` is the default for good reason: read-your-writes without a cross-region round trip."
+    - group: "Measuring where you actually are"
+      items:
+        - lang: sql
+          code: |
+            -- PostgreSQL: how stale is this replica right now?
+            SELECT now() - pg_last_xact_replay_timestamp() AS replay_lag;
+
+            -- on the primary: lag per connected standby, in bytes and time
+            SELECT client_addr, state, sent_lsn, replay_lsn,
+                   write_lag, flush_lag, replay_lag
+            FROM pg_stat_replication;
+          what: "Your real staleness budget. Most teams discover it is larger than their TTLs."
+        - lang: bash
+          code: |
+            # Cassandra: are replicas actually in sync?
+            nodetool status                 # UN = up/normal per node
+            nodetool netstats               # streaming and hints in flight
+            nodetool tpstats | grep -i hint # stored hints = writes a replica has not seen
+
+            # Kafka: under-replicated partitions are a partition in progress
+            kafka-topics.sh --describe --under-replicated-partitions --bootstrap-server :9092
+          what: "Hints and under-replicated partitions are what a partial partition looks like from inside."
+        - lang: promql
+          code: |
+            # the number PACELC says to watch: replication lag, per region
+            max by (region) (replication_lag_seconds)
+
+            # minority-side unavailability during a partition (the CP cost, measured)
+            sum(rate(requests_total{code="503", reason="no_quorum"}[5m]))
+
+            # conflicts resolved: the AP cost, measured
+            rate(conflicts_resolved_total[5m])
+          what: "Each choice has a bill. These are the three lines where it shows up."
+    - group: "Session guarantees, cheaply"
+      items:
+        - lang: csharp
+          code: |
+            // Read-your-writes without global consistency: pin this user to the primary briefly
+            await _db.WriteAsync(order);
+            _session.Set("read-primary-until",
+                DateTimeOffset.UtcNow.AddSeconds(5).ToString("O"));
+
+            // on reads
+            var pinned = _session.TryGet("read-primary-until", out var until)
+                         && DateTimeOffset.Parse(until) > DateTimeOffset.UtcNow;
+            var conn = pinned ? _primary : _replicaPool.Next();
+          what: "Five seconds of primary reads after a write removes most user-visible inconsistency for near-zero cost."
+        - lang: python
+          code: |
+            # Or carry the causal token the database gives you
+            async with client.start_session(causal_consistency=True) as s:
+                await orders.insert_one(doc, session=s)
+                # this read is guaranteed to see the insert, on any replica
+                found = await orders.find_one({"_id": doc["_id"]}, session=s)
+          what: "A causal token is read-your-writes without sticky routing — the database does the work."
+
+prosCons:
+  good:
+    heading: "What the models are good for"
+    items:
+      - "They name the trade precisely, which turns a vague argument into a product question with an answer."
+      - "PACELC forces the question teams actually need: what does a replica read cost, on a normal Tuesday?"
+      - "Classifying a system as PA/EL or PC/EC communicates its defaults in six characters."
+      - "They expose that partition behaviour is per operation, not per database — which most engines now support directly."
+      - "Harvest and yield give you a middle, where CAP only offers two corners."
+      - "Knowing the models makes vendor claims checkable: \"highly available and strongly consistent\" has a precise meaning."
+  bad:
+    heading: "Where they mislead"
+    items:
+      - "CAP's definitions are stricter than the everyday meanings of its words, so plain-English reasoning goes wrong."
+      - "\"Pick two of three\" suggests P is optional, which has caused more bad designs than any other sentence in distributed systems."
+      - "Labelling a whole database CP or AP hides the per-operation tuning that every modern engine offers."
+      - "Neither model says anything about latency distributions, partial failures or degradation — the actual texture of production."
+      - "Neither tells you what to do after a partition, which is where the real engineering effort goes."
+      - "Both are about replicated state; they say nothing about the stateless layers where most code lives."
+
+useCases:
+  - title: Shopping cart versus checkout
+    body: "The cart is AP: always writable, merged on conflict, because refusing to add an item costs a sale. Checkout is CP: the inventory decrement and the payment must be linearizable, because overselling costs money and trust. One application, one database, two consistency settings."
+  - title: Multi-region user profiles
+    body: "Profiles are written rarely and read constantly from everywhere. PA/EL with per-key home-region ownership removes conflicts entirely — only the home region accepts writes — while reads are local and a few hundred milliseconds behind, which nobody can perceive."
+  - title: Leader election and configuration
+    body: "etcd and ZooKeeper are deliberately PC/EC: during a partition the minority refuses to serve. Two controllers both believing they are the leader is worse than no controller at all, so unavailability is the correct behaviour."
+  - title: Financial ledger across regions
+    body: "Spanner or CockroachDB: PC/EC, paying a cross-region round trip per transaction for strict serializability. The latency is a line item on the design, not a surprise — and the alternative is reconciling money after the fact, which is not a thing anyone wants to do."
+  - title: Analytics and dashboards
+    body: "Read replicas with bounded staleness: a ten-second lag is invisible for an aggregate over a day, and the alternative — every dashboard query on the primary — is how a reporting feature takes down a transactional system."
+
+when:
+  note: "write the sentence \"during a partition, this operation should ___\" for your three most important operations"
+  good:
+    heading: "Choose consistency when…"
+    items:
+      - "A stale or duplicated answer costs money: balances, inventory, coupons, seat allocation, quotas."
+      - "The decision is irreversible once acted on — a payment captured, an email sent, a ticket issued."
+      - "The data is a coordination primitive: leader election, locks, cluster membership, configuration."
+      - "Writes are rare and reads tolerate a round trip, which makes the latency bill small."
+      - "There is no sane merge rule for two concurrent values, and \"ask a human\" is not operable at your volume."
+  bad:
+    heading: "Choose availability when…"
+    items:
+      - "A slightly old answer is harmless: feeds, counts, recommendations, catalogue text, avatars."
+      - "The data has a natural merge — a set union, a grow-only counter, a cart — so a **Last-Write-Wins & CRDTs** approach converges without loss."
+      - "Being unavailable is the worse failure: a cart that refuses items, a page that will not render."
+      - "Writes originate in many regions and a cross-region round trip per write is unaffordable."
+      - "You can bound the damage with **Graceful degradation** — partial answers, marked as partial."
+
+gotchas:
+  items:
+    - mistake: "Claiming to be \"CA\" — consistent and available, no partition tolerance."
+      why: "It means single-node, or it means nobody has decided what happens when the link drops. In the second case the behaviour is still chosen — by timeouts, retries and luck, at 3 a.m."
+      fix: "Write down the partition behaviour per operation. If the answer is \"we have one node\", say that instead; it is a legitimate choice."
+    - mistake: "Reading CAP's A as your SLA's availability."
+      why: "CAP's A requires every non-failing node to answer. A CP system that refuses on the minority side is not CAP-available while being 99.99% available operationally — two different claims about two different things."
+      fix: "Ask the operational question instead: during a split, would you rather the minority served errors or possibly-stale data?"
+    - mistake: "A two-datacentre CP cluster with no third site."
+      why: "A 2+2 split has no majority anywhere, so a correctly built CP system becomes entirely unavailable — exactly the outcome the second datacentre was bought to prevent."
+      fix: "Three sites, or two plus a lightweight witness or arbiter. For a 2-DC budget, choose AP with a merge rule, consciously."
+    - mistake: "Last-write-wins on wall-clock timestamps."
+      why: "NTP skew of tens of milliseconds is normal, and VM clocks jump. Concurrent writes are resolved in favour of whichever machine's clock runs fast, and the loser disappears without a trace."
+      fix: "Use logical or hybrid logical clocks, keep siblings, or use a CRDT. If you must use LWW, monitor clock skew and treat it as a correctness signal."
+    - mistake: "Assuming a quorum read gives you linearizability."
+      why: "`R + W > N` guarantees overlap, not ordering. Without read-repair or a leader lease, one read can see an in-progress write and the next can see the older value — monotonicity violated without a single error."
+      fix: "Use the engine's actual linearizable mode (`ConsistentRead`, `ReadConcern.Linearizable`, `SERIAL`), and read its documentation on what that mode costs."
+    - mistake: "Ignoring replication lag because \"we are eventually consistent\"."
+      why: "Eventually is unbounded. A replica hours behind is still technically eventually consistent, and it is serving a user interface that looks simply broken."
+      fix: "Measure lag, alert on it, and route away from replicas past a stated bound. Turn eventual consistency into bounded staleness with a number."
+    - mistake: "Testing only full, symmetric partitions."
+      why: "Real partitions are partial, asymmetric and intermittent — A reaches B but B does not reach A, or the link drops 30% of packets. These break failure detectors in ways a clean cut does not."
+      fix: "Inject asymmetric and lossy partitions, not just clean splits. The Jepsen reports are the best catalogue of what to try."
+    - mistake: "Letting one consistency setting cover the whole application."
+      why: "Either you pay cross-region latency to read an avatar, or you read a balance from a replica that is 90 ms behind. Both are wrong, and one of them is expensive in a way nobody notices until the audit."
+      fix: "Classify operations into a few tiers — linearizable, causal, eventual — and set them per call. Every major engine supports this."
+
+alternatives:
+  columns: [ "Model / framing", Asks, Granularity, "Useful for", "Key difference vs CAP" ]
+  rows:
+    - self: true
+      cells: [ "**CAP**", "A or C during a partition?", "Per operation", "Naming the partition trade", "—" ]
+    - cells: [ "**PACELC**", "Also: L or C the rest of the time?", "Per operation", "Day-to-day design, replica placement", "Adds the branch you pay for on every request" ]
+    - cells: [ "**Harvest & yield**", "How much of the answer, how often?", "Per response", "Search, feeds, aggregates", "A dial instead of a binary; handles partial answers" ]
+    - cells: [ "**Consistency models**", "What exactly is guaranteed?", "Per operation", "Precise reasoning about anomalies", "Formal hierarchy; CAP only names the two extremes" ]
+    - cells: [ "**ACID / isolation levels**", "What can a transaction observe?", "Per transaction", "Single-node and distributed SQL", "About concurrency within a system, not about partitions" ]
+    - cells: [ "**BASE**", "Can we trade consistency for scale?", "Whole system", "Positioning, mostly", "A slogan, not a model — it describes a posture, not a guarantee" ]
+  notes:
+    - "**Use PACELC** when designing: it asks the question that applies to every request, not the rare one."
+    - "**Use harvest and yield** when the honest answer is \"most of the data, right now\" — search, feeds, dashboards."
+    - "**Use the consistency-model hierarchy** when you need to reason about a specific anomaly; CAP is too coarse for that."
+    - "**Use isolation levels** when the question is about transactions over several objects, which CAP does not address at all."
+
+resources:
+  - url: https://www.infoq.com/articles/cap-twelve-years-later-how-the-rules-have-changed/
+    title: "CAP Twelve Years Later — Eric Brewer"
+    why: "The author's own correction of the folklore, including why partition handling is a design activity rather than a choice."
+  - url: https://www.cs.umd.edu/~abadi/papers/abadi-pacelc.pdf
+    title: "Consistency Tradeoffs in Modern Distributed Database Design — Daniel Abadi"
+    why: "The PACELC paper: short, direct, and it classifies the major systems of its day."
+  - url: https://users.ece.cmu.edu/~adrian/731-sp04/readings/GL-cap.pdf
+    title: "Brewer's Conjecture and the Feasibility of Consistent, Available, Partition-Tolerant Web Services"
+    why: "Gilbert and Lynch's proof, with the exact definitions that make the theorem true — and so often misread."
+  - url: https://jepsen.io/analyses
+    title: "Jepsen analyses"
+    why: "What partitions actually do to real databases, with the gap between documented and observed guarantees measured."
+  - url: https://jepsen.io/consistency
+    title: "Jepsen — consistency models"
+    why: "The map of the hierarchy from linearizability down to eventual, and which models survive a partition."

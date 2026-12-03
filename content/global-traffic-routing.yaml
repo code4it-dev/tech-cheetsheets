@@ -1,0 +1,736 @@
+title: Global traffic routing
+slug: global-traffic-routing
+tagline: Sending each user to the nearest healthy copy — and taking a broken one out faster than DNS wants to let you.
+asof: Dec 2026 · examples are Route 53, Azure Traffic Manager / Front Door, Cloudflare, Envoy and BGP
+description: "Global traffic routing cheatsheet: GeoDNS and GSLB, anycast, L7 global load balancers, routing policies, health-check depth, TTLs and resolver caching, draining, fail-open and the capacity arithmetic behind regional failover."
+aliases:
+  - Global traffic routing
+  - GeoDNS
+  - Anycast
+  - GSLB
+  - global load balancer
+  - traffic manager
+  - regional failover
+keywords:
+  - dns
+  - anycast
+  - geodns
+  - load-balancing
+  - failover
+  - health-check
+  - bgp
+  - multi-region
+  - availability
+related: [ load-balancing, reverse-proxy, graceful-degradation ]
+category: "APIs & integration"
+
+overview:
+  - "Once a system runs in more than one region, something has to decide which one a given user talks to — and change that decision when a region breaks. Three mechanisms do it, at three very different speeds: **DNS** (GeoDNS, GSLB) answers the name lookup differently per client; **anycast** announces one IP address from many locations and lets BGP pick the nearest; and a **global L7 load balancer** terminates the connection at the edge and proxies to whichever backend it likes."
+  - "They are usually stacked rather than chosen between. DNS or anycast gets the user to an edge; the edge proxies to a healthy region; a regional balancer picks an instance. Each layer can remove a broken region, and knowing *how fast each one can* is the difference between a 20-second blip and a 5-minute outage."
+  - "The uncomfortable arithmetic is DNS. A 60-second TTL does not mean 60 seconds: detection takes three failed probes, resolvers round TTLs up or ignore them, browsers and runtimes keep their own caches, and connection pools hold open sockets to an address that no longer answers. Real DNS failover is minutes, with a long tail — which is why anycast withdrawal and L7 health checks exist."
+  - "And the part that is not about routing at all: **capacity**. Failing a region over only helps if the survivors can take its traffic. Two regions at 60% each cannot absorb one another; three at 50% can lose one; the general rule is `N-1` headroom, and it is checked with a drill, not a spreadsheet."
+
+architecture:
+  svg: global-traffic-routing/architecture.svg
+  alt: The path from a user through a resolver, GeoDNS, an anycast edge and a regional load balancer, with a health-check control loop and the removal speed of each layer
+  caption: Three layers can steer a request. They remove a failed region in minutes, seconds and milliseconds respectively.
+
+howItWorks:
+  - md: The first animation times a DNS failover honestly, counting every cache between the health checker and the user. The second is about the health check itself — the one component whose job is to be right about whether a region works.
+  - note: "every layer of caching between you and the user is a layer of failover delay you do not control"
+  - anim:
+      id: anim-failover
+      title: How long a DNS failover really takes
+      svg: global-traffic-routing/anim-failover.svg
+      alt: Animated DNS failover showing detection, publication, resolver caching and client caching adding up to minutes
+      steps:
+        - say: "Steady state. `api.example.com` resolves to the US region with a 60-second TTL, the health checker sees three good probes, and users are served. Everyone agrees on where the service lives."
+          hl: [ d-region ]
+        - say: "The US region fails — a bad deploy, a network event, a dependency gone. Requests to `203.0.113.10` now error or hang. **Users are already failing**, and nothing has noticed yet."
+          fill:
+            d-region: "#f9e3df"
+          text:
+            d-region-s: FAILING
+            d-probe: "probe: 1 of 3 failed"
+            d-err: "50% fail"
+            d-caption: The region is down. The failover clock starts now, not when you notice.
+        - say: "Detection. Three consecutive failed probes at 10-second intervals means the checker declares the region down at **t = 30 s** — and that is a *good* configuration. One probe would be faster and would flap on any blip."
+          hl: [ d-probe ]
+          text:
+            d-probe: "probe: 3 of 3 failed — DOWN"
+            d-t: 30 s
+            d-bar-t: detect 30 s · publish — · resolver — · client —
+            d-caption: Thirty seconds gone, and nothing has changed for a single user yet.
+        - say: "The record is pulled and the zone now answers EU only. New lookups are correct from this instant — but **nobody is doing a new lookup**, because the old answer is cached all the way down the chain."
+          hl: [ d-zone ]
+          unhl: [ d-region ]
+          text:
+            d-rec: api → EU
+            d-zone-s: US withdrawn
+            d-t: 31 s
+            d-bar-t: detect 30 s · publish 1 s · resolver — · client —
+        - say: "The resolver holds the old answer until its TTL expires — and may hold it longer, because some resolvers enforce a minimum TTL regardless of what you publish. Users behind it keep being sent to a dead region."
+          hl: [ d-res ]
+          unhl: [ d-zone ]
+          fill:
+            d-res: "#f9e3df"
+          text:
+            d-res-ttl: expires in 29 s
+            d-res-s: some enforce a 60 s floor
+            d-t: 60 s
+            d-err: "50% fail"
+            d-bar-t: detect 30 s · publish 1 s · resolver up to 60 s · client —
+        - say: "Even after the resolver refreshes, the **client** may not ask. Browsers cache for about a minute; some JVMs cache forever by default; container runtimes and connection pools keep sockets open to the old address and will not re-resolve until they are forced to."
+          hl: [ d-client ]
+          unhl: [ d-res ]
+          fill:
+            d-res: "#e8ece2"
+            d-client: "#f9e3df"
+          text:
+            d-res-v: api → EU
+            d-cl-s2: pools keep old sockets open
+            d-t: 120 s
+            d-err: "~15% fail"
+            d-bar-t: detect 30 s · publish 1 s · resolver 60 s · client 60 s+
+        - say: "Add it up: **two to five minutes** of errors for a meaningful slice of users, with a tail that lasts as long as the worst-behaved client. That is the real number to put in a runbook — not the TTL."
+          unhl: [ d-client ]
+          fill:
+            d-client: "#e8ece2"
+          text:
+            d-cl-v: api → EU
+            d-t: 180 s
+            d-err: "<1% fail"
+            d-bar-t: "total: 2–5 minutes of user-visible errors, with a long tail"
+            d-caption: DNS is placement, not failover. Plan for minutes, and have something faster.
+        - say: "With **anycast** the picture changes shape. The address never moves — the failed site simply withdraws its BGP announcement, and the internet routes the same IP to the next nearest site within seconds. No TTL, no resolver, no client cache anywhere in the path."
+          hl: [ d-region ]
+          fill:
+            d-region: "#e3eedc"
+          text:
+            d-region-s: route withdrawn
+            d-region-ip: same IP, elsewhere
+            d-t: ~10 s
+            d-err: "OK"
+            d-bar-t: "anycast: withdraw → BGP converges → done"
+            d-caption: Use DNS to place users. Use anycast or an L7 proxy to fail them over.
+          show: [ d-note ]
+  - anim:
+      id: anim-health
+      title: The health check is the whole control loop
+      svg: global-traffic-routing/anim-health.svg
+      alt: Animated comparison of a shallow probe that misses a broken region, a deep probe that catches it, and a shared dependency that marks every region unhealthy
+      steps:
+        - say: "The checker probes `GET /ping`, which returns `200 OK` from a handler that does nothing but return `200 OK`. The region is in rotation, users are served, the dashboard is green. All correct, for now."
+          hl: [ h2-probe ]
+        - say: "The database connection pool exhausts — a slow query, a lock, a failover. Every real request now returns `500`. But `/ping` still returns `200`, because it never touches the database."
+          hl: [ h2-app ]
+          unhl: [ h2-probe ]
+          fill:
+            h2-app: "#f9e3df"
+          text:
+            h2-app-s: pool exhausted
+            h2-app-pool: db pool 100/100
+            h2-app-real: "real requests: 500"
+            h2-users-s: 100% failing
+            h2-caption: The region is broken in every way that matters, and it reports itself healthy.
+        - say: "So the balancer keeps sending traffic. This is the worst outcome in the whole page: a region that fails every request while passing every check — and nothing to page on, because availability is measured by the thing that is lying."
+          hl: [ h2-lb ]
+          unhl: [ h2-app ]
+          text:
+            h2-pool-eu: "EU: in rotation (!)"
+            h2-dash-s: all green
+            h2-caption: A shallow check does not measure health. It measures whether a process is running.
+        - say: "Make it **deep**: `/health/ready` opens a database connection, touches the cache, and checks the one downstream the region cannot work without. Now it returns `503`, the region is removed after three failures, and users are routed to EU and APAC."
+          hl: [ h2-probe ]
+          unhl: [ h2-lb ]
+          fill:
+            h2-app: "#fbf3c4"
+          text:
+            h2-path: GET /health/ready
+            h2-res: 503
+            h2-pool-eu: "EU: REMOVED"
+            h2-users-s: served by US + APAC
+            h2-dash-s: one region down
+            h2-caption: A deep check catches it — and introduces a new failure mode.
+        - say: "That failure mode: the shared database blips. Now **every** region fails its deep check at the same instant, because they all check the same dependency. The balancer dutifully removes all of them, and a partial degradation becomes a total outage."
+          hl: [ h2-db ]
+          unhl: [ h2-probe ]
+          fill:
+            h2-db: "#f9e3df"
+            h2-app: "#f9e3df"
+          text:
+            h2-db-s: brief failover
+            h2-pool-eu: "EU: REMOVED"
+            h2-pool-us: "US: REMOVED"
+            h2-pool-ap: "APAC: REMOVED"
+            h2-users-s: 100% failing — nowhere to send them
+            h2-dash-s: everything red
+            h2-caption: Removing every member is never an improvement over keeping them all.
+        - say: "The rule that saves you is **fail open**: when all members are unhealthy, treat them all as healthy. Route 53 does it by default; Envoy calls it the panic threshold and applies it below 50% healthy. A broken region is better than no region."
+          hl: [ h2-lb ]
+          unhl: [ h2-db ]
+          fill:
+            h2-app: "#fbf3c4"
+          text:
+            h2-policy: all unhealthy → all healthy
+            h2-pool-eu: "EU: in rotation"
+            h2-pool-us: "US: in rotation"
+            h2-pool-ap: "APAC: in rotation"
+            h2-users-s: degraded, not zero
+            h2-caption: Fail open. The balancer should never be the reason there is nowhere to go.
+        - say: "Two more rules worth adopting at the same time. **Only check what you can route around** — a dependency every region shares does not belong in a probe that removes regions. And use **hysteresis**: slow to remove, slower to return, so a flapping region does not flap your traffic with it."
+          show: [ h2-note ]
+          unhl: [ h2-lb ]
+
+concepts:
+  - term: GeoDNS
+    short: Answering the same DNS query with different records depending on where the client appears to be, or which region is healthiest.
+    see: [ TTL, Routing policy, EDNS Client Subnet, Anycast ]
+    detail: |
+      The DNS server is given the resolver's IP (or the client's subnet, via ECS) and chooses an answer: nearest region, lowest measured latency, a weighted split, or a priority order.
+
+      It is the cheapest global routing there is — no new data path, no proxies, no BGP — and it is where almost every multi-region system starts. Its limits all come from the same place: DNS is a cache, several caches deep, and you do not own any of them.
+
+      | Property | Reality |
+      | --- | --- |
+      | Granularity | The resolver's location, not the user's — unless ECS is honoured |
+      | Change speed | TTL, plus resolver behaviour, plus client caching |
+      | Per-request steering | Impossible; the answer is cached and reused |
+      | Awareness of load | Only what the health checker reports |
+      | Cost | Effectively free |
+
+      Treat it as **placement** — where a user should normally go — and put something faster underneath for failure.
+
+      #### How it relates
+      - Its speed is bounded by **TTL**; its choice is made by a **Routing policy**; **Anycast** solves the same problem without DNS.
+
+  - term: Anycast
+    short: Announcing the same IP address from many locations and letting internet routing deliver each packet to the nearest one.
+    see: [ GeoDNS, BGP withdrawal, Session affinity ]
+    detail: |
+      One prefix, announced by BGP from every site. Each network along the path picks the route it considers best — usually fewest AS hops rather than lowest latency, which is close enough in practice. Every CDN, every major public DNS resolver and most DDoS scrubbing works this way.
+
+      What it buys:
+
+      - **Failover with no cache in the path.** Withdraw the announcement and traffic moves in seconds. No TTL, no resolver, no client.
+      - **No per-user decision.** The network does the steering, continuously, for free.
+      - **DDoS absorption**, because an attack is spread across every site announcing the prefix instead of landing on one.
+
+      What it costs: you need your own address space and the ability to announce it (or a provider that does this for you), and **long-lived connections can break** when routing changes mid-flow — the classic objection to anycast TCP. In practice, routes are stable enough that this is rare, and large anycast TCP deployments are routine. Where it matters, terminate TLS at the edge and let the edge hold the backend connection.
+
+      #### How it relates
+      - It replaces **GeoDNS** for failover, is operated through **BGP withdrawal**, and complicates **Session affinity**.
+
+  - term: Global L7 load balancer
+    short: A proxy fleet at the edge that terminates the connection and forwards to whichever backend it chooses, per request.
+    see: [ Anycast, Health check depth, Reverse proxy ]
+    detail: |
+      Cloudflare, Azure Front Door, AWS Global Accelerator (L4) and Google Cloud Global LB all have the same shape: an anycast IP reaches the nearest edge, the edge terminates TCP and TLS, and then it proxies over the provider's backbone to a backend it picks **per request**.
+
+      This is the only layer that can react immediately, because there is no cache between the decision and the request — it is the decision.
+
+      | Capability | DNS | Anycast | L7 edge |
+      | --- | --- | --- | --- |
+      | Remove a bad backend | minutes | seconds | next request |
+      | Retry elsewhere on failure | no | no | yes |
+      | Route by path, header, cookie | no | no | yes |
+      | Shift 1% of traffic | crudely | no | precisely |
+      | TLS terminated near the user | no | no | yes |
+
+      The bonus is latency: terminating TLS at an edge 10 ms away rather than 150 ms away removes two round trips from every new connection, which is often a larger win than the routing itself.
+
+      The cost is a dependency — that fleet is now in your critical path, and its outages are yours.
+
+      #### How it relates
+      - It usually sits behind an **Anycast** address and is driven by **Health check depth**; it is a **Reverse proxy** operated globally.
+
+  - term: TTL
+    short: How long a DNS answer may be cached. A floor on your failover time, and only a floor.
+    see: [ GeoDNS, Client-side caching, Draining ]
+    detail: |
+      Publishing `TTL 60` asks every cache to forget the answer after a minute. Several will not:
+
+      - **Resolver minimums.** Some enforce a floor (30–300 s) regardless of what you publish.
+      - **Negative caching.** `NXDOMAIN` is cached per the SOA minimum, so a mistaken deletion can outlast the fix by far more than your record TTL.
+      - **Serve-stale.** RFC 8767 lets a resolver serve an expired answer when it cannot reach the authority — good for availability, bad for your failover.
+
+      #### Common values
+      | Record | TTL | Why |
+      | --- | --- | --- |
+      | Apex / service endpoint, multi-region | 30–60 s | Fast enough to help, cheap enough to serve |
+      | During a planned migration | 30 s, set a day ahead | The old TTL must expire before the new one applies |
+      | Stable infrastructure (MX, NS) | 3600+ | Changes rarely; reduce query load |
+      | SOA minimum (negative TTL) | 60–300 s | Bounds the damage of a bad delete |
+
+      Lowering a TTL only takes effect after the **old** TTL expires everywhere, so it must be done in advance of the change it is meant to accelerate.
+
+      #### How it relates
+      - It bounds how fast **GeoDNS** can act, and it is why **Draining** must start before a cutover.
+
+  - term: EDNS Client Subnet
+    short: An extension that passes part of the client's IP to the authoritative server, so geo decisions are about the user and not their resolver.
+    see: [ GeoDNS, Routing policy ]
+    detail: |
+      Without ECS, GeoDNS sees only the recursive resolver. A user in Milan using a resolver in Frankfurt looks German; a user on a corporate VPN looks like the VPN egress; historically, users on a centralised public resolver could be routed to entirely the wrong continent.
+
+      ECS (RFC 7871) adds a truncated client prefix — typically /24 for IPv4, /56 for IPv6 — to the query, so the authoritative server can decide on something close to the user's real location.
+
+      Trade-offs worth knowing:
+
+      - **Cache fragmentation.** The resolver must now cache per client subnet rather than per name, which multiplies its cache entries and your query volume.
+      - **Privacy.** It leaks approximate client location to every authoritative server in the chain, which is why some resolvers disable it or restrict it to allowlisted domains.
+      - **Not universal.** Support varies by resolver and by domain, so geo routing must degrade sensibly when it is absent.
+
+      If precise user placement matters more than DNS elegance, **Anycast** sidesteps the question entirely — the network knows where the packet came from.
+
+      #### How it relates
+      - It improves the accuracy of **GeoDNS**, which a **Routing policy** then acts on.
+
+  - term: Routing policy
+    short: The rule that picks which record to return — geography, measured latency, weights, a priority order, or a mix.
+    see: [ GeoDNS, Capacity headroom, Draining ]
+    detail: |
+      | Policy | Picks by | Good for | Watch out for |
+      | --- | --- | --- | --- |
+      | **Simple** | One answer for everyone | Single region | No failover at all |
+      | **Failover** | Primary, then secondary | Active-passive | The passive path is never exercised |
+      | **Geolocation** | Client's country or continent | Data residency, language | A gap in the map must have a default |
+      | **Latency** | Measured RTT per region | Performance | Measured from resolvers, not users |
+      | **Weighted** | Ratios you set | Canaries, gradual migration | Weights are per answer, not per request |
+      | **Multivalue** | Several healthy answers | Cheap client-side spread | Clients may ignore all but the first |
+
+      Two practical notes. Geolocation and latency are usually combined with weights for a migration: shift 5% of one region's users, watch, continue. And every geo policy needs a **default** record for addresses that match nothing — otherwise some users get `NXDOMAIN`, which caches, which is worse than a slow answer.
+
+      #### How it relates
+      - It decides what **GeoDNS** returns, and it is the tool used for **Draining** and respecting **Capacity headroom**.
+
+  - term: Health check depth
+    short: How much of the system a probe actually exercises — from "is the process alive" to "can it serve a real request".
+    see: [ Fail open, Hysteresis, Shared dependency trap ]
+    detail: |
+      Three depths, and they answer different questions:
+
+      | Depth | Checks | Answers | Use for |
+      | --- | --- | --- | --- |
+      | **Liveness** | The process responds | Should this be restarted? | Container restarts only |
+      | **Readiness** | Dependencies this instance needs | Should it get traffic? | Load-balancer membership |
+      | **Synthetic** | A real request end to end | Does the product work? | Alerting, regional failover |
+
+      The failure in the animation is using a liveness probe for a readiness decision: `/ping` cannot fail while the process is alive, so it cannot ever remove a broken region.
+
+      A good readiness check:
+
+      - Opens a real connection to each dependency the instance cannot serve without, with a timeout well under the probe interval.
+      - Caches its result for a second or two, so N probers do not become N dependency checks.
+      - Returns a body naming what failed, so the on-call engineer learns something from `curl`.
+      - **Excludes shared dependencies** that every region relies on. See **Shared dependency trap**.
+
+      #### How it relates
+      - Its results are tempered by **Hysteresis** and **Fail open**, and bounded by the **Shared dependency trap**.
+
+  - term: Fail open
+    short: When every member of a pool is unhealthy, treat them all as healthy — because removing everything is never better than keeping something.
+    see: [ Health check depth, Shared dependency trap, Graceful degradation ]
+    detail: |
+      The scenario is common: a shared dependency hiccups, every region fails its check simultaneously, and a balancer that removes unhealthy members removes all of them. Users get nothing, when a degraded response was available from every single region.
+
+      Implementations:
+
+      - **Route 53** fails open by design: if all records in a group are unhealthy, it returns them as if all were healthy.
+      - **Envoy** has a *panic threshold*, 50% by default: below that share of healthy hosts, it load-balances across all hosts, ignoring health.
+      - **HAProxy, nginx**: not automatic; you add a backup server or `option allbackups`.
+
+      The principle generalises past load balancers: any component that removes capacity on a signal should ask "what happens when the signal fires for everything at once?" The answer must never be "remove everything".
+
+      The complement is **Graceful degradation** inside the region: if it can serve something — cached, partial, read-only — being in rotation is the right outcome.
+
+      #### How it relates
+      - It is the safety valve on **Health check depth** and the direct defence against the **Shared dependency trap**.
+
+  - term: Shared dependency trap
+    short: Health-checking something every region depends on, so one hiccup removes every region at once.
+    see: [ Fail open, Health check depth, Bulkhead ]
+    detail: |
+      A readiness probe should answer "can *this* instance serve traffic that *other* instances could handle instead?" If the answer is no for everyone simultaneously, the check has no useful routing action to drive — it can only make things worse.
+
+      | Dependency | In the readiness probe? |
+      | --- | --- |
+      | This instance's connection pool | Yes |
+      | A regional cache or replica | Yes |
+      | The single global primary database | **No** — every region fails together |
+      | A third-party API every region calls | **No** — degrade instead |
+      | A region-local queue consumer | Yes |
+
+      For global dependencies, the right response is inside the application: serve stale, degrade the feature, return a partial result — not to remove yourself from rotation.
+
+      A useful review question for any probe: *if this check fails everywhere at once, where should traffic go?* If there is no answer, the check does not belong in the probe.
+
+      #### How it relates
+      - It is why **Fail open** exists, and it is a routing-layer instance of the **Bulkhead** principle.
+
+  - term: Hysteresis
+    short: Different thresholds for removing and restoring a member, so a flapping backend does not flap your traffic.
+    see: [ Health check depth, Draining ]
+    detail: |
+      A single failed probe should not move global traffic, and a single successful one should not bring a recovering region back into full load.
+
+      #### Common values
+      | Setting | Typical | Effect |
+      | --- | --- | --- |
+      | Probe interval | 10 s | Granularity of detection |
+      | Unhealthy threshold | 3 | Removal after ~30 s |
+      | Healthy threshold | 5 | Return after ~50 s |
+      | Probe timeout | 2–5 s | Must be well under the interval |
+
+      Asymmetry is deliberate: fast out, slow back. A region that has just recovered often has cold caches, empty pools and a queue backlog, and sending it full traffic immediately will knock it straight back down — the classic recovery oscillation.
+
+      Pair it with **slow start** where the balancer supports it (Envoy `slow_start_config`, nginx `slow_start`, ALB target-group warm-up): ramp a returning member over 30–120 seconds instead of handing it its full share at once.
+
+      #### How it relates
+      - It damps **Health check depth** decisions and makes **Draining** reversible without oscillation.
+
+  - term: Draining
+    short: Taking a region out deliberately and gradually, before it breaks — the planned version of failover.
+    see: [ TTL, Routing policy, Capacity headroom ]
+    detail: |
+      Evacuation is the one failover procedure you can rehearse, and rehearsing it is what makes the unplanned one survivable.
+
+      A workable sequence:
+
+      1. **Lower the TTL** a day ahead. The current TTL must expire before a short one takes effect.
+      2. **Shift weight gradually** — 100/0 to 75/25 to 50/50 — watching error rate and the *destination* region's saturation, not just the source.
+      3. **Stop new connections**, let in-flight ones finish. Anycast: withdraw the BGP announcement. L7: mark the backend draining.
+      4. **Wait out the tail.** Long-lived connections, pinned clients and cached answers will keep arriving for minutes.
+      5. **Verify from outside** — synthetic probes from several regions, not from inside the datacentre you are evacuating.
+
+      Do it on a schedule, in business hours, with everyone watching. A quarterly evacuation finds the shared dependency, the forgotten hard-coded endpoint and the missing capacity before an incident does.
+
+      #### How it relates
+      - It is gated by **TTL**, performed with a **Routing policy**, and it is the only honest test of **Capacity headroom**.
+
+  - term: Capacity headroom
+    short: Whether the surviving regions can actually absorb the traffic of a failed one. Routing is pointless without it.
+    see: [ Draining, Load shedding, Back-of-the-envelope estimates ]
+    detail: |
+      Failing over sends a region's traffic somewhere. If that somewhere cannot take it, you have converted one regional outage into a global one — and the second failure is usually worse, because it arrives as a stampede of retrying clients.
+
+      #### The arithmetic
+      | Regions | Max steady-state load each | Survives |
+      | --- | --- | --- |
+      | 2 | 50% | one failure |
+      | 3 | 66% | one failure |
+      | 3 | 50% | two failures |
+      | 4 | 75% | one failure |
+
+      The general form is `load_per_region ≤ (N - F) / N` for F tolerated failures. Two regions running at 70% each is a common and expensive mistake: it looks redundant and is not.
+
+      Three practical additions. Cold caches mean a failed-over region needs *more* than its arithmetic share for the first minutes. Autoscaling takes minutes to add capacity, so the headroom must exist before the event, not after. And **Load shedding** is the backstop: if the survivors genuinely cannot take it all, shed deliberately rather than collapsing.
+
+      #### How it relates
+      - It is what **Draining** tests, and **Load shedding** is the fallback when the arithmetic does not work out.
+
+  - term: Session affinity
+    short: Keeping one user's requests going to one place — easy at L7, awkward under anycast, impossible to guarantee via DNS.
+    see: [ Anycast, Global L7 load balancer, Data gravity ]
+    detail: |
+      | Layer | Affinity mechanism | Strength |
+      | --- | --- | --- |
+      | DNS | None — client caching, by accident | None |
+      | Anycast | Routing stability, by accident | Usually holds; breaks on a route change |
+      | L4 proxy | Consistent hashing on the 5-tuple | Strong while the pool is unchanged |
+      | L7 proxy | Cookie or header | Strong and explicit |
+
+      Anycast's rough edge: a BGP route change mid-flow sends packets of an established TCP connection to a different site, which has no state for it and sends `RST`. In practice routes are stable for the life of most connections, and large anycast TCP deployments are routine — but it is the reason providers terminate TLS at the edge and hold the long connection there.
+
+      The deeper point is that affinity is usually a **symptom**. If your service needs the same user to reach the same region, that is state — a session, a write-ahead buffer, a cache that must not be cold. Pushing that state into a shared store removes the constraint and makes every routing layer simpler.
+
+      #### How it relates
+      - It is weak under **Anycast**, explicit in a **Global L7 load balancer**, and usually caused by **Data gravity**.
+
+  - term: Data gravity
+    short: The database decides where traffic can usefully go. Routing users to a region that must cross an ocean to read is worse than not routing them there at all.
+    see: [ Capacity headroom, Session affinity, "CAP & PACELC" ]
+    detail: |
+      Routing layers move requests freely; data does not move at all. If the write primary is in `eu-west-1`, sending a US user to `us-east-1` means every write makes a 90 ms crossing — and the "nearest region" is now the slower one.
+
+      Patterns that make global routing honest:
+
+      - **Read-local, write-home.** Reads from a regional replica, writes forwarded to the owning region. Needs read-your-writes handling, usually a short primary pin after a write.
+      - **Partition by tenant.** Each tenant has a home region and is routed there by hostname or path. Clean, and it removes cross-region conflicts entirely.
+      - **Multi-primary with conflict resolution.** Writes anywhere, convergence afterwards — see **Last-Write-Wins & CRDTs**. Freest to route, hardest to reason about.
+      - **Edge caching only.** Compute stays in one region; the edge caches reads. The simplest honest answer for many systems.
+
+      If none of these is in place, a global routing layer mostly moves latency around rather than removing it.
+
+      #### How it relates
+      - It constrains **Capacity headroom** and **Session affinity**, and the trade it embodies is the subject of **CAP & PACELC**.
+
+commands:
+  heading: Essential configuration & checks
+  tocLabel: Config
+  note: "the only honest test of a failover plan is doing it on purpose, in daylight, with people watching"
+  groups:
+    - group: "Look at what the world sees"
+      items:
+        - lang: bash
+          code: |
+            dig +noall +answer api.example.com            # the answer and its remaining TTL
+            dig +trace api.example.com                    # follow delegation from the root
+            dig @1.1.1.1 api.example.com                  # what one public resolver returns
+            dig @8.8.8.8 api.example.com +subnet=93.42.0.0/24   # test ECS-based geo decisions
+
+            # is this address anycast? same IP, different sites
+            mtr -rwz 203.0.113.10
+            curl -s https://api.example.com/debug/pop     # most edges expose their location
+          what: "Routing bugs are nearly always visible from outside and invisible from inside."
+        - lang: bash
+          code: |
+            # how long until caches forget the old answer, everywhere
+            dig +noall +answer api.example.com | awk '{print $2}'      # remaining TTL
+            dig +noall +authority example.com SOA | awk '{print $NF}'  # negative-caching TTL
+          what: "The second line is the one people forget: a bad delete is cached for the SOA minimum."
+    - group: "Routing policies"
+      items:
+        - lang: json
+          code: |
+            // Route 53: latency-based with a health check, one record per region
+            {
+              "Name": "api.example.com", "Type": "A", "TTL": 60,
+              "SetIdentifier": "eu-west-1",
+              "Region": "eu-west-1",
+              "HealthCheckId": "hc-eu",
+              "ResourceRecords": [ { "Value": "203.0.113.10" } ]
+            }
+          what: "One record per region, each with its own health check. Unhealthy records are simply not returned."
+        - lang: bicep
+          code: |
+            resource tm 'Microsoft.Network/trafficManagerProfiles@2022-04-01' = {
+              name: 'api-tm'
+              location: 'global'
+              properties: {
+                trafficRoutingMethod: 'Performance'      // or Priority, Weighted, Geographic
+                dnsConfig: { relativeName: 'api', ttl: 60 }
+                monitorConfig: {
+                  protocol: 'HTTPS'
+                  port: 443
+                  path: '/health/ready'                  // deep, not /ping
+                  intervalInSeconds: 10
+                  timeoutInSeconds: 5
+                  toleratedNumberOfFailures: 3           // ~30 s to detect
+                }
+              }
+            }
+          what: "The four monitor numbers are your detection time. Everything else is caching you do not control."
+        - lang: yaml
+          code: |
+            # Envoy: outlier detection, panic threshold and slow start, in one cluster
+            cluster:
+              name: regions
+              common_lb_config:
+                healthy_panic_threshold: { value: 50 }      # below 50% healthy -> use everyone
+              health_checks:
+                - timeout: 2s
+                  interval: 10s
+                  unhealthy_threshold: 3                    # out fast
+                  healthy_threshold: 5                      # back slowly
+                  http_health_check: { path: /health/ready }
+              outlier_detection:
+                consecutive_5xx: 5                          # passive: learn from real traffic
+                base_ejection_time: 30s
+                max_ejection_percent: 50                    # never eject more than half
+              lb_policy: LEAST_REQUEST
+              slow_start_config: { slow_start_window: 60s } # ramp a returning region
+          what: "Panic threshold, asymmetric thresholds, capped ejection and slow start — the four settings that matter."
+    - group: "Health endpoints worth probing"
+      items:
+        - lang: csharp
+          code: |
+            builder.Services.AddHealthChecks()
+                .AddNpgSql(connString, name: "db",    tags: ["ready"])
+                .AddRedis(redisConn,  name: "cache", tags: ["ready"])
+                .AddCheck("self", () => HealthCheckResult.Healthy(), tags: ["live"]);
+
+            // liveness: am I running?  -> restarts only
+            app.MapHealthChecks("/health/live",
+                new() { Predicate = r => r.Tags.Contains("live") });
+
+            // readiness: should I get traffic? -> load-balancer membership
+            app.MapHealthChecks("/health/ready", new()
+            {
+                Predicate = r => r.Tags.Contains("ready"),
+                ResponseWriter = WriteDetailedJson        // say WHICH dependency failed
+            });
+          what: "Two endpoints, two questions. Pointing the balancer at the liveness one is the bug in the animation."
+        - lang: python
+          code: |
+            from fastapi import FastAPI, Response
+
+            app = FastAPI()
+
+            @app.get("/health/live")           # restarts only
+            async def live() -> dict:
+                return {"status": "ok"}
+
+            @app.get("/health/ready")          # traffic decisions
+            async def ready(response: Response) -> dict:
+                checks = {
+                    "db":    await ping(db, timeout=1.0),
+                    "cache": await ping(cache, timeout=0.5),
+                    # NOT the global primary every region shares: degrade instead
+                }
+                ok = all(checks.values())
+                response.status_code = 200 if ok else 503
+                return {"status": "ok" if ok else "degraded", "checks": checks}
+          what: "Timeouts well under the probe interval, and a body that names the failure."
+    - group: "Anycast and draining"
+      items:
+        - lang: bash
+          code: |
+            # withdraw a site's announcement: traffic moves in seconds, no DNS involved
+            vtysh -c 'configure terminal' \
+                  -c 'router bgp 65010' \
+                  -c 'no network 203.0.113.0/24'
+
+            # or stop announcing from the host (ExaBGP / BIRD health integration)
+            systemctl stop anycast-healthd
+          what: "The whole appeal of anycast: removal is a routing action, not a cache expiry."
+        - lang: bash
+          code: |
+            # planned evacuation, the day before: lower the TTL and wait out the old one
+            aws route53 change-resource-record-sets --hosted-zone-id Z1 \
+              --change-batch 'file://ttl-30.json'
+
+            # on the day: shift weight gradually and watch the DESTINATION saturate
+            for w in 75 50 25 0; do
+              aws route53 change-resource-record-sets --hosted-zone-id Z1 \
+                --change-batch "$(weight_json us-east-1 $w)"
+              sleep 300
+            done
+          what: "Lower the TTL a day early; shift in steps; watch where the traffic lands, not where it left."
+    - group: "Measure it"
+      items:
+        - lang: promql
+          code: |
+            # requests by serving region — the actual effect of your routing
+            sum by (region) (rate(http_requests_total[5m]))
+
+            # headroom: can the survivors take a region's traffic?
+            max by (region) (region_utilisation_ratio)        # alert well below (N-1)/N
+
+            # time from first failed probe to last request hitting the dead region
+            histogram_quantile(0.99, rate(failover_drain_seconds_bucket[1h]))
+
+            # synthetic probes from OUTSIDE, per region — the only honest availability signal
+            avg by (probe_location) (rate(synthetic_success_total[5m]))
+          what: "Routing is only observable from outside. Internal metrics cannot see a region nobody can reach."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - "Users reach the nearest healthy region, which removes tens to hundreds of milliseconds before any code runs."
+      - "A regional failure becomes a routing event rather than an outage — if capacity and data allow it."
+      - "GeoDNS costs nothing and needs no new data path; it is the cheapest first step into multi-region."
+      - "Anycast fails over in seconds with no cache anywhere in the path, and absorbs DDoS by construction."
+      - "An L7 edge can retry elsewhere, shift 1% of traffic, and terminate TLS near the user."
+      - "Health checks plus weights give you a rehearsable evacuation procedure, not just a theory."
+  bad:
+    heading: Cons
+    items:
+      - "DNS failover is minutes, not seconds, and the tail is set by the worst-behaved client in your population."
+      - "Routing cannot fix data gravity: a nearer region that must cross an ocean to write is not nearer."
+      - "Failover without N-1 capacity converts a regional outage into a global one."
+      - "A shallow health check keeps a broken region in rotation; a deep one can remove every region at once."
+      - "Anycast needs address space and BGP, and can break long-lived connections when routes change."
+      - "A global edge provider is a new single dependency with its own, occasionally spectacular, outages."
+
+useCases:
+  - title: Active-active API across two continents
+    body: "Latency-based DNS places EU users in Frankfurt and US users in Virginia; each region runs at 45% so either can take the whole load. An anycast L7 edge in front means a regional failure is handled on the next request, with DNS as the slow backstop rather than the mechanism."
+  - title: Static and cached content worldwide
+    body: "An anycast CDN address with hundreds of POPs. Routing is the network's problem, failover is a BGP withdrawal, and the origin sees only what the edge cannot answer. For read-heavy public content this is the entire architecture."
+  - title: Data-residency routing
+    body: "Geolocation policy sends EU users to EU infrastructure and keeps their data there. The subtlety is the default record for addresses that match nothing, and the fact that a VPN user will land in the wrong place — so the region must also enforce residency, not just the routing layer."
+  - title: Blue-green across regions
+    body: "Weighted records at 95/5, raised in steps while error rate and latency are watched. The weights are also the rollback: set them back to 100/0 and the change is undone in one TTL, which is a far better story than redeploying under pressure."
+  - title: Quarterly evacuation drill
+    body: "Drain one region completely during business hours, hold for an hour, restore. It finds the hard-coded endpoint, the shared dependency in the readiness probe and the missing headroom — all of which would otherwise be found during an incident, by the person least equipped to fix them."
+
+when:
+  note: "ask what the survivors can actually take before asking how fast you can move traffic"
+  good:
+    heading: "Use it when…"
+    items:
+      - "Users are spread across regions and round-trip latency is a meaningful share of your response time."
+      - "You run more than one region and need a defined, rehearsable answer to one of them failing."
+      - "Data residency or sovereignty requires specific users to reach specific infrastructure."
+      - "You want gradual, reversible cutovers — weighted routing is the simplest rollback you will ever write."
+      - "Public, cacheable content dominates: an anycast CDN does routing, failover and DDoS absorption in one."
+  bad:
+    heading: "Avoid it when…"
+    items:
+      - "Every write must reach a single primary anyway. Routing moves latency around; see **CAP & PACELC** for the real trade."
+      - "The survivors cannot absorb a failed region. Fix capacity first, or plan **Load shedding** instead."
+      - "You have one region. A health check and a **Reverse proxy** in front of instances is the whole requirement."
+      - "The application needs sticky per-user state that is not in a shared store. Fix the state, then route."
+      - "Nobody will rehearse the failover. An untested failover path is a second outage waiting for the first."
+
+gotchas:
+  items:
+    - mistake: "Treating the DNS TTL as the failover time."
+      why: "Detection takes three probes, resolvers round TTLs up or enforce minimums, clients and connection pools cache independently. The real number is two to five minutes with a long tail."
+      fix: "Measure it in a drill and write the measured number in the runbook. Use anycast or an L7 edge for anything that needs seconds."
+    - mistake: "Pointing the load balancer at a liveness endpoint."
+      why: "`/ping` returns 200 as long as the process is running, so a region whose database pool is exhausted stays in rotation and fails every real request, with every dashboard green."
+      fix: "Separate liveness from readiness. The balancer probes readiness, which touches the dependencies the instance cannot serve without."
+    - mistake: "Putting a globally shared dependency in the readiness probe."
+      why: "One database blip fails every region's check at the same instant, so the balancer removes all of them and a partial degradation becomes a total outage."
+      fix: "Probe only what you can route around; degrade in the application for shared dependencies; and make sure the balancer fails open."
+    - mistake: "No default record in a geolocation policy."
+      why: "Addresses that match no rule get `NXDOMAIN` — which is cached per the SOA minimum, so the failure outlives the fix and looks like the domain does not exist."
+      fix: "Always define a default (`*`) answer, and keep the SOA minimum short enough to bound a mistake."
+    - mistake: "Failing over into a region without the capacity to take it."
+      why: "The survivors saturate, latency rises, clients retry, and the retry storm finishes the job. One regional outage becomes a global one, which is strictly worse than the original failure."
+      fix: "Size for `(N-F)/N`, alert on utilisation well below that line, and prove it by draining a region on purpose."
+    - mistake: "Lowering the TTL at the start of a migration."
+      why: "The new TTL only applies after the *old* one has expired everywhere, so the short TTL you wanted takes effect roughly when you no longer need it."
+      fix: "Lower the TTL at least one old-TTL period — in practice a day — before the change."
+    - mistake: "Health checks with symmetric thresholds."
+      why: "A region that flaps takes your traffic with it, and a region that has just recovered gets full load with cold caches and empty pools, so it fails again immediately."
+      fix: "Fast out, slow back — three failures to remove, five successes to return — plus slow start on the way back in."
+    - mistake: "Only probing from inside your own network."
+      why: "A BGP leak, a DNS misconfiguration or a certificate expiry is invisible from inside the datacentre and total from outside. Internal checks will be green throughout."
+      fix: "Run synthetic probes from several external locations and treat them as the authoritative availability signal."
+
+alternatives:
+  columns: [ Mechanism, Steers by, "Failover speed", "Per-request control", "Key difference vs GeoDNS" ]
+  rows:
+    - self: true
+      cells: [ "**GeoDNS / GSLB**", "Resolver location, latency, weights", "Minutes", "None", "—" ]
+    - cells: [ "**Anycast**", "BGP path from the client", "Seconds", "None", "No caches in the path; needs address space and BGP" ]
+    - cells: [ "**Global L7 edge**", "Anything in the request", "Next request", "Full", "Terminates the connection, can retry elsewhere; a new dependency" ]
+    - cells: [ "**Client-side routing**", "The client's own measurements", "Immediate", "Full", "Fastest and most honest, but you must ship and update every client" ]
+    - cells: [ "**Regional LB only**", "Instance health within one region", "Seconds", "Within the region", "No global steering at all — the right answer for a single region" ]
+    - cells: [ "**Service mesh / xDS**", "Policy pushed to sidecars", "Seconds", "Full", "For service-to-service traffic, not for users on the internet" ]
+  notes:
+    - "**Pick anycast** when failover must be fast and the traffic is mostly short-lived requests."
+    - "**Pick a global L7 edge** when you want retries, path-based routing and TLS near the user — most teams end up here."
+    - "**Pick client-side routing** only when you control the client and can update it, such as a mobile app with a config endpoint."
+    - "**Pick GeoDNS alone** for a simple two-region active-passive setup where minutes of failover are genuinely acceptable."
+
+resources:
+  - url: https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/routing-policy.html
+    title: "Route 53 routing policies"
+    why: "The clearest catalogue of geo, latency, weighted, failover and multivalue, including how health checks interact with each."
+  - url: https://blog.cloudflare.com/a-brief-anycast-primer/
+    title: "A brief anycast primer — Cloudflare"
+    why: "What anycast is, why it works for TCP in practice, and what route changes do to long-lived connections."
+  - url: https://sre.google/sre-book/load-balancing-frontend/
+    title: "Google SRE Book — Load balancing at the frontend"
+    why: "Why DNS alone is insufficient, and how DNS, anycast and an L7 tier are layered in a system that has to work."
+  - url: https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/outlier
+    title: "Envoy — outlier detection and the panic threshold"
+    why: "Passive health checking, ejection caps and fail-open behaviour, with the defaults spelled out."
+  - url: https://www.rfc-editor.org/rfc/rfc8767
+    title: "RFC 8767 — serving stale DNS data"
+    why: "Why a resolver may answer with an expired record, and what that does to your failover assumptions."
