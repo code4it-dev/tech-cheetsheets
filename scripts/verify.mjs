@@ -4,7 +4,8 @@
    the output against the repository. This checks the output itself instead. */
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
-import { CONTENT, SITE, SITE_SHEETS } from './lib/paths.mjs';
+import { SITE, SITE_SHEETS } from './lib/paths.mjs';
+import { pageFiles, categories } from './lib/content.mjs';
 
 const problems = [];
 const fail = (where, what) => problems.push(`${where}: ${what}`);
@@ -15,7 +16,7 @@ if (!existsSync(SITE)) {
 }
 
 /* 1. every content file produced a page, and nothing else did */
-const slugs = readdirSync(CONTENT).filter(f => f.endsWith('.yaml')).map(f => f.replace(/\.yaml$/, '')).sort();
+const slugs = pageFiles().map(f => f.replace(/\.yaml$/, '')).sort();
 const built = readdirSync(SITE_SHEETS).filter(f => f.endsWith('.html')).map(f => f.replace(/\.html$/, '')).sort();
 for (const s of slugs) if (!built.includes(s)) fail(s, 'content file produced no page');
 for (const s of built) if (!slugs.includes(s)) fail(s, 'page has no content file');
@@ -52,7 +53,7 @@ for (const slug of built) {
 
 /* 3. every local link and asset resolves inside _site */
 const LOCAL = /(?:href|src)="([^"#][^"]*)"/g;
-const topLevel = ['index.html', 'graph.html'].map(name => {
+const topLevel = ['index.html', 'graph.html', 'categories.html'].map(name => {
   const file = join(SITE, name);
   if (!existsSync(file)) { fail(name, 'not built'); return null; }
   return { where: name, file, html: readFileSync(file, 'utf8') };
@@ -80,6 +81,23 @@ for (const p of index.pages) {
   if (!p.terms.length) fail('search-index.json', `${p.slug} has no terms`);
   if (!p.tagline) fail('search-index.json', `${p.slug} has no tagline`);
   if (!existsSync(join(SITE, p.url))) fail('search-index.json', `${p.slug} points at a missing page`);
+}
+
+/* 4b. every page sits in exactly one of the categories, and every category has pages,
+   and categories.html shows all of them */
+{
+  const defined = categories();
+  const names = new Set(defined.map(c => c.name));
+  const catPage = readFileSync(join(SITE, 'categories.html'), 'utf8');
+  for (const p of index.pages) {
+    if (!p.category) fail(`cheatsheets/${p.slug}.html`, 'no category');
+    else if (!names.has(p.category)) fail(`cheatsheets/${p.slug}.html`, `category "${p.category}" is not in content/_categories.yaml`);
+    else if (!catPage.includes(`data-slug="${p.slug}"`)) fail('categories.html', `${p.slug} is in no group`);
+  }
+  for (const c of defined)
+    if (!index.pages.some(p => p.category === c.name)) fail('categories.html', `category "${c.name}" has no pages`);
+  const groups = (catPage.match(/<section class="cat-group"/g) || []).length;
+  if (groups !== defined.length) fail('categories.html', `${groups} groups, expected ${defined.length}`);
 }
 
 /* 5. "see also" targets that name nothing. Not fatal — these are content slips, and the

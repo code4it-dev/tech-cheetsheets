@@ -22,6 +22,7 @@
   bar.innerHTML = `
     <div class="topbar-inner">
       <a class="brand" href="${root}/">Tech <span>cheatsheets</span></a>
+      <a class="barlink" href="${root}/categories.html">Categories</a>
       <a class="barlink" href="${root}/graph.html">Map</a>
       <div class="search" role="search">
         <input id="site-search" type="search" placeholder="Search a technology or a term" autocomplete="off" spellcheck="false"
@@ -36,6 +37,14 @@
   const list = bar.querySelector('#search-results');
   const cards = [...document.querySelectorAll('.sheet-card[data-slug]')];
   const noMatch = document.querySelector('.no-match');
+  // categories.html only: a group whose cards are all filtered out steps aside, and the
+  // jump list above dims the link to it.
+  const groups = [...document.querySelectorAll('.cat-group')].map(section => ({
+    section,
+    cards: [...section.querySelectorAll('.sheet-card[data-slug]')],
+    empty: section.querySelector('.cat-empty'),
+    link: document.querySelector(`.cat-jump a[href="#${section.id}"]`),
+  }));
   let pages = null, active = -1;
 
   fetch(root + '/search-index.json')
@@ -145,6 +154,12 @@
     if (cards.length) {
       const keep = new Set(res.map(r => r.p.slug));
       cards.forEach(c => { c.hidden = q !== '' && !keep.has(c.dataset.slug); });
+      for (const g of groups) {
+        const shown = g.cards.filter(c => !c.hidden).length;
+        g.section.classList.toggle('faded', shown === 0);
+        if (g.empty) g.empty.hidden = shown !== 0;
+        if (g.link) { g.link.classList.toggle('faded', shown === 0); g.link.querySelector('span').textContent = q ? shown : g.cards.length; }
+      }
       if (noMatch) { noMatch.hidden = !(q && pages && !res.length); noMatch.textContent = `Nothing about “${q}” yet. Ask Claude for a new cheatsheet!`; }
     }
 

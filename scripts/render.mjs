@@ -5,16 +5,20 @@
      node scripts/render.mjs            every page that has a content file
      node scripts/render.mjs redis      just one
 */
-import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import YAML from 'yaml';
 import { marked } from 'marked';
 import { CONTENT, TEMPLATES, SITE_SHEETS } from './lib/paths.mjs';
+import { pageFiles, categoryNames } from './lib/content.mjs';
 
 const TEMPLATE = readFileSync(join(TEMPLATES, 'page.html'), 'utf8').replace(/\r\n/g, '\n');
 const LINE_NUMBER_MIN = 5;   // keep in step with build-index.mjs
 const NOTE_STYLE = ' style="margin:-6px 0 14px"';
+const CATEGORIES = categoryNames();
 
+// Must match slugify() in assets/site.js and scripts/build-index.mjs
+const slugify = s => String(s).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 /* Indents markup without touching the inside of a <pre>, where every space is content. */
 function indent(s, n) {
@@ -159,11 +163,16 @@ function pageScript(page) {
 
 /* ---------- a page ---------- */
 export function render(page) {
+  if (!page.category) throw new Error(`${page.slug}: no category: — pick one of ${[...CATEGORIES].join(', ')}`);
+  if (!CATEGORIES.has(page.category))
+    throw new Error(`${page.slug}: category "${page.category}" is not in content/_categories.yaml`);
   const slots = {
     title: esc(page.title),
     description: esc(page.description),
     aliases: esc((page.aliases || []).join(', ')),
     keywords: esc((page.keywords || []).join(', ')),
+    category: esc(page.category),
+    categorySlug: slugify(page.category),
     relatedMeta: page.related?.length ? `\n<meta name="related" content="${esc(page.related.join(', '))}">` : '',
     tagline: mdi(page.tagline),
     asof: mdi(page.asof),
@@ -218,7 +227,7 @@ ${g.items.map(c => `  <div class="cmd">${codeBlock(c.code, c.lang || 'none')}<di
 
 /* ---------- run ---------- */
 const only = process.argv[2];
-const files = readdirSync(CONTENT).filter(f => f.endsWith('.yaml')).filter(f => !only || f === `${only}.yaml`);
+const files = pageFiles().filter(f => !only || f === `${only}.yaml`);
 if (!files.length) { console.error(only ? `no content/${only}.yaml` : 'no content/*.yaml'); process.exit(1); }
 
 mkdirSync(SITE_SHEETS, { recursive: true });
