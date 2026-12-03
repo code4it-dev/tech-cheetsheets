@@ -1,0 +1,921 @@
+title: Count-Min sketch
+slug: count-min-sketch
+tagline: It will never tell you an item was seen fewer times than it was. Everything else about it follows from that.
+asof: Dec 2026 · Cormode & Muthukrishnan 2005; conservative update; as shipped in Redis, Flink and Spark
+description: "Count-Min sketch cheatsheet: a d-by-w grid of counters, one hash per row, taking the minimum on query, the εN error bound, conservative update, heavy hitters with a min-heap, decay for recency, and why the tail is hopeless."
+aliases:
+  - Count-Min sketch
+  - CMS
+  - count min
+  - frequency sketch
+  - heavy hitters
+  - conservative update
+  - Count-Mean-Min
+  - top-K
+keywords:
+  - count-min sketch
+  - frequency estimation
+  - heavy hitters
+  - probabilistic data structure
+  - streaming
+  - hot keys
+  - sketch
+  - top-k
+  - rate limiting
+  - analytics
+related: [ bloom-filters, hyperloglog, hot-partitions, rate-limiting, redis ]
+category: "Data & databases"
+
+overview:
+  - "Counting how often each item appears is a hash map, and a hash map costs memory proportional to the number of *distinct* items. For fifty million URL paths, or a hundred million user ids, that is gigabytes — and almost all of it is spent on keys that appeared once and will never be asked about."
+  - "A **Count-Min sketch** keeps a fixed grid of counters instead: `d` rows of `w` counters, with one hash function per row. Adding an item increments one counter in every row; asking about an item reads those same `d` counters and returns the smallest. Because counters only ever go up, every one of them is an overestimate — collisions can only add — so the minimum is the least contaminated reading available."
+  - "The error is one-sided and bounded: the estimate is never below the truth, and exceeds it by more than `εN` only with probability `δ`, where `N` is the total number of events. Choose `w = ⌈e/ε⌉` and `d = ⌈ln(1/δ)⌉` and you have the grid. The practical consequence is a structure that is sharp about the biggest items and worthless about the smallest, which is exactly the right shape for finding heavy hitters, hot keys and abusive clients — and exactly the wrong shape for auditing anything."
+footnote: "The three sketches on this site answer three different questions. A Bloom filter answers \"have I seen this?\", HyperLogLog answers \"how many distinct?\", and a Count-Min sketch answers \"how many times this one?\". None of them can list what is inside."
+
+architecture:
+  svg: count-min-sketch/architecture.svg
+  alt: A Count-Min sketch of d rows and w counters, one hash function per row, incremented on add and read by taking the minimum across rows on query
+  caption: One counter per row per item. The minimum across rows is the estimate, and it can only ever be too high.
+
+howItWorks:
+  - md: The first animation builds the grid, collides two keys on purpose, and shows why taking the minimum is the right move. The second is the production use — finding the heavy hitters when you do not know which keys to ask about.
+  - note: never an undercount. sometimes an overcount. design everything around that asymmetry.
+  - anim:
+      id: anim-count
+      title: 1 · Two paths, one collision, and the minimum
+      svg: count-min-sketch/anim-count.svg
+      alt: A four-by-eight Count-Min sketch filled by two URLs that collide in one row, then queried by taking the minimum of four counters
+      steps:
+        - say: "A sketch is a grid of counters and `d` hash functions, one per row. Four rows and eight columns here; a real one is five rows of a few thousand. Nothing else is stored — not the keys, not a list, nothing."
+          hl: [ cm-op ]
+          text:
+            cm-v: "an empty sketch: 32 counters, and no record of what any of them is counting"
+        - say: "Add `/api/orders`. Each hash function picks one column in its own row — 3, 6, 1 and 5 — and all four of those counters are incremented. One add is `d` increments, and `d` is small."
+          unhl: [ cm-op ]
+          hl: [ cm-row0, cm-row1, cm-row2, cm-row3 ]
+          text:
+            cm-opt: "sketch.Add(\"/api/orders\")"
+            cm-hbt: "h₁→3  h₂→6  h₃→1  h₄→5"
+            cm-t03: "1"
+            cm-t16: "1"
+            cm-t21: "1"
+            cm-t35: "1"
+            cm-v: "one add touches exactly d counters, whatever the key and whatever the cardinality"
+          fill:
+            cm-c03: "#e3eedc"
+            cm-c16: "#e3eedc"
+            cm-c21: "#e3eedc"
+            cm-c35: "#e3eedc"
+            cm-t03: "#2f6b3f"
+            cm-t16: "#2f6b3f"
+            cm-t21: "#2f6b3f"
+            cm-t35: "#2f6b3f"
+        - say: "Now a realistic minute of traffic: `/api/orders` arrives 1,201 times in all. The same four columns are hit every time, because the hashes are deterministic."
+          unhl: [ cm-row0, cm-row1, cm-row2, cm-row3 ]
+          text:
+            cm-opt: "1,201 requests for /api/orders"
+            cm-hbt: "same key → same four columns, every time"
+            cm-t03: "1201"
+            cm-t16: "1201"
+            cm-t21: "1201"
+            cm-t35: "1201"
+            cm-v: "so far every counter reads the true count — because nothing else has collided with it yet"
+        - say: "Then the rest of the traffic arrives. Thousands of other paths spread across the grid, and the counters that happen to share a column with `/api/orders` pick up their counts too."
+          text:
+            cm-opt: "+ 4,000 other paths, 180,000 requests in total"
+            cm-hbt: "every other key also increments one column per row"
+            cm-t00: "412"
+            cm-t01: "88"
+            cm-t02: "9"
+            cm-t04: "1150"
+            cm-t05: "6"
+            cm-t06: "33"
+            cm-t07: "902"
+            cm-t10: "7"
+            cm-t11: "640"
+            cm-t12: "21"
+            cm-t13: "1880"
+            cm-t14: "54"
+            cm-t15: "309"
+            cm-t17: "18"
+            cm-t20: "96"
+            cm-t22: "440"
+            cm-t23: "12"
+            cm-t24: "3100"
+            cm-t25: "75"
+            cm-t26: "261"
+            cm-t27: "14"
+            cm-t30: "830"
+            cm-t31: "41"
+            cm-t32: "205"
+            cm-t33: "9"
+            cm-t34: "66"
+            cm-t36: "498"
+            cm-t37: "27"
+            cm-v: "collisions are not an edge case here; with 4,000 keys in 8 columns they are guaranteed"
+        - say: "One of them matters. `/health` hashes to column 3 in row 1 — the same cell `/api/orders` uses — and it is polled 8,200 times. That counter now reads 9,401, which is the truth for neither of them."
+          hl: [ cm-row0 ]
+          text:
+            cm-opt: "+ 8,200 health-check polls"
+            cm-hbt: "h₁(\"/health\") = 3   ← the same column as /api/orders"
+            cm-t03: "9401"
+            cm-foot: "1,201 + 8,200 = 9,401 — the cell holds the sum of everything that landed on it"
+            cm-v: "a counter is the sum of every key that hashes to it, and it cannot tell them apart"
+          fill:
+            cm-c03: "#f9e3df"
+            cm-t03: "#c53b3b"
+        - say: "Query `/api/orders`. Read the four cells it maps to: 9,401, 1,201, 1,201 and 3,150. Three of them are inflated by other keys, and none can be below the true count."
+          unhl: [ cm-row0 ]
+          text:
+            cm-opt: "sketch.Estimate(\"/api/orders\")"
+            cm-hbt: "read columns 3, 6, 1, 5 — one per row"
+            cm-t35: "3150"
+            cm-ans1: "row 1 → 9401"
+            cm-ans2: "row 2 → 1201"
+            cm-ans3: "row 3 → 1201"
+            cm-ans4: "row 4 → 3150"
+            cm-ansv: "?"
+            cm-v: "every reading is ≥ the truth, because a counter is only ever added to"
+          fill:
+            cm-c35: "#f9e3df"
+            cm-t35: "#c53b3b"
+            cm-c16: "#e3eedc"
+            cm-c21: "#e3eedc"
+        - say: "So take the minimum. Not an average, not a sum — the smallest, because it is the reading contaminated by the fewest other keys. Here it is exactly right."
+          text:
+            cm-ansv: "1201"
+            cm-anst: "true count: 1201"
+            cm-ansl: "min of the four"
+            cm-v: "the \"Min\" in the name is the estimator, and it is why the error is one-sided"
+          fill:
+            cm-ans: "#e3eedc"
+            cm-ansv: "#2f6b3f"
+        - say: "The accuracy is a formula. With `w = ⌈e/ε⌉` columns and `d = ⌈ln(1/δ)⌉` rows, the overestimate exceeds `εN` with probability at most `δ` — the error is a share of the *total stream*, not of the item's own count."
+          text:
+            cm-opt: "w = ⌈e/ε⌉    d = ⌈ln(1/δ)⌉    error ≤ εN with probability 1−δ"
+            cm-hbt: "ε = 0.001, δ = 0.01  →  w = 2,720, d = 5  ≈ 54 KB"
+            cm-foot: "over N = 100 M events, that is an overestimate of at most 100,000 — 99 times out of 100"
+            cm-v: "the error is absolute and shared by every key, not proportional to the key's own count"
+          fill:
+            cm-verd: "#e8ece2"
+            cm-v: "#23362e"
+        - say: "Which fixes what it is for. ±100,000 against a heavy hitter seen two million times is noise; against a key seen five times it is nonsense. A Count-Min sketch is sharp at the head and blind at the tail."
+          text:
+            cm-opt: "key seen 2,000,000×  →  estimate 2,000,000–2,100,000   (useful)"
+            cm-hbt: "key seen 5×  →  estimate 5–100,005   (meaningless)"
+            cm-foot: "so use it to find and size the big ones — never to audit, bill or reconcile the small ones"
+            cm-foot2: "if a wrong count has consequences, keep an exact counter for the handful of keys that matter"
+            cm-v: "accurate where the counts are large, worthless where they are small — by design, not by accident"
+          fill:
+            cm-verd: "#f9e3df"
+            cm-v: "#c53b3b"
+  - anim:
+      id: anim-heavy
+      title: 2 · Finding the hot keys you did not know to ask about
+      svg: count-min-sketch/anim-heavy.svg
+      alt: A stream of requests feeding a Count-Min sketch beside a min-heap of the top five keys, with conservative update and periodic decay
+      steps:
+        - say: "The gap in the sketch: it answers \"how often is X?\" but holds no keys, so it cannot produce a list. With fifty million distinct paths you have nothing to ask it about."
+          hl: [ ck-sk ]
+          text:
+            ck-s1: "/api/orders"
+            ck-s2: "/health"
+            ck-s3: "/api/users/8812"
+            ck-s4: "/static/app.js"
+            ck-s5: "/api/orders"
+            ck-rate: "180,000 req/min"
+            ck-rate2: "~50 M distinct paths"
+            ck-sk3: "answers: count(key)"
+            ck-sk4: "cannot answer: which keys?"
+            ck-v: "50 million distinct paths, 54 KB of counters, and a question about the ten that matter"
+        - say: "So keep a small min-heap next to it. For each event, increment the sketch, query the key you just saw, and compare that estimate with the smallest entry in the heap."
+          unhl: [ ck-sk ]
+          hl: [ ck-heap ]
+          text:
+            ck-sk3: "1. increment d counters"
+            ck-sk4: "2. query the key you just saw"
+            ck-sk5: "3. offer it to the heap"
+            ck-hn: "K entries, exact keys, sorted by estimate"
+            ck-hn2: "memory: K, not the stream"
+            ck-v: "the sketch counts everything; the heap remembers only the candidates"
+        - say: "Watch it fill. `/api/orders` at 1,201 goes straight in while there is room, then `/health` at 9,401 and `/static/app.js` at 46,800 take their places above it."
+          text:
+            ck-h1: "1. /static/app.js      46,800"
+            ck-h2: "2. /health              9,401"
+            ck-h3: "3. /api/orders          1,201"
+            ck-h4: "4. —"
+            ck-h5: "5. —"
+            ck-hn: "3 of 5 slots filled"
+            ck-v: "each new key is offered once per occurrence, so popular keys get many chances to enter"
+        - say: "Once full, the heap only admits a key whose estimate beats the smallest. `/api/users/8812` at 340 does not; `/api/search` at 22,400 does, and pushes the weakest entry out."
+          text:
+            ck-s3: "/api/search"
+            ck-h1: "1. /static/app.js      46,800"
+            ck-h2: "2. /api/search         22,400"
+            ck-h3: "3. /health              9,401"
+            ck-h4: "4. /api/orders          1,201"
+            ck-h5: "5. /api/users/8812        340"
+            ck-hn: "full · evicting the minimum"
+            ck-hn2: "/api/users/8812 at 340 leaves when anything above it arrives"
+            ck-v: "the tail never survives in the heap — which is lucky, because the tail is where the sketch is wrong"
+        - say: "That alignment is the point. Sketch error is up to `εN` in absolute terms, so it is irrelevant for keys in the tens of thousands and ruinous for keys in the tens — and only the former ever reach the answer."
+          text:
+            ck-sk6: "error ±100,000 over 100 M events"
+            ck-hn3: "every heap entry is far above that, so the ordering holds"
+            ck-v: "the structure is accurate exactly where the question is asked, and nowhere else"
+          fill:
+            ck-verd: "#e3eedc"
+            ck-v: "#2f6b3f"
+        - say: "One cheap improvement: **conservative update**. Instead of incrementing all `d` counters, increment only those that currently equal the minimum. The estimate is unchanged in theory and far tighter in practice."
+          text:
+            ck-sk1: "conservative update"
+            ck-sk2: "increment only the counters equal to the current min"
+            ck-sk3: "a counter already inflated by another key is left alone"
+            ck-sk4: "the one-sided guarantee still holds"
+            ck-sk5: "overestimates typically fall several-fold"
+            ck-sk6: "cost: one extra read per add"
+            ck-v: "same memory, same bound, considerably better numbers — turn it on"
+        - say: "And counters never forget, which is wrong for \"hot\". A key that was popular last Tuesday still occupies the heap today unless something ages it out."
+          text:
+            ck-sk1: "d = 5, w = 2720"
+            ck-sk2: "54 KB, fixed"
+            ck-sk3: "counters only increase"
+            ck-sk4: "so the sketch measures all time"
+            ck-sk5: "and \"hot\" means recent"
+            ck-sk6: "last week's spike never leaves"
+            ck-hn3: " "
+            ck-v: "an all-time counter cannot answer a question about the last five minutes"
+          fill:
+            ck-verd: "#f9e3df"
+            ck-v: "#c53b3b"
+        - say: "Two fixes. Halve every counter on a timer, which decays old weight exponentially; or keep one sketch per time bucket and sum the last few — a sliding window you can also narrow after the fact."
+          text:
+            ck-sk1: "option A · halve all counters every 60 s"
+            ck-sk2: "exponential decay, one pass, no extra memory"
+            ck-sk3: "option B · one sketch per minute, keep 15"
+            ck-sk4: "sum the last N for any window, 810 KB in total"
+            ck-sk5: "sketches add, so windows compose"
+            ck-sk6: " "
+            ck-rate3: "hot = recent, always"
+            ck-hn3: "Redis ships this as TOPK: sketch + heap in one command"
+            ck-v: "sketch plus heap plus decay is the heavy-hitter detector behind every hot-key dashboard"
+          fill:
+            ck-verd: "#e3eedc"
+            ck-v: "#2f6b3f"
+
+concepts:
+  - term: Counter grid
+    short: The whole structure — d rows of w counters, with the memory fixed at construction and independent of how many distinct keys arrive.
+    see: [ Hash functions per row, Width (w), Depth (d) ]
+    detail: |-
+      A two-dimensional array of integers, typically 32-bit, and nothing else. There is no key storage, no allocation per item and no growth: a sketch sized at 5 × 2,720 is 54 KB whether it has counted a thousand events or ten billion.
+
+      Each row is an independent, deliberately tiny hash table of counts with no collision handling at all — collisions just add. Independence across rows is what makes the minimum meaningful: for an estimate to be badly wrong, the key would have to collide with something heavy in *every* row at once.
+
+      Counter width matters at scale. A 32-bit counter overflows at about 4.3 billion, which a busy sketch reaches in days, so long-lived sketches use 64-bit counters or are reset periodically.
+
+      #### Grid size by target error
+
+      | ε | δ | w | d | Memory (32-bit) |
+      | --- | --- | --- | --- | --- |
+      | 1% | 1% | 272 | 5 | 5.4 KB |
+      | 0.1% | 1% | 2,720 | 5 | 54 KB |
+      | 0.1% | 0.1% | 2,720 | 7 | 76 KB |
+      | 0.01% | 0.1% | 27,183 | 7 | 761 KB |
+
+      #### How it relates
+
+      - **Width (w)** and **depth (d)** are the two dimensions, and they control different things.
+      - **Hash functions per row** are what map a key into the grid.
+  - term: Hash functions per row
+    short: d independent hashes, one per row, each mapping a key to one column. Independence is what makes the minimum trustworthy.
+    see: [ Counter grid, Depth (d), Minimum estimator ]
+    detail: |-
+      Row `i` uses hash `hᵢ` to pick a column in `[0, w)`. The functions must be pairwise independent, so that two keys colliding in one row says nothing about whether they collide in another — that independence is the entire basis of the error bound.
+
+      As in a Bloom filter, nobody computes `d` separate hashes. One 128-bit hash split into two 64-bit halves gives `hᵢ(x) = (h₁ + i·h₂) mod w`, which is indistinguishable in practice and costs one hash call per operation.
+
+      The usual warnings apply with extra force here, because a sketch is typically long-lived and often shared between processes: use xxHash or MurmurHash3, never a language built-in whose seed changes per process.
+
+      ```csharp
+      var h = XxHash128.Hash(key);
+      ulong h1 = Lower64(h), h2 = Upper64(h) | 1;
+      for (var i = 0; i < d; i++)
+          cols[i] = (int)((h1 + (ulong)i * h2) % (ulong)w);
+      ```
+
+      #### How it relates
+
+      - There is exactly one per row, so **depth (d)** is also the hash count.
+      - Their independence is what lets the **minimum estimator** beat any single row.
+  - term: Width (w)
+    short: Columns per row. It controls how much collision noise lands on a counter — the ε in the error bound.
+    see: [ Depth (d), Error bound (εN), Counter grid ]
+    detail: |-
+      With `w` columns, a given key shares its counter with roughly `1/w` of all the other traffic, so the expected inflation of any single counter is about `N/w`. Setting `w = ⌈e/ε⌉` makes that at most `εN` in expectation, which is where the formula comes from.
+
+      Width is the dimension that buys accuracy, and it is linear: ten times the columns means a tenth of the error. Depth, by contrast, buys confidence and is logarithmic — so when the estimates are too loose, widen; when they are occasionally wildly wrong, deepen.
+
+      Making `w` a power of two lets the modulo become a mask, which is worth a measurable amount in a hot loop. The resulting ε is slightly better than the nominal one, since a power of two is usually above `⌈e/ε⌉`.
+
+      #### w for a target ε
+
+      | ε | w = ⌈e/ε⌉ | Error over N = 100 M |
+      | --- | --- | --- |
+      | 1% | 272 | ±1,000,000 |
+      | 0.1% | 2,720 | ±100,000 |
+      | 0.01% | 27,183 | ±10,000 |
+      | 0.001% | 271,829 | ±1,000 |
+
+      #### How it relates
+
+      - **Depth (d)** controls the probability, not the magnitude, of the error.
+      - Together they fix the **error bound (εN)**.
+  - term: Depth (d)
+    short: Rows, and hence hash functions. It controls how often the estimate exceeds the bound — the δ, not the ε.
+    see: [ Width (w), Error bound (εN), Minimum estimator ]
+    detail: |-
+      For the estimate to breach the bound, the key must collide with heavy traffic in *every* row simultaneously. Each row fails independently with probability about `1/e`, so `d` rows fail together with probability `e^−d`, giving `d = ⌈ln(1/δ)⌉`.
+
+      This makes depth cheap in a way width is not. Five rows gives δ ≈ 0.7%, seven gives 0.09%, ten gives 0.005% — each extra row divides the failure probability by `e` while adding only `w` counters.
+
+      In practice `d` is between 4 and 8. Each row is another random memory access on every add and every query, so past about eight the cache misses cost more than the confidence is worth.
+
+      #### d for a target δ
+
+      | d | δ ≈ e^−d | One bad estimate per |
+      | --- | --- | --- |
+      | 3 | 5% | 20 queries |
+      | 5 | 0.7% | 150 queries |
+      | 7 | 0.09% | 1,100 queries |
+      | 10 | 0.005% | 22,000 queries |
+
+      #### How it relates
+
+      - **Width (w)** sets how large the error is; depth sets how often it is exceeded.
+      - More rows is only useful because the **minimum estimator** takes the best of them.
+  - term: Minimum estimator
+    short: Taking the smallest of the d counters. Since every counter over-counts, the smallest is the least contaminated.
+    see: [ One-sided error, Counter grid, Count-Mean-Min ]
+    detail: |-
+      The name of the structure is its estimator. A counter holds the true count of its key plus the counts of every other key that hashes to it, and both terms are non-negative, so every reading is at least the truth. The minimum is therefore the tightest upper bound the sketch can offer.
+
+      It is also why extra rows always help and never hurt. Adding a row can only introduce another candidate for the minimum, so accuracy is monotone in `d` — unlike structures where more hashing eventually degrades the answer.
+
+      The asymmetry is the thing to design around. "At most 1,500" is a usable statement; "at least 1,500" is not available at all, which rules out any use where undercounting must be impossible for a different reason — such as a quota you must never exceed.
+
+      #### Estimator variants
+
+      | Estimator | Bias | Use |
+      | --- | --- | --- |
+      | Minimum | over | the default, with a hard one-sided guarantee |
+      | Count-Mean-Min | roughly unbiased | when you need a symmetric error |
+      | Conservative update + min | over, much tighter | almost always better; the same guarantee |
+
+      #### How it relates
+
+      - It is only valid because the error is **one-sided**.
+      - **Count-Mean-Min** trades the guarantee for a smaller average error.
+  - term: One-sided error
+    short: The estimate is never below the true count. This single property decides every correct use of the sketch.
+    see: [ Minimum estimator, Error bound (εN), Heavy hitters ]
+    detail: |-
+      Counters are only ever incremented, so collisions can only add. The estimate is therefore `true ≤ estimate ≤ true + noise`, with no mechanism that could produce an undercount.
+
+      This makes the sketch safe for "is this above a threshold?" in one direction only. A key the sketch reports as below the threshold is *definitely* below it — a guarantee. A key it reports as above may not be, so the action taken on a positive must be tolerable when it is wrong.
+
+      That maps neatly onto real uses. Rate limiting with a sketch never lets an abuser through undetected, but may occasionally throttle an innocent one. Hot-key detection never misses a genuinely hot key, but may promote a cold one to a cache tier — a wasted cache entry, not an outage.
+
+      #### What the asymmetry permits
+
+      | Question | Safe? |
+      | --- | --- |
+      | "Is X below threshold T?" | yes — a definite answer |
+      | "Is X above threshold T?" | no — may be a false alarm |
+      | "Which keys are heaviest?" | yes for the head, no for the tail |
+      | "Exactly how many times?" | no |
+      | "Has X been seen at all?" | no — use a Bloom filter |
+
+      #### How it relates
+
+      - It is created by the **minimum estimator** over non-decreasing counters.
+      - It is what makes **heavy hitters** detectable with no risk of missing one.
+  - term: Error bound (εN)
+    short: The overestimate exceeds εN with probability at most δ — where N is the whole stream, not the item's own count.
+    see: [ Width (w), Depth (d), Tail blindness ]
+    detail: |-
+      The guarantee, and the detail that trips people is `N`. The error is a share of the *total* number of events processed, identical for every key. It is not a percentage of the key's own count.
+
+      So the useful quantity is the ratio of a key's count to `εN`. A key seen two million times in a stream of a hundred million, at ε = 0.001, carries at most 100,000 of error — 5%, fine. A key seen fifty times carries the same 100,000, which is three orders of magnitude larger than the answer.
+
+      The bound also degrades as the stream grows, because `N` grows. A sketch that was accurate at launch is less so a month later, which is a second reason — besides recency — to decay counters or rotate sketches on a timer.
+
+      #### Error relative to the key, at ε = 0.001, N = 100 M
+
+      | True count | Max overestimate | Relative error |
+      | --- | --- | --- |
+      | 10,000,000 | 100,000 | 1% |
+      | 1,000,000 | 100,000 | 10% |
+      | 100,000 | 100,000 | 100% |
+      | 1,000 | 100,000 | 10,000% |
+
+      #### How it relates
+
+      - ε comes from **width (w)**; δ comes from **depth (d)**.
+      - The bottom of that table is **tail blindness**.
+  - term: Tail blindness
+    short: The absolute error is the same for every key, so rare keys are estimated uselessly. This is the structure's defining limitation.
+    see: [ Error bound (εN), Heavy hitters, Minimum estimator ]
+    detail: |-
+      Not a flaw to engineer around — a consequence of the design. Every counter accumulates noise from the whole stream, so the error floor is the same regardless of how small the key's own count is.
+
+      In a Zipf-distributed stream, which is most real traffic, the vast majority of distinct keys are in that tail. A sketch over fifty million URLs will give excellent numbers for the top few hundred and complete noise for the other forty-nine million — and will report both with identical confidence.
+
+      The practical rule: only trust an estimate well above `εN`. Build that into the code as a threshold rather than relying on readers to remember it, and keep exact counters for the small set of keys where a specific number has consequences.
+
+      #### Trust by count, at ε = 0.001, N = 100 M
+
+      | Count vs εN | Verdict |
+      | --- | --- |
+      | > 100× | accurate to a fraction of a per cent |
+      | 10–100× | usable, within a few per cent |
+      | 1–10× | ordering only, no magnitude |
+      | < 1× | noise; do not report it |
+
+      #### How it relates
+
+      - It is the lower end of the **error bound (εN)**.
+      - **Heavy hitters** is the question phrased so this limitation does not matter.
+  - term: Conservative update
+    short: Incrementing only the counters that equal the current minimum. Same guarantee, much tighter estimates, one extra read.
+    see: [ Minimum estimator, Error bound (εN), Counter grid ]
+    detail: |-
+      An optimisation from Estan and Varghese that should be the default. On an add, first read all `d` counters; then increment only those equal to the smallest. Counters already inflated by other keys are left alone, so the noise stops compounding.
+
+      The one-sided guarantee survives — every counter remains at least the true count of every key mapping to it — and the worst-case bound is unchanged. On skewed real data the typical overestimate falls several-fold, often by 5–10×, for exactly the same memory.
+
+      The cost is that an add becomes a read-then-write, so it is no longer a blind increment. That matters for lock-free implementations and for distributed sketches, where it is harder to do atomically; it is free in a single-threaded or per-core sketch.
+
+      ```csharp
+      // conservative update: raise only the laggards
+      var cols = Columns(key);
+      var min = Enumerable.Range(0, d).Min(i => _grid[i, cols[i]]);
+      for (var i = 0; i < d; i++)
+          if (_grid[i, cols[i]] == min) _grid[i, cols[i]] = min + 1;
+      ```
+
+      #### How it relates
+
+      - It keeps the **minimum estimator** honest while shrinking the gap it has to close.
+      - It improves the typical case well beyond the **error bound (εN)**, which stays as stated.
+  - term: Count-Mean-Min
+    short: Subtracting the expected collision noise from each counter and taking the median — an unbiased estimator that gives up the one-sided guarantee.
+    see: [ Minimum estimator, One-sided error, Error bound (εN) ]
+    detail: |-
+      For each row, subtract the estimated noise `(N − counter) / (w − 1)` from the counter, then take the median across rows. The result is approximately unbiased rather than an upper bound, which is substantially more accurate for low-count keys where the minimum is dominated by noise.
+
+      The price is the guarantee. A Count-Mean-Min estimate can be below the true count, so the "safely below the threshold" reasoning disappears and the estimate can even be negative, which implementations clamp to zero.
+
+      Use it when you want the best point estimate — reporting approximate frequencies, say. Keep the plain minimum when any decision depends on never undercounting, such as throttling or anomaly detection.
+
+      #### Choosing an estimator
+
+      | Need | Estimator |
+      | --- | --- |
+      | A guaranteed upper bound | minimum |
+      | The best point estimate | Count-Mean-Min |
+      | Tighter numbers, same guarantee | conservative update + minimum |
+      | Exact | an exact counter for those keys |
+
+      #### How it relates
+
+      - It abandons **one-sided error** in exchange for a smaller average error.
+      - It is an alternative to the **minimum estimator** over the same grid.
+  - term: Heavy hitters
+    short: The keys whose count exceeds some share of the stream — the question a Count-Min sketch is genuinely good at.
+    see: [ Top-K with a heap, Tail blindness, One-sided error ]
+    detail: |-
+      Formally, the items with count above `φN` for some φ such as 0.1%. The sketch is well suited because such items are far above the error floor, and because one-sided error means a genuine heavy hitter can never be missed — only extra candidates added.
+
+      The useful property is that the number of heavy hitters is bounded: at φ = 0.1% there can be at most a thousand of them, whatever the cardinality. So the answer set is small and exact even when the stream is not.
+
+      A good pipeline uses the sketch as a filter and something exact behind it. Candidates from the sketch get real counters; the sketch's job is to keep fifty million keys out of that map, not to produce the final number.
+
+      #### Typical thresholds
+
+      | φ | Max heavy hitters | Example |
+      | --- | --- | --- |
+      | 10% | 10 | dominant tenants |
+      | 1% | 100 | hot cache keys |
+      | 0.1% | 1,000 | abusive clients |
+      | 0.01% | 10,000 | long-tail analysis; past the sketch's reach |
+
+      #### How it relates
+
+      - **Top-K with a heap** is how you produce the list rather than test one key.
+      - It works only because of **tail blindness** being irrelevant above the threshold.
+  - term: Top-K with a heap
+    short: A min-heap of K keys beside the sketch, since the sketch holds no keys and cannot produce a list on its own.
+    see: [ Heavy hitters, Counter grid, Decay ]
+    detail: |-
+      A sketch answers point queries. To get a ranked list you must keep the candidate keys somewhere, and a bounded min-heap is the standard answer: for each event, increment the sketch, query that key, and push it if its estimate beats the heap's minimum.
+
+      Memory stays at `O(K)` for the keys plus the fixed grid, so the whole thing is independent of cardinality. The approach is approximate — a key can be evicted and later return with an inflated estimate — but for the head of a skewed distribution it is reliable in practice.
+
+      Redis packages exactly this as `TOPK`, implementing the HeavyKeeper variant with decay built in, so "top 10 paths by request count" is three commands rather than a service.
+
+      ```csharp
+      sketch.Add(key);
+      var est = sketch.Estimate(key);
+      if (heap.Count < k) heap.Push(key, est);
+      else if (est > heap.PeekMin().Estimate) { heap.PopMin(); heap.Push(key, est); }
+      ```
+
+      #### How it relates
+
+      - It is the practical form of the **heavy hitters** question.
+      - Without **decay**, the heap fills with keys that were hot last week.
+  - term: Decay
+    short: Ageing counters so "hot" means recent — either by halving periodically, or by keeping one sketch per time bucket.
+    see: [ Top-K with a heap, Mergeability, Error bound (εN) ]
+    detail: |-
+      Counters never decrease, so a plain sketch measures all of history. Every operational use of one — hot keys, abusive clients, trending content — is a question about the recent past, so something must age the data out.
+
+      **Exponential decay** halves every counter on a timer. It is one pass over the grid, needs no extra memory, and gives a smooth recency weighting; the downside is that "the last ten minutes" is not expressible, only "recent, roughly".
+
+      **Bucketed sketches** keep one per minute in a ring and sum the last `N` on query. Sketches add, so this is sound, and it supports any window up to the ring length — at the cost of `N` times the memory and `N` times the read work.
+
+      #### Comparing the two
+
+      | | Halving | Buckets |
+      | --- | --- | --- |
+      | Memory | 1 sketch | N sketches |
+      | Query cost | O(d) | O(N·d) |
+      | Window | implicit, smooth | explicit, any width |
+      | Changing the window later | no | yes |
+      | Typical | 60 s half-life | 15 × 1-minute buckets |
+
+      #### How it relates
+
+      - Bucketed decay works because sketches are **mergeable** by addition.
+      - It keeps **top-K with a heap** answering about now rather than about ever.
+  - term: Mergeability
+    short: Two sketches with the same dimensions and hashes add element-wise, so shards and time buckets combine without re-reading data.
+    see: [ Counter grid, Decay, Error bound (εN) ]
+    detail: |-
+      Adding two grids cell by cell gives exactly the sketch you would have built from both streams. The merge is exact, commutative and associative, so per-core, per-shard and per-minute sketches all combine freely.
+
+      This is what makes the structure distributable. Each node sketches its own traffic with no coordination, and a collector sums them periodically — 54 KB per node per interval, regardless of how many keys each node saw.
+
+      One caveat: the error bound of the merged sketch is `εN` for the *combined* `N`. Merging a hundred nodes multiplies the total event count and therefore the absolute error, so size `ε` for the merged stream rather than for one node's share.
+
+      ```csharp
+      for (var i = 0; i < d; i++)
+          for (var j = 0; j < w; j++)
+              merged[i, j] = a[i, j] + b[i, j];   // exact
+      ```
+
+      #### How it relates
+
+      - It requires an identical **counter grid** shape and identical hashes.
+      - It is the mechanism behind bucketed **decay**.
+  - term: Counter overflow
+    short: A 32-bit counter saturates at 4.3 billion, and a busy merged sketch reaches that sooner than people expect.
+    see: [ Counter grid, Decay, Mergeability ]
+    detail: |-
+      Easy to overlook because it takes a while to arrive and then corrupts silently. A counter accumulates every key that hashes to it, not just one, so a sketch over a million events a second has counters rising at roughly `d` million per second spread over `w` columns.
+
+      Merging compounds it. Summing a hundred nodes' sketches every minute into a long-lived aggregate adds a hundred streams' worth of counts to the same cells, and a wrapped counter produces an estimate far *below* the truth — breaking the one guarantee the structure offers.
+
+      The fixes are routine: use 64-bit counters when memory allows, saturate rather than wrap, reset or decay on a timer, and alert if any counter approaches the type's maximum.
+
+      #### Time to overflow, 32-bit, at 1 M events/s
+
+      | d × w | Per-counter rate | Overflow after |
+      | --- | --- | --- |
+      | 5 × 2,720 | ~368/s | ~135 days |
+      | 5 × 272 | ~3,680/s | ~13 days |
+      | merged ×100 nodes | ~368,000/s | ~3 hours |
+
+      #### How it relates
+
+      - **Decay** solves it as a side effect of solving recency.
+      - **Mergeability** is what makes it arrive far sooner than a single node suggests.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: turn on conservative update. it is five lines and often cuts the overestimate by five times.
+  groups:
+    - group: Sizing
+      items:
+        - code: |-
+            w = ceil(e / ε)        # columns — controls the SIZE of the error
+            d = ceil(ln(1 / δ))    # rows    — controls how OFTEN it is exceeded
+
+            # error ≤ εN with probability ≥ 1 − δ,  N = total events, not the key's count
+
+            # worked: ε = 0.001, δ = 0.01
+            #   w = ceil(2.71828 / 0.001) = 2,720
+            #   d = ceil(ln(100))         = 5
+            #   memory = 5 × 2,720 × 4 B  = 54 KB
+          what: Two formulas, two dimensions. Widen for tighter numbers, deepen for fewer surprises.
+        - lang: csharp
+          code: |-
+            public static (int Width, int Depth) Size(double epsilon, double delta) =>
+                ((int)Math.Ceiling(Math.E / epsilon),
+                 (int)Math.Ceiling(Math.Log(1 / delta)));
+
+            // Size(0.001, 0.01) → (2720, 5) ≈ 54 KB
+            // the error is εN: at N = 100 M that is ±100,000 for EVERY key,
+            // so only trust estimates well above it
+          what: Put the ε and δ in config, and derive the grid. Hard-coded dimensions hide what the sketch actually promises.
+    - group: Building one
+      items:
+        - lang: csharp
+          code: |-
+            public sealed class CountMinSketch(double epsilon = 0.001, double delta = 0.01)
+            {
+                private readonly (int W, int D) _s = Size(epsilon, delta);
+                private readonly long[,] _grid = new long[Size(epsilon, delta).Depth,
+                                                          Size(epsilon, delta).Width];
+
+                public void Add(ReadOnlySpan<byte> key, long count = 1)
+                {
+                    var cols = Columns(key);
+                    for (var i = 0; i < _s.D; i++) _grid[i, cols[i]] += count;
+                }
+
+                public long Estimate(ReadOnlySpan<byte> key)
+                {
+                    var cols = Columns(key);
+                    var min = long.MaxValue;
+                    for (var i = 0; i < _s.D; i++)
+                        min = Math.Min(min, _grid[i, cols[i]]);   // the "Min" in the name
+                    return min;
+                }
+
+                private int[] Columns(ReadOnlySpan<byte> key)
+                {
+                    var h = XxHash128.Hash(key);
+                    ulong h1 = BitConverter.ToUInt64(h), h2 = BitConverter.ToUInt64(h, 8) | 1;
+                    var cols = new int[_s.D];
+                    for (var i = 0; i < _s.D; i++)
+                        cols[i] = (int)((h1 + (ulong)i * h2) % (ulong)_s.W);
+                    return cols;
+                }
+            }
+          what: The whole structure. `long` counters rather than `int`, because a merged sketch overflows 32 bits faster than you would guess.
+        - lang: python
+          code: |-
+            import math, xxhash
+
+            class CountMinSketch:
+                def __init__(self, epsilon: float = 0.001, delta: float = 0.01) -> None:
+                    self.w = math.ceil(math.e / epsilon)
+                    self.d = math.ceil(math.log(1 / delta))
+                    self.grid = [[0] * self.w for _ in range(self.d)]
+
+                def _cols(self, key: bytes) -> list[int]:
+                    h1 = xxhash.xxh64_intdigest(key, seed=0)
+                    h2 = xxhash.xxh64_intdigest(key, seed=1) | 1
+                    return [(h1 + i * h2) % self.w for i in range(self.d)]
+
+                def add(self, key: bytes, count: int = 1) -> None:
+                    for i, c in enumerate(self._cols(key)):
+                        self.grid[i][c] += count
+
+                def estimate(self, key: bytes) -> int:
+                    return min(self.grid[i][c] for i, c in enumerate(self._cols(key)))
+          what: Python has no counter overflow to worry about, which removes one failure mode and adds some memory per cell.
+        - lang: csharp
+          code: |-
+            // conservative update: raise only the counters at the current minimum.
+            // Same one-sided guarantee, typically 5–10× tighter on skewed data.
+            public void AddConservative(ReadOnlySpan<byte> key)
+            {
+                var cols = Columns(key);
+
+                var min = long.MaxValue;
+                for (var i = 0; i < _s.D; i++) min = Math.Min(min, _grid[i, cols[i]]);
+
+                for (var i = 0; i < _s.D; i++)
+                    if (_grid[i, cols[i]] == min) _grid[i, cols[i]] = min + 1;
+            }
+          what: Costs one extra read per add and is almost always worth it. The only reason to skip it is a lock-free sketch where read-then-write is awkward.
+    - group: Heavy hitters and decay
+      items:
+        - lang: python
+          code: |-
+            import heapq
+
+            class HeavyHitters:
+                def __init__(self, k: int = 10) -> None:
+                    self.k, self.cms, self.heap = k, CountMinSketch(), []
+                    self.seen: set[bytes] = set()
+
+                def observe(self, key: bytes) -> None:
+                    self.cms.add(key)
+                    est = self.cms.estimate(key)
+
+                    if key in self.seen:                       # refresh in place
+                        self.heap = [(est, k) if k == key else (e, k)
+                                     for e, k in self.heap]
+                        heapq.heapify(self.heap)
+                    elif len(self.heap) < self.k:
+                        heapq.heappush(self.heap, (est, key)); self.seen.add(key)
+                    elif est > self.heap[0][0]:                # beats the weakest
+                        _, evicted = heapq.heapreplace(self.heap, (est, key))
+                        self.seen.discard(evicted); self.seen.add(key)
+
+                def top(self) -> list[tuple[int, bytes]]:
+                    return sorted(self.heap, reverse=True)
+          what: The sketch counts everything; the heap keeps only the candidates. Memory is O(K) plus the fixed grid, whatever the cardinality.
+        - lang: csharp
+          code: |-
+            // decay, so "hot" means recent rather than ever
+            private readonly Timer _decay = new(_ => Halve(), null,
+                                                TimeSpan.FromMinutes(1),
+                                                TimeSpan.FromMinutes(1));
+
+            private void Halve()
+            {
+                for (var i = 0; i < _s.D; i++)
+                    for (var j = 0; j < _s.W; j++)
+                        _grid[i, j] >>= 1;          // 60-second half-life
+            }
+
+            // alternative: a ring of 15 one-minute sketches, summed on query.
+            // More memory, but any window up to 15 minutes becomes expressible.
+          what: Without this, last Tuesday's spike is still in your top-10 today. Halving is the cheap option; a ring of buckets is the flexible one.
+        - code: |-
+            # Redis: a Count-Min sketch and a top-K, both built in
+            CMS.INITBYPROB  req:counts 0.001 0.01     # ε and δ → dimensions
+            CMS.INCRBY      req:counts /api/orders 1
+            CMS.QUERY       req:counts /api/orders /health
+            CMS.MERGE       req:hour 2 req:min1 req:min2    # element-wise addition
+
+            # TOPK is the sketch and the heap together (HeavyKeeper, with decay)
+            TOPK.RESERVE    hot:paths 10 2000 7 0.925       # k, width, depth, decay
+            TOPK.ADD        hot:paths /api/orders /health
+            TOPK.LIST       hot:paths WITHCOUNT
+          what: "`TOPK` is the whole second animation in three commands, decay included. Reach for it before writing your own."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - Fixed memory — 54 KB regardless of whether the stream holds a thousand distinct keys or fifty million.
+      - Error is one-sided, so "below the threshold" is a guarantee rather than an estimate.
+      - Add and query are O(d) with d around 5, with no allocation and no resizing.
+      - The error bound is a formula in ε and δ, chosen before any data arrives.
+      - Sketches add element-wise, so per-shard and per-minute sketches merge exactly.
+      - Accurate precisely for the heavy keys, which are usually the ones worth asking about.
+  bad:
+    heading: Cons
+    items:
+      - The error `εN` is absolute, so rare keys are estimated uselessly — often by orders of magnitude.
+      - It holds no keys, so it cannot list anything; a heap or candidate set is always needed alongside.
+      - Counters never decrease, so recency requires explicit decay or bucketing.
+      - 32-bit counters overflow sooner than expected in merged or long-lived sketches, and wrapping breaks the guarantee.
+      - Accuracy degrades as the stream grows, because the bound is a share of total events.
+      - Cannot answer membership or distinct counts — those are different structures.
+
+useCases:
+  - title: Hot-key detection in a cache or database
+    body: Forty million keys and no idea which are hot until something throttles. A sketch plus a small heap on each node gives the top-N by request count continuously, cheaply enough to run in the request path, and feeds the dedicated-cache or write-sharding decision before a hot partition becomes an incident.
+  - title: Abuse and rate limiting at the edge
+    body: Tracking request counts per IP across millions of addresses is a sketch, not a map. One-sided error means an abusive client can never slip past unnoticed, and the occasional false alarm costs one unnecessary challenge.
+  - title: Trending content
+    body: "\"What is popular right now\" over hundreds of millions of items. A decayed sketch plus a top-K heap answers it in constant memory, with the half-life setting what \"right now\" means — and no need to write every view to a database first."
+  - title: Approximate joins and query planning
+    body: A query planner needs to know whether a join key is skewed before choosing a strategy. A sketch over the key column identifies the heavy values, so the planner can split them out instead of letting one value dominate a partition.
+  - title: Network flow monitoring
+    body: Identifying the flows consuming most of a link, at line rate, in a device with megabytes rather than gigabytes of memory. This is the application the structure was designed for, and conservative update came out of the same work.
+
+when:
+  note: trust an estimate only when it is far above εN. put that threshold in the code, not in a comment.
+  good:
+    heading: Use it when…
+    items:
+      - You need per-item frequencies over a stream with far too many distinct items to count exactly.
+      - The interesting items are the frequent ones, and the tail can be ignored.
+      - An overestimate is tolerable but an undercount would be a problem.
+      - Counts must be collected per shard or per node and combined later.
+      - The data arrives faster than a hash map can be updated and kept in memory.
+      - The sketch is a filter in front of something exact, rather than the final answer.
+  bad:
+    heading: Avoid it when…
+    items:
+      - Counts must be exact — billing, quotas, audit. Use **exact counters** for the keys that matter.
+      - You care about rare items. Use **exact counting**, or sampling; the error swamps them.
+      - The question is membership rather than frequency. Use **a Bloom filter**.
+      - The question is how many distinct items. Use **HyperLogLog**.
+      - You need to enumerate the keys without a separate structure. Use **a heap alongside**, or a real map.
+      - The distinct count is small enough to fit in memory. Use **a `Dictionary`** — exact, simpler and faster.
+
+gotchas:
+  items:
+    - mistake: Reading the error as a percentage of the item's count
+      why: "`εN` is a share of the *total* stream and identical for every key. At ε = 0.001 over 100 M events, every estimate carries up to 100,000 of error — which is 1% for a heavy hitter and 10,000% for a key seen a thousand times."
+      fix: compute `εN` and treat it as a trust floor. Refuse to report estimates below a few multiples of it rather than leaving the caller to remember.
+    - mistake: Using it where undercounting is impossible but overcounting is fatal
+      why: The guarantee is one-sided in the direction of over-reporting. Driving a hard quota from a sketch rejects legitimate traffic, because the estimate can exceed the true count by `εN`.
+      fix: use the sketch to decide who needs an exact counter, and enforce the quota with the exact counter. The sketch keeps the map small; it does not make the decision.
+    - mistake: Never decaying
+      why: Counters only increase, so the sketch measures all of history. A spike from last week stays in the top-K forever, and every dashboard built on it reports a stale world confidently.
+      fix: halve every counter on a timer, or keep a ring of per-minute sketches and sum the last few. Choose the half-life to match what "hot" means to you.
+    - mistake: 32-bit counters in a merged sketch
+      why: Each counter accumulates every key that hashes to it, across every merged source. A hundred nodes summed into one long-lived sketch can wrap a 32-bit counter in hours — and a wrapped counter reads *below* the truth, destroying the guarantee.
+      fix: use 64-bit counters, saturate instead of wrapping, and reset or decay on a schedule. Alert if any counter nears the maximum.
+    - mistake: Skipping conservative update
+      why: Blind incrementing adds to counters already inflated by other keys, so noise compounds for no benefit. Typical overestimates are several times worse than they need to be at identical memory.
+      fix: read the `d` counters, increment only those at the minimum. Five lines, the same bound, and often a five-fold improvement on real traffic.
+    - mistake: Expecting it to list the top keys
+      why: The sketch stores no keys. `Estimate(key)` requires you to already have the key, so a sketch alone can never answer "what are the ten busiest paths?".
+      fix: keep a bounded min-heap of candidates beside it, or use Redis `TOPK`, which packages both with decay.
+    - mistake: Sizing for one node when sketches will be merged
+      why: The bound depends on the merged `N`. Sizing ε against one node's traffic and then summing a hundred of them gives a hundred times the absolute error you designed for.
+      fix: size against the combined event rate across everything that will be merged, and re-check it whenever the fleet grows.
+    - mistake: Inconsistent hashing or key formatting across producers
+      why: Two services that format the same key differently — trailing slash, case, encoding — increment different columns, and the sketch treats them as unrelated keys. Each gets a fraction of the true count.
+      fix: normalise keys in one shared helper and pin the hash function. A sketch is long-lived shared state, so both belong in the format, not in each caller.
+
+alternatives:
+  columns: [ Structure, Answers, Memory, Error, "Key difference vs Count-Min" ]
+  rows:
+    - self: true
+      cells:
+        - "**Count-Min sketch**"
+        - how often is X?
+        - fixed grid, ~54 KB
+        - "+εN, one-sided"
+        - "—"
+    - cells:
+        - "**`Dictionary` / `Counter`**"
+        - how often is X, exactly
+        - per distinct key
+        - none
+        - Exact and enumerable, at memory proportional to cardinality
+    - cells:
+        - "**Count sketch**"
+        - how often is X?
+        - similar grid
+        - symmetric
+        - Unbiased with +/− error; better for estimating differences
+    - cells:
+        - "**Space-Saving**"
+        - the top K items
+        - O(K) entries
+        - bounded for the head
+        - Keeps keys, so it lists the top-K directly — but only the top-K
+    - cells:
+        - "**HeavyKeeper**"
+        - the top K items
+        - grid + heap
+        - better than CMS+heap
+        - Decays losing counters on collision; what Redis `TOPK` implements
+    - cells:
+        - "**HyperLogLog**"
+        - how many distinct?
+        - 12 KB
+        - ±0.81%
+        - Counts distinct items; cannot give a per-item frequency
+    - cells:
+        - "**Bloom filter**"
+        - have I seen X?
+        - ~10 bits/item
+        - false positives
+        - Membership only; no counts at all
+    - cells:
+        - "**Sampling (1-in-N)**"
+        - approximate anything
+        - a share of events
+        - high for rare items
+        - Keeps real rows, so any question is answerable, with far worse accuracy
+  notes:
+    - "**Pick an exact map** whenever the distinct count fits in memory. Exactness beats cleverness below a few million keys."
+    - "**Pick Space-Saving or HeavyKeeper** when the only question is top-K — both keep the keys, so no separate heap is needed."
+    - "**Pick a Count sketch** when you need symmetric error, such as estimating a difference between two frequencies."
+    - "**Pick HyperLogLog** for distinct counts and **a Bloom filter** for membership — Count-Min answers neither."
+    - "**Pick sampling** when the questions are unknown in advance and you can tolerate poor accuracy on anything rare."
+
+resources:
+  - url: http://dimacs.rutgers.edu/~graham/pubs/papers/cm-full.pdf
+    title: "Cormode & Muthukrishnan — An Improved Data Stream Summary: The Count-Min Sketch"
+    why: the original paper. The error bound and its proof are short, and the applications section still reads as current.
+  - url: https://florian.github.io/count-min-sketch/
+    title: Count-Min Sketch, visually
+    why: an interactive explanation of the grid and the minimum — the fastest way to make it click.
+  - url: https://www.cs.ucsb.edu/sites/default/files/documents/2004-25.pdf
+    title: Estan & Varghese — New Directions in Traffic Measurement and Accounting
+    why: where conservative update comes from, with measurements on real network traffic.
+  - url: https://redis.io/docs/latest/develop/data-types/probabilistic/count-min-sketch/
+    title: Redis — Count-Min sketch
+    why: a sketch you can use today, with `INITBYPROB` taking ε and δ directly.
+  - url: https://redis.io/docs/latest/develop/data-types/probabilistic/top-k/
+    title: Redis — Top-K
+    why: the sketch-plus-heap-plus-decay combination as three commands, implementing HeavyKeeper.
+  - url: https://datasketches.apache.org/docs/Frequency/FrequentItemsOverview.html
+    title: Apache DataSketches — Frequent Items
+    why: production implementations of Space-Saving and friends, with honest guidance on which to use when.
