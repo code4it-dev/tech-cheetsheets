@@ -4,17 +4,18 @@
      npm run serve        build it and serve it on :8000
    Nothing generated is kept in the repository: _site/ is ignored, and a pull request
    only ever carries content/, templates/ and assets/. */
-import { rmSync, mkdirSync, cpSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
+import { rmSync, mkdirSync, cpSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { ROOT, ASSETS, CONTENT, SITE, SITE_SHEETS } from './lib/paths.mjs';
+import { pageFiles } from './lib/content.mjs';
 
 const step = (name, file, args = []) => {
   process.stdout.write(`\n• ${name}\n`);
   execFileSync(process.execPath, [join(ROOT, 'scripts', file), ...args], { stdio: 'inherit' });
 };
 
-if (!existsSync(CONTENT) || !readdirSync(CONTENT).some(f => f.endsWith('.yaml'))) {
+if (!existsSync(CONTENT) || !pageFiles().length) {
   console.error('no content/*.yaml to build');
   process.exit(1);
 }

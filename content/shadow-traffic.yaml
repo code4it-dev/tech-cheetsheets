@@ -1,0 +1,931 @@
+title: Shadow traffic
+slug: shadow-traffic
+tagline: Test the new version against the only workload that never lies — the real one — while the user keeps talking to the old one.
+asof: Dec 2026 · Envoy request_mirror_policies, Istio VirtualService mirroring, nginx mirror, Kubernetes Gateway API RequestMirror
+description: "Shadow traffic cheatsheet: mirroring real production requests to a candidate service, isolating its side effects, diffing the two responses, and knowing when the shadow has earned promotion — animated."
+aliases:
+  - Shadow traffic
+  - traffic mirroring
+  - request mirroring
+  - traffic shadowing
+  - shadow testing
+  - dark traffic
+keywords:
+  - shadow traffic
+  - traffic mirroring
+  - testing in production
+  - progressive delivery
+  - envoy
+  - istio
+  - response diffing
+  - dark launch
+  - canary
+  - release engineering
+related:
+  - idempotency
+  - distributed-tracing
+  - reverse-proxy
+  - sidecar-pattern
+  - outbox-pattern
+category: "Reliability & resilience"
+
+overview:
+  - "Staging lies. It has a tenth of the data, none of the concurrency, a cache that is either stone cold or absurdly warm, and an input distribution written by the same people who wrote the code. The bugs that take a service down in production are almost always in the 1% of requests nobody thought to write a test for — the malformed user agent, the 400-item basket, the account created in 2011 with a null country code."
+  - "**Shadow traffic** closes that gap without putting anyone at risk. A proxy forwards every request to the live service exactly as before, and in parallel sends an asynchronous _copy_ to the candidate version. The candidate's response is thrown away. The user's latency, the user's answer and the user's blast radius are untouched — but the candidate has just been exercised by genuine production load, and you can compare its answer against the real one, request by request."
+  - "The technique is cheap to switch on — `request_mirror_policies` in Envoy, `mirror` in an Istio `VirtualService`, one `mirror` directive in nginx — and that cheapness is the trap. The copy is a _real_ request: if the candidate charges a card, sends an email, writes to the primary database or publishes an event, it does all of that for real. Mirroring is a configuration change; making it safe is an architecture change."
+footnote: "Also called traffic mirroring, request mirroring or dark traffic. \"Dark launching\" usually means the wider practice of shipping a change to production switched off, of which shadowing is one technique."
+
+architecture:
+  svg: shadow-traffic/architecture.svg
+  alt: A proxy forwarding every request to the live service and sending an asynchronous copy to a shadow service whose response is discarded, with the isolation each side effect needs
+  caption: Two destinations, one answer — and the whole difficulty is in the writes the second destination tries to make.
+
+howItWorks:
+  - note: the response is discarded. the side effects are not. that one sentence is the whole pattern.
+  - md: "The first animation follows a single request through the fork. The second is the part teams skip, and then wonder why they bothered: comparing the two answers."
+  - anim:
+      id: anim-mirror
+      title: 1 · One request, two destinations
+      svg: shadow-traffic/anim-mirror.svg
+      alt: Animated walk-through of one request being forwarded to v1 and mirrored asynchronously to v2, whose response is discarded
+      steps:
+        - say: A real user posts a real order. Nothing about this request is synthetic — it is the thing you have been trying and failing to simulate in staging.
+          show: [ m-req ]
+          hl: [ m-client ]
+          text:
+            m-lat: "waiting…"
+        - say: "The request reaches the sidecar. The route carries a mirror policy: forward everything to v1, and copy a sampled fraction to v2."
+          move: { m-req: [ 133, 0 ] }
+          unhl: [ m-client ]
+          hl: [ m-proxy ]
+          text:
+            m-pct: "mirror: 10%"
+            m-note: the proxy decides per request whether this one gets copied
+        - say: "The primary path runs first and runs unchanged. That ordering is the point: the proxy never makes the user wait for anything to do with the shadow."
+          move: { m-req: [ 423, -73 ] }
+          unhl: [ m-proxy ]
+          hl: [ m-v1 ]
+          text:
+            m-v1t: processing — the only path that counts
+        - say: "In parallel the proxy spawns a copy: same method, same path, same headers, same body. Envoy appends a `-shadow` suffix to the `Host` header so the candidate can tell it is a rehearsal."
+          show: [ m-copy ]
+          unhl: [ m-v1 ]
+          hl: [ m-proxy ]
+          text:
+            m-note: same bytes, different destination — plus one header saying so
+        - say: The copy travels to v2 on its own connection. v2 is a full deployment of the candidate build, running the identical request against real data.
+          move: { m-copy: [ 270, 75 ] }
+          unhl: [ m-proxy ]
+          hl: [ m-v2 ]
+          text:
+            m-v2t: processing the same request
+        - say: v1 answers, and the answer goes straight back to the user. Latency is whatever it always was, because nothing in the user's path waited on v2.
+          hide: [ m-req ]
+          show: [ m-resp ]
+          unhl: [ m-v2 ]
+          text:
+            m-v1t: 201 Created — sent to the user
+        - say: "`201 Created` in 42 ms, exactly as if mirroring were switched off. That invariance is the promise of the pattern, and the first thing to verify when you enable it."
+          move: { m-resp: [ -535, 98 ] }
+          hl: [ m-client ]
+          text:
+            m-lat: 42 ms — unchanged
+            m-note: if your p99 moved when you turned mirroring on, the mirror is not fire-and-forget
+        - say: v2's response is read by nobody. The proxy does not wait for it, does not forward it, and does not care whether it was a 200 or a stack trace — unless a comparator is capturing it out of band.
+          show: [ m-dropline, m-sink, m-sinkt ]
+          unhl: [ m-client ]
+          hl: [ m-v2 ]
+          text:
+            m-v2t: responded — into the void
+            m-note: discarding the response is what makes this safe for the user
+        - say: But look again at what v2 actually did on the way to that discarded response. It ran your order code. Unless you isolated it, it charged a card, emailed a customer and inserted a row.
+          unhl: [ m-v2 ]
+          fill:
+            m-note: "#c53b3b"
+          text:
+            m-phase: the response is discarded · the side effects are not
+            m-note: a mirrored POST is a real POST, happening twice
+        - say: "And the bill: at 10% mirroring you are paying for 110% of your traffic. At 100% you have doubled the compute for this service and doubled the read load on everything it touches."
+          text:
+            m-pct: "mirror: 100% → 2x cost"
+            m-note: start at 1%, raise it once the diffs are boring
+          fill:
+            m-note: "#5f6f66"
+  - anim:
+      id: anim-diff
+      title: 2 · Comparing the two answers
+      svg: shadow-traffic/anim-diff.svg
+      alt: Animated comparison of v1 and v2 responses for mirrored requests, showing matches, noise and two real regressions
+      steps:
+        - say: A comparator sits beside the mirror, capturing v1's response and v2's response for the same request id and putting them side by side. Without it, shadowing only proves that v2 did not fall over.
+          text:
+            d-o: capture both responses, key them by request id, compare
+        - say: "First request: a price lookup. Byte-identical. This is what the overwhelming majority of rows should look like once things are healthy."
+          show: [ d-r1 ]
+          text:
+            d-s1: "12,400"
+            d-s2: "0"
+        - say: "Second request: the responses differ — by a timestamp generated at call time. This is noise, and on day one most of your diffs will be noise."
+          show: [ d-r2 ]
+          text:
+            d-s1: "48,900"
+            d-s2: "11,804"
+            d-o: timestamps, request ids, uuids, map ordering, float formatting
+          fill:
+            d-o: "#c53b3b"
+        - say: "So you normalise before comparing: drop volatile fields, sort collections, round floats, canonicalise JSON. Tune this until a clean build produces a near-zero diff rate, or nobody will read the report."
+          text:
+            d-c2: ignored · normalised
+            d-s2: "1,312"
+            d-o: "normalise first — a comparator with 20% noise gets muted within a week"
+          fill:
+            d-c2: "#5f6f66"
+            d-o: "#2f6b3f"
+        - say: "Now a diff that survives normalisation: v2 dropped the `cur` field on the EU offers route. A serialisation change nobody noticed, which would have broken every EU client at once."
+          show: [ d-r3 ]
+          text:
+            d-s3: "7"
+            d-o: a real regression, found with zero user impact
+          fill:
+            d-o: "#c53b3b"
+        - say: "And a harder one: v2 returns 500 on quote requests carrying an expired coupon. Three per thousand in production, and exactly zero in your test fixtures."
+          show: [ d-r4 ]
+          text:
+            d-s2: "1,312"
+            d-s3: "7"
+            d-o: the 1% of inputs staging has never seen is the whole reason you did this
+        - say: Latency is the other comparison, and it is free — v1 and v2 ran the same requests at the same instant under the same conditions. No benchmark can give you that.
+          text:
+            d-s4: 180 ms → 240 ms
+            d-o: p99 up a third — same traffic, same moment, no excuses
+          fill:
+            d-s4: "#c53b3b"
+        - say: "The report after 24 hours: 48,900 requests mirrored, 1,312 diffs falling into 7 distinct causes, of which 5 are noise and 2 are bugs, plus a p99 regression. That is a release decision made on evidence."
+          text:
+            d-phase: 48,900 real requests · 7 causes · 2 bugs · 1 latency regression
+            d-o: fix the two bugs, re-shadow, and only then promote to a canary
+          fill:
+            d-o: "#2f6b3f"
+        - say: Shadowing does not replace the canary. It is the gate _before_ the canary — it tells you whether it is worth exposing a single real user to this build at all.
+          text:
+            d-hand: shadow finds the bugs · the canary proves the fix
+            d-o: clean shadow → 1% canary → ramp — each stage answers its own question
+
+concepts:
+  - term: Shadow traffic
+    short: Sending a copy of real production requests to a non-serving version of a service, whose response is discarded.
+    see: [ Fire and forget, Mirror fraction, Dark launch ]
+    detail: |-
+      The fork happens at a proxy, so neither the client nor the primary service needs to know about it. The primary path is untouched; the copy is best-effort. Everything the pattern gives you follows from one asymmetry: the shadow sees production _input_ without producing production _output_.
+
+      That makes it the only technique that exercises a candidate against the true distribution of requests — the long tail of encodings, sizes, legacy accounts and clients nobody has updated since 2018 — at the true level of concurrency, with the true cache behaviour.
+
+      #### What it is not
+
+      | Technique | Who is exposed |
+      | --- | --- |
+      | Shadow traffic | nobody — responses discarded |
+      | Canary | a small % of real users |
+      | Blue-green | everybody, at the switch |
+      | Feature flag | the cohort you enabled |
+
+      #### How it relates
+
+      - A clean shadow run is the entry criterion for a canary, not a replacement for one.
+  - term: Fire and forget
+    short: The mirrored request is dispatched asynchronously and never awaited, so the user's latency is unchanged.
+    see: [ Shadow traffic, Mirror fraction, Shadow tagging ]
+    detail: |-
+      Envoy, Istio and nginx all implement mirroring this way: the shadow request goes out on a separate connection, the primary response is returned as soon as it arrives, and the shadow response is dropped on the floor. A shadow that times out, 500s or refuses the connection changes nothing for the user.
+
+      The property to verify when you enable mirroring is that p50 and p99 did not move. If they did, something is not fire-and-forget — typically an application-level "mirror" implemented with an `await` instead of a background task, or a shared connection pool the shadow is now exhausting.
+
+      #### Where contention still bites
+
+      | Shared thing | Symptom |
+      | --- | --- |
+      | HTTP connection pool | primary requests queue for sockets |
+      | Thread pool / event loop | primary latency rises under mirror load |
+      | Same database replica | reads slow for both |
+      | Same node, no limits | the shadow pod starves the primary pod |
+
+      #### How it relates
+
+      - Mirroring at the proxy keeps the isolation honest; mirroring inside the application makes it your problem.
+  - term: Mirror fraction
+    short: The percentage of matching requests that get copied — the dial that trades coverage against cost and blast radius.
+    see: [ Fire and forget, Cost of mirroring, Shadow traffic ]
+    detail: |-
+      Mirroring is not all-or-nothing. Envoy takes a `runtime_fraction`, Istio a `mirrorPercentage`, the Kubernetes Gateway API a percentage on the `RequestMirror` filter — and in Envoy the fraction is backed by a runtime key, so you can turn it down without a config push.
+
+      Start at 1%. That is enough to surface crashes and obvious diffs while costing almost nothing and keeping any isolation mistake small. Raise it once a day of mirroring produces only boring diffs. Go to 100% only when you are specifically testing capacity.
+
+      #### A ramp that works
+
+      | Stage | Fraction | What it proves |
+      | --- | --- | --- |
+      | Smoke | 1% | it starts, it does not crash |
+      | Soak | 10%, 24 h | diffs across a full daily cycle |
+      | Capacity | 100% | it survives peak concurrency |
+      | Gate | back to 0 | promote to a canary |
+
+      #### How it relates
+
+      - Sampling also limits the damage when a side effect turns out not to have been isolated after all.
+  - term: Side effects
+    short: Everything the shadow does on the way to its discarded response — charges, emails, writes, events — all of which happen for real.
+    see: [ Shadow data store, Read-only shadowing, Idempotency keys ]
+    anim:
+      key: fx
+      title: Four side effects, and what replaces each one
+      svg: shadow-traffic/fx.svg
+      alt: A shadow service firing four real side effects, then the same four isolated one by one
+      steps:
+        - say: The mirrored `POST /orders` reaches v2 carrying the real customer, the real basket and the real card token. Nothing about it is a test fixture.
+          hl: [ fx-v2 ]
+        - say: v2 calls the payment provider. The card is charged a second time, for a real amount, on a real account.
+          hl: [ fx-r1 ]
+          unhl: [ fx-v2 ]
+          text:
+            fx-s1: charged again — real money
+          fill:
+            fx-s1: "#c53b3b"
+        - say: v2 sends the confirmation email. The customer now has two, and your support queue has one more ticket.
+          hl: [ fx-r2 ]
+          unhl: [ fx-r1 ]
+          text:
+            fx-s2: second email sent
+          fill:
+            fx-s2: "#c53b3b"
+        - say: v2 writes the order row to the same primary database v1 just wrote to. Your order table is now wrong, and the duplicate looks entirely legitimate.
+          hl: [ fx-r3 ]
+          unhl: [ fx-r2 ]
+          text:
+            fx-s3: duplicate row in the primary DB
+          fill:
+            fx-s3: "#c53b3b"
+        - say: And v2 publishes `OrderPlaced` to the live topic, so fulfilment picks it up and a second parcel goes out the door. The blast radius has left your service entirely.
+          hl: [ fx-r4 ]
+          unhl: [ fx-r3 ]
+          text:
+            fx-s4: downstream ships a second parcel
+            fx-phase: "one mirrored request · four real consequences"
+          fill:
+            fx-s4: "#c53b3b"
+        - say: "Now isolate them one by one. Payments: point v2 at the provider's sandbox, or inject a no-op gateway. Never the live key."
+          unhl: [ fx-r4 ]
+          text:
+            fx-s1: sandbox key / no-op gateway
+            fx-phase: the same four, isolated
+          fill:
+            fx-s1: "#2f6b3f"
+        - say: "Notifications: a sink implementation that counts what it would have sent. The counter is useful; the email is not."
+          text:
+            fx-s2: null sender, counts only
+          fill:
+            fx-s2: "#2f6b3f"
+        - say: "Persistence: the shadow gets its own database — a restore of production, or a branched copy. Reads stay realistic, writes go nowhere that matters."
+          text:
+            fx-s3: own DB copy, or read-only mode
+          fill:
+            fx-s3: "#2f6b3f"
+        - say: "Events: publish to a shadow topic nobody consumes, so you can still assert on what was produced without anyone acting on it."
+          text:
+            fx-s4: topic orders-shadow — no consumers
+          fill:
+            fx-s4: "#2f6b3f"
+        - say: The rule that falls out of this is simple. Mirror a route only once you can name every side effect it can trigger — and start with the `GET` routes, where the list is empty.
+          hl: [ fx-v2 ]
+          text:
+            fx-v2t: safe to mirror
+            fx-v2u: every write is stubbed
+            fx-note: unsure what a route writes? then you are not ready to mirror it
+          fill:
+            fx-v2u: "#2f6b3f"
+    detail: |-
+      This is where shadow traffic goes wrong, and it goes wrong expensively. The copy is a genuine request with genuine credentials and a genuine payload; the candidate has no idea it is a rehearsal unless you tell it.
+
+      There are two ways to tell it. Externally, by configuration: a sandbox payment key, a null mailer, a shadow database connection string, a shadow topic. Internally, by inspecting the shadow marker header and short-circuiting every outbound effect. Configuration is safer, because it fails closed — a missing header is a disaster, a missing credential is a 500 in a service nobody is listening to.
+
+      ::anim fx::
+
+      #### Isolation checklist
+
+      | Effect | Shadow version |
+      | --- | --- |
+      | Payments | sandbox key or no-op gateway |
+      | Email / SMS / push | null sender that counts |
+      | Primary database writes | own copy, or read-only |
+      | Event publish | shadow topic, no consumers |
+      | Outbound webhooks | black hole |
+      | Caches | separate namespace or instance |
+
+      #### How it relates
+
+      - If duplicate writes are survivable because every handler is keyed, you are relying on idempotency — a good property to have anyway.
+  - term: Read-only shadowing
+    short: Mirroring only the routes that cannot write anything — the version of the pattern that is safe on day one.
+    see: [ Side effects, Shadow traffic, Mirror fraction ]
+    detail: |-
+      Mirror `GET` and `HEAD` and nothing else. There is no second charge, no duplicate row, no extra email, because those routes do none of that. You still get the real input distribution, real concurrency, real cache behaviour, real serialisation and a full response diff.
+
+      For a surprising number of services this is where shadowing starts and stays, because reads are where most of the surface area, most of the latency and most of the serialisation bugs live. Extend to writes later, route by route, once each one's effects are stubbed.
+
+      Watch two things even here. A `GET` that lazily populates a cache, writes an audit row or bumps a counter is not actually read-only. And a `GET` can still be expensive, so database read load roughly doubles at 100% mirroring.
+
+      #### Safe-to-mirror ladder
+
+      | Step | Routes |
+      | --- | --- |
+      | 1 | pure `GET`, no cache fill |
+      | 2 | `GET` with caches namespaced |
+      | 3 | writes against a shadow database |
+      | 4 | writes with every integration stubbed |
+
+      #### How it relates
+
+      - Read-only shadowing plus a response comparator already catches most serialisation and latency regressions.
+  - term: Shadow data store
+    short: Giving the candidate its own copy of the data, so its writes land somewhere that does not matter.
+    see: [ Side effects, Data drift, Read-only shadowing ]
+    detail: |-
+      The cleanest isolation and the most expensive one. Restore a recent production snapshot into a separate database, point the shadow at it, and let it write freely. Diffs stay meaningful for a while, and nothing the shadow does can ever touch a real record.
+
+      Cheaper variants exist. A read-only connection makes writes fail loudly, which is fine if you only care about reads. Some teams run the shadow inside a transaction that is always rolled back — elegant, but it changes isolation behaviour and covers nothing outside the database.
+
+      #### Options
+
+      | Approach | Cost | Realism |
+      | --- | --- | --- |
+      | Restored snapshot | high | high, until it drifts |
+      | Read replica, writes blocked | low | reads only |
+      | Transaction + rollback | low | no cross-request state |
+      | Same DB, idempotent writes | none | risky — a duplicate is forever |
+
+      #### How it relates
+
+      - Whatever you choose, a shadow database starts drifting from production the moment you create it.
+  - term: Data drift
+    short: The shadow's data diverging from production's, which turns honest diffs into noise and then into lies.
+    see: [ Shadow data store, Response diffing, Non-determinism ]
+    detail: |-
+      A shadow database restored at midnight is accurate at midnight. By lunchtime production has thousands of rows the shadow has never seen, so a mirrored request referencing a new order returns `404` from the shadow and `200` from production. The comparator reports a diff; the diff is about data, not code.
+
+      You will spend real effort separating "v2 is wrong" from "the shadow has never heard of this user". Mitigations: restore frequently, exclude requests whose entities postdate the snapshot, or accept the noise and compare structural properties rather than exact bodies.
+
+      #### Symptoms
+
+      | Diff | Usually means |
+      | --- | --- |
+      | 404 in shadow, 200 in prod | entity created after the restore |
+      | Different list lengths | pagination over drifted data |
+      | Stale prices, stale stock | reference data not refreshed |
+      | Auth failures | tokens or sessions not in the copy |
+
+      #### How it relates
+
+      - Drift is the main reason long-running shadow environments quietly stop being trusted.
+  - term: Response diffing
+    short: Capturing both answers for the same request and comparing them — the step that turns mirroring into information.
+    see: [ Non-determinism, Shadow tagging, Promotion criteria ]
+    detail: |-
+      Without a comparator, shadowing tells you only that the candidate did not fall over. With one, every mirrored request becomes a test case that has an oracle: v1's answer is the expected value.
+
+      The comparator can live in the shadow itself (call the old implementation too and report), in a sidecar that captures both, or in a dedicated service such as Diffy, which was built for exactly this and also runs a second instance of the _old_ code to separate genuine regressions from inherent noise. GitHub's Scientist library is the in-process version of the same idea.
+
+      Compare status code and headers as well as the body, and keep a sample of the raw pairs — an aggregate "1,312 diffs" is useless without an example you can read.
+
+      #### What to compare
+
+      | Dimension | Notes |
+      | --- | --- |
+      | Status code | cheapest, highest signal |
+      | Body, normalised | the main event |
+      | Selected headers | content-type, cache-control, etag |
+      | Latency | same instant, same load — a free benchmark |
+      | Error rate | per route, per status class |
+
+      #### How it relates
+
+      - The value of the report is entirely determined by how well you suppress non-determinism first.
+  - term: Non-determinism
+    short: The fields that legitimately differ on every call, which must be normalised away before a diff report means anything.
+    see: [ Response diffing, Data drift, Promotion criteria ]
+    detail: |-
+      Timestamps, generated ids, trace ids, random tie-breaks, map iteration order, float formatting, A/B assignments, "3 minutes ago" strings, and anything derived from the clock or from a cache that was warm for one side and cold for the other.
+
+      Normalise both sides before comparing: drop or zero the volatile fields, sort arrays whose order is not contractual, canonicalise JSON, round floats to a sane precision. Then measure your own noise floor by diffing v1 against v1 — if that is not near zero, the report is not ready for human eyes.
+
+      A comparator that cries wolf gets muted in about a week, and after that the mirroring is pure cost.
+
+      #### Normalisation rules
+
+      | Field kind | Rule |
+      | --- | --- |
+      | `timestamp`, `requestId`, `traceId` | drop |
+      | Unordered collections | sort by a stable key |
+      | Floats | round to fixed precision |
+      | Relative times | drop or recompute |
+      | Pagination cursors | drop |
+
+      #### How it relates
+
+      - Diffy's two-instances-of-the-old-code trick exists purely to measure the noise floor automatically.
+  - term: Shadow tagging
+    short: Marking every mirrored request and everything it produces, so shadow activity never pollutes production signals.
+    see: [ Fire and forget, Side effects, Promotion criteria ]
+    detail: |-
+      Envoy appends `-shadow` to the `Host` header; add your own explicit marker too, such as `x-shadow: true`, and propagate it through every downstream call, log line, metric label and span. Then make sure nothing pages on it.
+
+      Without this, a shadow that 500s on every request raises your service-wide error rate, burns the error budget of a service nobody is using, wakes someone at 03:00, and — worst of all — hides the shadow's own failures among production noise.
+
+      Keep shadow metrics on their own dashboard, with their own names, and alert on them only during working hours. Distributed tracing makes this nearly free: one `shadow=true` attribute on the span and every shadow call is filterable everywhere at once.
+
+      #### Where the tag must travel
+
+      | Place | Why |
+      | --- | --- |
+      | Metric labels | keep shadow errors out of the SLI |
+      | Log fields | so queries can exclude them |
+      | Trace attributes | so shadow spans are filterable |
+      | Downstream headers | so dependencies can stub effects |
+      | Database / topic names | so writes are visibly separate |
+
+      #### How it relates
+
+      - Tagging is what keeps a noisy shadow from consuming a real error budget.
+  - term: Capacity shadowing
+    short: Mirroring at 100%, or more, to find out what the candidate does at real peak concurrency.
+    see: [ Mirror fraction, Cost of mirroring, Replay vs live mirroring ]
+    detail: |-
+      A different goal from correctness shadowing, and worth separating. Here you do not care much about diffs; you care whether v2's p99, memory curve, GC behaviour, connection pool usage and CPU hold up when the real peak arrives — with the real mix of cheap and expensive requests, which no synthetic load generator reproduces.
+
+      Mirroring the same stream to several shadow instances, or replaying a captured peak hour at twice speed, gives you a stress test whose shape is correct by construction. Compare the two services' latency histograms at the same instant and the comparison is unarguable — percentiles measured this way are the only ones that are genuinely like-for-like.
+
+      #### What to watch
+
+      | Signal | Compare |
+      | --- | --- |
+      | p50 / p99 / p999 | v2 against v1, same second |
+      | Memory, GC pauses | over a full daily cycle |
+      | Connection pool saturation | v2 under real fan-out |
+      | CPU per request | the cost side of the decision |
+
+      #### How it relates
+
+      - This is the one case where a 100% mirror fraction is justified despite the doubled bill.
+  - term: Replay vs live mirroring
+    short: Recording production traffic and replaying it later, instead of forking it in real time.
+    see: [ Shadow traffic, Capacity shadowing, Privacy ]
+    detail: |-
+      Mirroring is synchronous with production: real-time, representative, and gone once it has passed. Replay captures requests to storage and re-runs them on demand, which buys repeatability — the same 10,000 requests against build after build, in CI, as a regression suite.
+
+      Replay has two costs. The capture is a pile of production payloads sitting at rest, with all the privacy obligations that implies. And replayed traffic has no concurrency shape unless you reproduce the original timing, so it is weaker for capacity work.
+
+      Tools such as GoReplay occupy this space; some teams capture with a mirror and replay the capture, getting both.
+
+      #### Trade-off
+
+      | Property | Live mirroring | Replay |
+      | --- | --- | --- |
+      | Repeatable | no | yes |
+      | Fits in CI | no | yes |
+      | Realistic concurrency | yes | only if timed |
+      | Stored personal data | none | a lot |
+
+      #### How it relates
+
+      - Replay is a regression suite made of real requests; mirroring is a rehearsal under real conditions.
+  - term: Where to mirror
+    short: Edge proxy, mesh sidecar or application code — each sees different requests and has different failure modes.
+    see: [ Fire and forget, Shadow tagging, Shadow traffic ]
+    detail: |-
+      At the edge you mirror whole user journeys, which is ideal for testing a rewrite end to end but duplicates a lot of traffic. In a mesh sidecar you mirror one service's inbound calls, which is the usual choice: fine-grained, per-route, and free of application changes. In the application you get full control — mirror after authentication, enrich the copy, call the comparator inline — at the price of owning the asynchrony yourself.
+
+      Application-level mirroring is where fire-and-forget quietly breaks. If the mirrored call shares the connection pool, or is accidentally awaited, the user pays for it.
+
+      #### Options
+
+      | Layer | Config |
+      | --- | --- |
+      | nginx | `mirror /shadow;` |
+      | Envoy | `request_mirror_policies` + `runtime_fraction` |
+      | Istio | `mirror` + `mirrorPercentage` in a `VirtualService` |
+      | Gateway API | `RequestMirror` filter |
+      | Application | background task, own HTTP client |
+
+      #### How it relates
+
+      - A sidecar is the natural home: it already sees every request and can mirror without touching the service.
+  - term: Idempotency keys
+    short: Making duplicate processing harmless, so a mirrored write that escapes isolation does not become a second order.
+    see: [ Side effects, Shadow data store, Read-only shadowing ]
+    detail: |-
+      Isolation is the primary defence; idempotency is the one that saves you when isolation has a hole. If every write path is keyed on a client-supplied id, and a second attempt with the same key is a no-op, a mirrored request that reaches the real database merges with the original instead of duplicating it.
+
+      Do not treat this as permission to mirror writes against production. Treat it as the property that turns a configuration mistake into a non-event. Most systems that want shadow traffic already need idempotent writes for retries anyway.
+
+      #### Minimum pieces
+
+      | Piece | Detail |
+      | --- | --- |
+      | Key source | client-supplied, stable per logical operation |
+      | Store | key → result, with a TTL |
+      | Scope | per endpoint and per account |
+      | Behaviour on repeat | return the first result, do not re-execute |
+
+      #### How it relates
+
+      - Idempotency & deduplication is the same mechanism that makes retries and at-least-once delivery safe.
+  - term: Cost of mirroring
+    short: Mirroring N% of traffic costs roughly N% more compute for the service and for everything downstream of it.
+    see: [ Mirror fraction, Capacity shadowing, Read-only shadowing ]
+    detail: |-
+      At 100% you are running the service twice. That is a doubled bill for the shadow deployment, doubled read load on every database and cache it touches, doubled calls to any third-party API you did not stub (including the metered ones), and doubled egress.
+
+      This is usually why shadow environments get switched off before they have found anything. Run them in windows rather than permanently, keep the fraction low outside capacity tests, and scope mirroring to the routes you are actually changing.
+
+      #### Cost drivers
+
+      | Driver | Note |
+      | --- | --- |
+      | Shadow compute | pods and nodes — the obvious one |
+      | Database read load | often the real constraint |
+      | Third-party calls | metered APIs you forgot to stub |
+      | Shadow data store | a second copy of production data |
+      | Comparator storage | response pairs add up fast |
+
+      #### How it relates
+
+      - A low mirror fraction keeps both the bill and the blast radius of an isolation mistake small.
+  - term: Privacy
+    short: Mirrored requests carry real personal data into a system that may not be cleared to hold it.
+    see: [ Replay vs live mirroring, Shadow data store, Shadow tagging ]
+    detail: |-
+      The copy contains everything the original did: names, addresses, payment tokens, health data, session cookies. A shadow environment is therefore in scope for the same controls as production — access, encryption, retention, residency — and a shadow database restored from production is a second full copy of your personal data.
+
+      Captured traffic for replay is worse, because it is at rest and tends to be forgotten. If you store it, redact at capture time, set a short retention, and keep it inside the same boundary as production. Crossing a region boundary with mirrored traffic is a transfer, whatever the proxy config calls it.
+
+      #### Controls
+
+      | Control | Rule |
+      | --- | --- |
+      | Access | same as production |
+      | Retention | hours, not months |
+      | Redaction | at capture, not at read |
+      | Residency | the shadow stays in region |
+      | Third parties | never mirror to a vendor sandbox |
+
+      #### How it relates
+
+      - This is the strongest argument for live mirroring over stored replay.
+  - term: Dark launch
+    short: The broader practice of shipping something to production switched off; shadow traffic is its traffic-level form.
+    see: [ Shadow traffic, Promotion criteria, Mirror fraction ]
+    detail: |-
+      The family tree is worth keeping straight, because the four techniques answer different questions and are routinely confused in review meetings.
+
+      Shadowing asks "does the new code behave correctly on real input?" with nobody exposed. A canary asks "do real users have a good experience?" with a small cohort exposed. Blue-green asks "can we cut over and back quickly?". A feature flag asks "should this cohort see this behaviour?" and is about product, not deployment.
+
+      #### Who sees what
+
+      | Technique | Exposure | Rollback |
+      | --- | --- | --- |
+      | Shadow | none | set the fraction to 0 |
+      | Canary | 1–5% of users | shift traffic back |
+      | Blue-green | all, at the switch | switch back |
+      | Feature flag | the flagged cohort | turn the flag off |
+
+      #### How it relates
+
+      - The healthy pipeline is shadow, then canary, then ramp — each stage answering the question the previous one could not.
+  - term: Promotion criteria
+    short: The thresholds, written down in advance, that decide whether the shadow has earned a canary.
+    see: [ Response diffing, Non-determinism, Dark launch ]
+    detail: |-
+      "It looked fine" is not a criterion. Agree the numbers before you start, or the decision gets made by whoever is most tired on the day.
+
+      A workable set: a full daily cycle mirrored at 10% or more; a diff rate after normalisation below a stated threshold; zero unexplained diffs on critical routes; p99 within a stated percentage of v1; no new error classes; memory flat across the window. Every remaining diff explained, not merely counted.
+
+      Then switch mirroring off before the canary. Paying for a shadow and a canary at the same time rarely tells you anything the canary does not.
+
+      #### Example gate
+
+      | Criterion | Threshold |
+      | --- | --- |
+      | Window mirrored | ≥ 24 h, ≥ 10% |
+      | Diff rate, normalised | < 0.1% |
+      | Unexplained diffs, critical routes | 0 |
+      | p99 vs v1 | within +10% |
+      | New error classes | 0 |
+
+      #### How it relates
+
+      - Shadowing ends when the gate is met; the canary then answers the question shadowing structurally cannot.
+
+commands:
+  heading: Essential configuration & code
+  tocLabel: Config & code
+  note: mirror a route only after you can list every write it performs. start with GET.
+  groups:
+    - group: At the proxy
+      items:
+        - lang: yaml
+          code: |-
+            # Envoy — mirror 10% of this route to the shadow cluster
+            routes:
+              - match: { prefix: "/api/orders" }
+                route:
+                  cluster: orders-v1               # the user's answer comes from here
+                  request_mirror_policies:
+                    - cluster: orders-v2-shadow    # fire-and-forget copy
+                      runtime_fraction:
+                        default_value: { numerator: 10, denominator: HUNDRED }
+                        runtime_key: mirror.orders # turn it down without a config push
+          what: "The shadow's response is discarded and never awaited. Envoy also appends `-shadow` to the `Host` header so the candidate can tell."
+        - lang: yaml
+          code: |-
+            # Istio — the same idea, expressed on a VirtualService
+            apiVersion: networking.istio.io/v1
+            kind: VirtualService
+            spec:
+              hosts: [ orders ]
+              http:
+                - route:
+                    - destination: { host: orders, subset: v1 }   # 100% still served by v1
+                  mirror:
+                    host: orders
+                    subset: v2
+                  mirrorPercentage: { value: 10.0 }               # omit this and you mirror everything
+          what: Subsets come from a DestinationRule. Leaving out `mirrorPercentage` mirrors 100% — rarely what you want on day one.
+        - code: |-
+            # nginx — one directive, available since 1.13.4
+            location /api/ {
+                mirror      /shadow;
+                mirror_request_body on;
+                proxy_pass  http://orders_v1;
+            }
+
+            location = /shadow {
+                internal;
+                proxy_pass http://orders_v2$request_uri;
+                proxy_set_header X-Shadow       "true";
+                proxy_set_header Content-Length "";
+            }
+          what: "The subrequest's response is ignored entirely. Note the trade-off: `mirror_request_body on` buffers the body, so the primary request is no longer streamed."
+        - lang: yaml
+          code: |-
+            # Kubernetes Gateway API — portable across implementations
+            filters:
+              - type: RequestMirror
+                requestMirror:
+                  backendRef: { name: orders-v2-shadow, port: 8080 }
+          what: The vendor-neutral spelling, supported by most conformant gateways. Percentage support depends on the implementation.
+    - group: Telling the shadow that it is a shadow
+      items:
+        - lang: csharp
+          code: |-
+            // fail closed: the SHADOW gets the stub, not the other way round
+            builder.Services.AddScoped<IPaymentGateway>(sp =>
+                builder.Configuration.GetValue<bool>("Shadow:Enabled")
+                    ? new NoOpPaymentGateway(sp.GetRequiredService<IMeterFactory>())
+                    : new StripePaymentGateway(sp.GetRequiredService<IOptions<StripeOptions>>()));
+
+            // and refuse to start if a shadow deployment was handed real credentials
+            if (shadow && config["Stripe:ApiKey"]?.StartsWith("sk_live") == true)
+                throw new InvalidOperationException("shadow deployment has a live payment key");
+          what: Isolation by configuration, checked at startup. A missing header is a disaster; a missing credential is a crash in a service nobody is listening to.
+        - lang: python
+          code: |-
+            # the same guard, Python side
+            import os
+
+            SHADOW = os.environ.get("SHADOW_MODE") == "true"
+
+            def payment_gateway() -> PaymentGateway:
+                return NoOpGateway() if SHADOW else StripeGateway(os.environ["STRIPE_KEY"])
+
+            if SHADOW and os.environ.get("STRIPE_KEY", "").startswith("sk_live"):
+                raise SystemExit("shadow deployment has a live payment key")
+          what: Same rule, same failure mode — refuse to boot rather than discover the problem from a customer's bank statement.
+    - group: Keeping shadow signals out of production signals
+      items:
+        - lang: csharp
+          code: |-
+            // every metric, log and span carries the flag
+            var isShadow = ctx.Request.Headers["x-shadow"] == "true"
+                        || ctx.Request.Host.Host.EndsWith("-shadow");
+
+            Activity.Current?.SetTag("deployment.shadow", isShadow);
+            using var _ = logger.BeginScope(new Dictionary<string, object> { ["shadow"] = isShadow });
+            Metrics.Requests.WithLabels(route, status, isShadow ? "shadow" : "live").Inc();
+          what: Without the label, a shadow that 500s on every request burns a real error budget and pages a real person.
+        - lang: promql
+          code: |-
+            # the SLI explicitly excludes shadow traffic
+            sum(rate(http_requests_total{job="orders",deploy="live",status=~"5.."}[5m]))
+              /
+            sum(rate(http_requests_total{job="orders",deploy="live"}[5m]))
+
+            # shadow errors get their own panel, and no pager
+            sum by (route) (rate(http_requests_total{deploy="shadow",status=~"5.."}[5m]))
+          what: Two queries, two dashboards, one pager. Shadow failures are information, not incidents.
+    - group: Comparing the two responses
+      items:
+        - lang: csharp
+          code: |-
+            // in-process diffing: run both, serve the old, report the difference
+            var experiment = new Experiment<Quote>("quote-v2");
+            experiment.Use(() => _v1.Quote(req));         // this result is returned
+            experiment.Try(() => _v2.Quote(req));         // this one is only observed
+            experiment.Compare((a, b) => Normalize(a) == Normalize(b));
+            experiment.RunIf(() => Sampler.Fraction(0.10));
+            return await experiment.RunAsync();
+          what: "The Scientist pattern (`Scientist.NET`): a comparator with no proxy involved. Good for a single code path, not for a whole service."
+        - lang: python
+          code: |-
+            # normalise before comparing, or the report is 90% noise
+            VOLATILE = {"timestamp", "requestId", "traceId", "serverTime", "cursor"}
+
+            def normalize(doc):
+                if isinstance(doc, dict):
+                    return {k: normalize(v) for k, v in sorted(doc.items()) if k not in VOLATILE}
+                if isinstance(doc, list):
+                    return sorted((normalize(v) for v in doc), key=repr)
+                if isinstance(doc, float):
+                    return round(doc, 4)
+                return doc
+
+            assert normalize(v1_body) == normalize(v2_body)
+          what: Measure your noise floor by diffing v1 against v1 first. If that is not near zero, nobody will read the real report.
+    - group: Ramping and stopping
+      items:
+        - code: |-
+            # Envoy: change the fraction at runtime — no config push, no restart
+            curl -X POST "localhost:9901/runtime_modify?mirror.orders=1"    # smoke
+            curl -X POST "localhost:9901/runtime_modify?mirror.orders=10"   # soak
+            curl -X POST "localhost:9901/runtime_modify?mirror.orders=0"    # stop now
+
+            # verify the promise before trusting it: p99 must not move
+            curl -s localhost:9901/stats | grep -E 'upstream_rq_time|shadow'
+          what: The runtime key is the kill switch. Make sure you can reach it before you turn mirroring on, not after.
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - Exercises the candidate against the real input distribution, including the long tail no fixture set contains.
+      - Zero user-facing risk when isolated properly — no response is ever served from the shadow.
+      - Every mirrored request becomes a test case with an oracle, since v1's answer is the expected value.
+      - A like-for-like latency comparison at the same instant under the same load, which no benchmark can give you.
+      - Catches serialisation, encoding and compatibility regressions that unit tests structurally cannot see.
+      - Enabled and disabled by configuration, with a runtime kill switch and no deploy.
+      - Validates real capacity at 100% mirroring, with the true mix of cheap and expensive requests.
+  bad:
+    heading: Cons
+    items:
+      - Side effects are real — mirroring a write path without isolation duplicates orders, charges and emails.
+      - Costs roughly N% extra compute, database read load and third-party calls for an N% mirror fraction.
+      - Needs a response comparator to be worth anything, and that comparator needs serious normalisation work.
+      - Shadow data drifts from production, turning honest diffs into noise within days.
+      - Mirrored requests carry real personal data into an environment that may not be cleared for it.
+      - Shadow errors pollute metrics, logs and alerts unless every signal is tagged and excluded.
+      - Says nothing about user experience, since no user ever receives a shadow response.
+
+useCases:
+  - title: Rewriting a service in another language
+    body: The pricing service is being reimplemented from Python to Go. Mirror 100% of read traffic at the sidecar for two weeks and diff every response. The rewrite ships when the diff rate is zero after normalisation — a far stronger guarantee than any test suite written over a decade-old pricing engine.
+  - title: A risky library or framework upgrade
+    body: A major ORM or serialiser upgrade changes behaviour in ways the release notes do not fully list. Shadow the upgraded build and let the diff report enumerate the behaviour changes on your actual traffic, instead of discovering them one customer complaint at a time.
+  - title: Validating capacity before a sale
+    body: Black Friday is three weeks away and the new checkout must survive 5× load. Mirror 100% of today's traffic to the candidate and watch its p99, memory and connection pools under the real request mix — then replay a captured peak hour at several times speed.
+  - title: Migrating a datastore
+    body: Orders are moving from PostgreSQL to a wide-column store. Run the new read path as a shadow against migrated data and diff it against the old one for a month. Every discrepancy is a migration bug found before any user depends on the answer.
+  - title: Hardening against hostile input
+    body: A public API is being refactored. Production is full of truncated bodies, odd encodings and clients nobody has updated since 2018. Mirroring exposes the candidate to all of it within a day, and a 500 in the shadow costs nothing.
+
+when:
+  note: if you cannot list every write a route performs, you are not ready to mirror that route.
+  good:
+    heading: Use it when…
+    items:
+      - You are replacing an existing implementation and the old one is the specification.
+      - The failures you fear come from input shapes and concurrency that staging cannot reproduce.
+      - Responses are comparable, so a diff is meaningful rather than a judgement call.
+      - Side effects are already stubbable, or the routes you care about are reads.
+      - You need a capacity answer with the true request mix before a known peak.
+      - The cost of an incident is far higher than the cost of running the service twice for a week.
+  bad:
+    heading: Avoid it when…
+    items:
+      - There is no existing version to compare against. Use **a canary** — there is no oracle to diff with.
+      - Side effects cannot be isolated and writes are not idempotent. Use **replay against a scrubbed dataset**.
+      - You need to know how users react, not whether the code is correct. Use **a canary or an A/B test**.
+      - Responses are inherently non-deterministic — ranking, recommendations, anything with a model in it. Use **aggregate metric comparison**.
+      - Compliance forbids a second copy of the data. Use **synthetic load built from redacted samples**.
+      - The change is small and well covered by tests. Use **a normal canary** and keep the money.
+
+gotchas:
+  items:
+    - mistake: Mirroring a write path before isolating it
+      why: The copy is a real request. v2 charges the same card, emails the same customer, inserts the same row and publishes the same event — and the duplicate looks entirely legitimate to everyone downstream.
+      fix: start with `GET` only. Before mirroring any write, give the shadow a sandbox payment key, a null mailer, its own database and a shadow topic — then assert at startup that it holds none of the live credentials.
+    - mistake: Mirroring without a comparator
+      why: All you learn is that v2 did not crash. The serialisation change, the missing field and the wrong rounding all pass silently, because nobody looked at the answers.
+      fix: capture both responses keyed by request id and diff them. Shadowing without a comparator is a doubled bill for an uptime check.
+    - mistake: Not normalising before diffing
+      why: Timestamps, uuids and map ordering produce a 20% diff rate on a perfectly correct build. The report gets muted within a week, and the mirroring becomes pure cost.
+      fix: drop volatile fields, sort unordered collections, round floats — then measure the noise floor by diffing v1 against v1 until it is near zero.
+    - mistake: Letting shadow errors into production signals
+      why: A shadow that 500s on everything raises the service error rate, burns the error budget and pages someone for a service with no users.
+      fix: tag every shadow request, exclude the tag from the SLI, and give shadow failures their own dashboard with no pager attached.
+    - mistake: Assuming the mirror is free
+      why: At 100% you have doubled the compute, the database read load, the egress and every metered third-party call you forgot to stub.
+      fix: start at 1%, keep a runtime kill switch, run in windows rather than permanently, and scope mirroring to the routes you are actually changing.
+    - mistake: Mirroring inside the application and awaiting it
+      why: One `await` on the shadow call and the user is now paying for v2's latency and v2's timeouts — the single property the pattern exists to protect.
+      fix: mirror at the proxy. If you must do it in code, use a background task with its own HTTP client, its own connection pool and a hard timeout.
+    - mistake: Trusting a shadow database for weeks
+      why: It drifts from production the moment it is restored, so mirrored requests about recent entities return `404` from the shadow and `200` from production. The diffs are about data, not code, and trust in the report dies.
+      fix: restore frequently, exclude requests referencing entities created after the snapshot, or compare structure rather than exact bodies.
+    - mistake: Forgetting that mirrored traffic is personal data
+      why: The copy carries names, tokens and session cookies into an environment built in a hurry, often with looser access control — and captured traffic sits at rest long after anyone remembers it exists.
+      fix: treat the shadow as in scope for production controls, redact at capture time, keep retention in hours, and never mirror across a region boundary.
+
+alternatives:
+  columns:
+    - Technique
+    - Best for
+    - User exposure
+    - Needs an oracle
+    - Key difference vs shadow traffic
+  rows:
+    - self: true
+      cells:
+        - "**Shadow traffic**"
+        - validating a rewrite on real input
+        - none
+        - "yes — v1's response"
+        - —
+    - cells:
+        - "**Canary release**"
+        - checking real user experience
+        - 1–5% of users
+        - no
+        - Real users are affected; it measures outcomes rather than comparing answers
+    - cells:
+        - "**Blue-green**"
+        - a fast, reversible cutover
+        - all, at the switch
+        - no
+        - A deployment mechanism, not a testing one — it tells you nothing before the switch
+    - cells:
+        - "**Feature flags**"
+        - product experiments, kill switches
+        - the flagged cohort
+        - no
+        - Controls behaviour per cohort inside one build, not which build serves
+    - cells:
+        - "**Traffic replay**"
+        - repeatable regression runs in CI
+        - none
+        - "yes — recorded responses"
+        - Repeatable and CI-friendly, but stores production payloads and loses real concurrency
+    - cells:
+        - "**Synthetic load testing**"
+        - capacity with no privacy exposure
+        - none
+        - no
+        - Generated traffic you control; misses the input shapes that cause real failures
+    - cells:
+        - "**Contract testing**"
+        - interface compatibility, fast feedback
+        - none
+        - "yes — the contract"
+        - Cheap and in CI, but checks only the agreed shape, not behaviour on real data
+  notes:
+    - "**Pick a canary** when there is no previous version to diff against, or when the question is about users rather than correctness."
+    - "**Pick traffic replay** when you need the same requests on every build and you can defend storing the payloads."
+    - "**Pick synthetic load** when compliance rules out a second copy of real data."
+    - "**Pick contract testing** first — it is cheaper, and it catches interface breakage in CI."
+    - "**Pick shadow traffic and then a canary**: they answer different questions, and the healthy pipeline runs them in that order."
+
+resources:
+  - url: https://www.envoyproxy.io/docs/envoy/latest/start/sandboxes/route-mirror
+    title: Envoy — Route mirroring policies
+    why: a runnable sandbox showing request_mirror_policies and the `-shadow` Host header.
+  - url: https://istio.io/latest/docs/tasks/traffic-management/mirroring/
+    title: Istio — Mirroring
+    why: the VirtualService task, including mirrorPercentage for sampled mirroring.
+  - url: https://nginx.org/en/docs/http/ngx_http_mirror_module.html
+    title: nginx — ngx_http_mirror_module
+    why: the simplest possible implementation, and the body-buffering caveat.
+  - url: https://gateway-api.sigs.k8s.io/api-types/httproute/
+    title: Kubernetes Gateway API — HTTPRoute
+    why: the vendor-neutral RequestMirror filter.
+  - url: https://github.com/github/scientist
+    title: GitHub Scientist
+    why: the in-process version of the pattern — run both paths, serve the old, report the diff.
+  - url: https://martinfowler.com/bliki/DarkLaunching.html
+    title: Martin Fowler — Dark launching
+    why: where shadowing sits among canaries, flags and progressive delivery.

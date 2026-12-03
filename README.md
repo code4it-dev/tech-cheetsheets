@@ -5,6 +5,7 @@ One-page, animated cheatsheets on backend and infrastructure technologies, in a 
 - Click any key concept to open a deep-dive panel (common values, related terms, sometimes a diagram or animation).
 - Mentions of other cheatsheets become links, and every page ends with generated "Related pages".
 - Press `/` anywhere to search pages, sections and concepts.
+- The **categories** page groups every cheatsheet by subject — architecture, data, messaging, APIs, security, reliability, capacity, cloud, AI, governance.
 - The **map** draws every page and what links it to the others; search a concept there to see what it touches.
 
 Live site: https://code4it-dev.github.io/tech-cheetsheets/
@@ -27,8 +28,10 @@ committed, and `_site/` is rebuilt from scratch on every build.
 ```
 content/<slug>.yaml        the whole page: text, tables, code, animation steps
 content/<slug>/*.svg       its diagrams, one file each
+content/_categories.yaml   the categories, in display order; each page names one
 templates/page.html        the page template
 templates/home.html        the home page, minus its generated cards
+templates/categories.html  the categories page, minus its generated groups
 templates/graph.html       the map; assets/graph.js draws it from the search index
 assets/                    the theme, the search box, the animation player
 scripts/build.mjs          the build: clean _site/, copy assets, render, index
@@ -45,8 +48,9 @@ _site/                     the built site. Not in git, safe to delete.
 | `npm run serve` | build it and serve it on :8000 |
 
 `npm run check` is the gate: every page must render with the sections the theme expects,
-every animation must have its steps, every local link must resolve, and the search index
-must cover every page.
+every animation must have its steps, every local link must resolve, the search index
+must cover every page, and every page must sit in one of the categories listed in
+`content/_categories.yaml`.
 
 ## Add or edit a cheatsheet
 

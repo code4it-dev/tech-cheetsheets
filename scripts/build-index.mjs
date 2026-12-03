@@ -3,6 +3,7 @@
 // Reads the pages scripts/render.mjs just wrote into _site/ and writes, into _site/:
 //   - search-index.json             titles, aliases, tags, sections, glossary terms, related pages
 //   - index.html                    the home page, from templates/home.html, with its cards
+//   - categories.html               the same cards grouped by category, from templates/categories.html
 //   - cheatsheets/*.html            "Related pages" (between RELATED:START / RELATED:END) + TOC link
 // Run through `npm run build`, which cleans _site/ and renders the pages first.
 //
@@ -12,6 +13,7 @@ import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { ASSETS, TEMPLATES, SITE, SITE_SHEETS } from './lib/paths.mjs';
+import { categories } from './lib/content.mjs';
 
 const SHEETS = SITE_SHEETS;
 const MAX_RELATED = 6;
@@ -152,6 +154,7 @@ const pages = files.map(file => {
     asOf: one(html, /class="meta"[^>]*>([\s\S]*?)<\/span>/),
     description: one(html, /<meta name="description" content="([^"]*)"/),
     tags: list(html, 'keywords'),
+    category: one(html, /<meta name="category" content="([^"]*)"/),
     explicit: list(html, 'related').map(slugify),
     sections: chunks.filter(c => c.id !== 'overview').map(c => ({ id: c.id, title: c.title })),
     chunks,
@@ -235,20 +238,21 @@ for (const p of pages) {
 const index = {
   pages: [...pages].sort((a, b) => a.title.localeCompare(b.title)).map(p => ({
     slug: p.slug, url: p.url, title: p.title, aliases: p.aliases, tagline: p.tagline, asOf: p.asOf,
-    description: p.description, tags: p.tags, sections: p.sections, terms: p.terms,
+    description: p.description, tags: p.tags, category: p.category, sections: p.sections, terms: p.terms,
     // why each page is related, so a reader of the index (the graph page) can say so too
     related: p.related.map(r => ({ slug: r.slug, why: r.why })),
   })),
 };
 write(join(SITE, 'search-index.json'), JSON.stringify(index, null, 2) + '\n');
 
-// 3c. Home page cards
-const cards = index.pages.map(p => `      <a class="sheet-card" data-slug="${p.slug}" href="${p.url}">
-        <h2><span>${esc(p.title)}</span></h2>
-        <p>${esc(p.tagline)}</p>
-        <div class="tags">${p.tags.slice(0, 5).map(t => `<span>${esc(t)}</span>`).join('')}</div>
-        <span class="asof">${esc(p.asOf)} · ${p.terms.length} terms</span>
-      </a>`).join('\n');
+// 3c. Home page cards. The same card markup serves categories.html below.
+const card = (p, pad) => `${pad}<a class="sheet-card" data-slug="${p.slug}" href="${p.url}">
+${pad}  <h2><span>${esc(p.title)}</span></h2>
+${pad}  <p>${esc(p.tagline)}</p>
+${pad}  <div class="tags">${p.tags.slice(0, 5).map(t => `<span>${esc(t)}</span>`).join('')}</div>
+${pad}  <span class="asof">${esc(p.asOf)} · ${p.terms.length} terms</span>
+${pad}</a>`;
+const cards = index.pages.map(p => card(p, '      ')).join('\n');
 const home = readFileSync(join(TEMPLATES, 'home.html'), 'utf8').replace(/\r\n/g, '\n');
 write(join(SITE, 'index.html'), stampAssets(home
   .replace(/(<!-- CARDS:START -->)[\s\S]*?(\s*<!-- CARDS:END -->)/, `$1\n${cards}$2`)));
@@ -256,6 +260,38 @@ write(join(SITE, 'index.html'), stampAssets(home
 // 3d. The map. It holds no generated markup: assets/graph.js draws it from the index above.
 const graph = readFileSync(join(TEMPLATES, 'graph.html'), 'utf8').replace(/\r\n/g, '\n');
 write(join(SITE, 'graph.html'), stampAssets(graph));
+
+// 3e. The categories page: the same cards, grouped, in the order of content/_categories.yaml.
+{
+  const defined = categories();
+  for (const p of index.pages) if (!p.category) throw new Error(`${p.slug}: no <meta name="category">`);
+  for (const p of index.pages)
+    if (!defined.some(c => c.name === p.category))
+      throw new Error(`${p.slug}: category "${p.category}" is not in content/_categories.yaml`);
+
+  const groups = defined
+    .map(c => ({ ...c, slug: slugify(c.name), pages: index.pages.filter(p => p.category === c.name) }))
+    .filter(g => g.pages.length || console.warn(`category "${g.name}" has no pages`));
+
+  const jump = `    <nav class="cat-jump" aria-label="Categories">
+${groups.map(g => `      <a href="#${g.slug}">${esc(g.name)} <span>${g.pages.length}</span></a>`).join('\n')}
+    </nav>`;
+
+  const sections = groups.map(g => `    <section class="cat-group" id="${g.slug}">
+      <h2><span>${esc(g.name)}</span></h2>
+      <p class="cat-blurb">${esc(g.blurb)}</p>
+      <div class="sheets">
+${g.pages.map(p => card(p, '        ')).join('\n')}
+      </div>
+      <p class="cat-empty" hidden>Nothing here matches.</p>
+    </section>`).join('\n\n');
+
+  const tpl = readFileSync(join(TEMPLATES, 'categories.html'), 'utf8').replace(/\r\n/g, '\n');
+  write(join(SITE, 'categories.html'), stampAssets(tpl
+    .replace(/(<!-- JUMP:START -->)[\s\S]*?(\s*<!-- JUMP:END -->)/, `$1\n${jump}$2`)
+    .replace(/(<!-- GROUPS:START -->)[\s\S]*?(\s*<!-- GROUPS:END -->)/, `$1\n${sections}$2`)));
+  console.log(`Grouped ${index.pages.length} page(s) into ${groups.length} categories.`);
+}
 
 console.log(`Built ${pages.length} cheatsheet(s):`);
 for (const p of pages) console.log(`  ${p.title}: ${p.terms.length} terms, related → ${p.related.map(r => r.slug).join(', ') || 'none'}`);

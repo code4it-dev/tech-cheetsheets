@@ -1,0 +1,868 @@
+title: Event versioning & compatibility
+slug: event-versioning
+tagline: Your event is a public API with no deprecation notice, no version header and consumers you have never met.
+asof: Dec 2026 · examples in C# and Python; rules shown for Avro, Protobuf and JSON
+description: "Event versioning cheatsheet: what actually counts as a breaking change, backward and forward compatibility, tolerant readers, upcasters, deprecation and the deployment order each strategy forces on you — animated."
+aliases:
+  - Event versioning
+  - schema evolution
+  - backward compatibility
+  - forward compatibility
+  - breaking change
+  - message versioning
+  - tolerant reader
+keywords:
+  - event versioning
+  - schema evolution
+  - backward compatibility
+  - forward compatibility
+  - upcaster
+  - tolerant reader
+  - event-driven
+  - contract
+  - deprecation
+  - migration
+related:
+  - schema-registry
+  - event-store
+  - enterprise-integration-patterns
+  - anti-corruption-layer
+  - cqrs
+category: "Messaging & event-driven"
+
+overview:
+  - "A REST endpoint can be versioned with a URL and retired with a sunset header, because you can see who is calling it. An event cannot. It is read by services you do not own, on release trains you do not control, and — if the topic is durable — by a consumer that will be rebuilt from offset zero in eighteen months. The shape you publish today is a promise with no expiry date."
+  - "**Event versioning** is the discipline of changing that shape without breaking anyone. Most of it collapses to one rule — add, never change — plus the deployment order that your choice of compatibility implies: _backward_ compatible means new readers cope with old data, so consumers go first; _forward_ compatible means old readers cope with new data, so producers go first."
+  - "The genuinely hard cases are the two a tool cannot help with. Semantic changes — the same field, the same type, a different meaning — pass every compatibility check ever written and silently corrupt every consumer. And event-sourced stores cannot be migrated at all, because history is the system of record, so old shapes must be translated on the way out, forever."
+footnote: "The registry that mechanically enforces these rules — subjects, ids, compatibility modes — has its own page. This one is about which changes are safe and what to do when they are not."
+
+architecture:
+  svg: event-versioning/architecture.svg
+  alt: Old and new producers writing to one stream read by old and new consumers, with the four version crossings and the four places a version can live
+  caption: During any rollout both versions exist on both sides at once — and replay makes that state permanent rather than temporary.
+
+howItWorks:
+  - note: a change is breaking when a consumer notices. the schema file's diff has no opinion.
+  - md: "The first animation classifies the six changes you will actually propose, by the only criterion that matters: what a consumer you did not deploy does with the result. The second is the event-sourcing case, where you cannot migrate the data at all."
+  - anim:
+      id: anim-break
+      title: 1 · Six changes, and which ones break
+      svg: event-versioning/anim-break.svg
+      alt: Six proposed schema changes classified as safe or breaking by what an old consumer does with them
+      steps:
+        - say: "The test is never \"does this compile?\". It is: somewhere out there is a consumer built against the old shape, and a partition full of records in the old shape. Does either of them notice?"
+          text:
+            br-ch1: for every change, ask two questions
+            br-ch2: old data → new reader?
+            br-ch3: new data → old reader?
+            br-see1: both must be answered, every time
+            br-see2: the first one is backward compatibility
+            br-see3: the second one is forward compatibility
+            br-v: start
+        - say: "Add `currency`, with a default of `EUR`. An old reader skips a field it has never heard of; a new reader meeting an old record substitutes the default. Nobody notices."
+          text:
+            br-ch1: + currency string = "EUR"
+            br-ch2: ""
+            br-ch3: an additive change with a fallback
+            br-see1: old reader → ignores the unknown field
+            br-see2: new reader on old data → uses "EUR"
+            br-see3: both directions covered
+            br-v: SAFE
+            br-v2: the default is doing all the work
+          show: [ br-l1 ]
+          fill:
+            br-v: "#2f6b3f"
+            br-vbox: "#e3eedc"
+        - say: "Now the same field without a default. The old records have no bytes for it, so a new reader has nothing to put in a non-nullable property. The registry rejects it; without a registry you discover it on replay."
+          text:
+            br-ch1: + currency string   (required)
+            br-ch3: the same field, one keyword short
+            br-see1: new reader on old data → no value, no fallback
+            br-see2: old reader → still fine, it ignores the field
+            br-see3: backward compatibility lost
+            br-v: BREAKING
+            br-v2: new readers, old data
+          show: [ br-l2 ]
+          fill:
+            br-v: "#c53b3b"
+            br-vbox: "#f9e3df"
+        - say: "Rename `total` to `amount`. This looks like one change and is two: a field removed and a different field added. Both sides lose, in both directions."
+          text:
+            br-ch1: "- total double"
+            br-ch2: + amount double
+            br-ch3: the most common accidental break
+            br-see1: old reader → looks for total, finds nothing
+            br-see2: new reader on old data → looks for amount, finds nothing
+            br-see3: a rename is a delete plus an add
+            br-v: BREAKING
+            br-v2: both directions
+          show: [ br-l3 ]
+        - say: "Remove `placedAt` because nothing in your service uses it. Your service, yes. The analytics consumer has required it since 2023."
+          text:
+            br-ch1: "- placedAt long"
+            br-ch2: ""
+            br-ch3: "\"nobody uses this\" is a claim about them, not you"
+            br-see1: old reader → the field it required is gone
+            br-see2: new reader → fine
+            br-see3: breaks forward compatibility
+            br-v: BREAKING
+            br-v2: old readers, new data
+          show: [ br-l4 ]
+        - say: "Widen `quantity` from 32-bit to 64-bit. A new reader handles any old value, so backward compatibility holds — but an old reader meeting a genuinely large value overflows or rejects it. Narrowing is the same trap with the directions swapped."
+          text:
+            br-ch1: quantity int32 → int64
+            br-ch2: ""
+            br-ch3: direction matters more than the type does
+            br-see1: new reader on old data → promotes cleanly
+            br-see2: old reader on new data → overflow, or a decode error
+            br-see3: backward safe, forward unsafe
+            br-v: ONE WAY
+            br-v2: safe in exactly one direction
+          show: [ br-l5 ]
+          fill:
+            br-v: "#23362e"
+            br-vbox: "#fbf3c4"
+        - say: "And the one that matters. `total` stays a `double` called `total` — it just now holds cents instead of euros. Identical shape, identical types, every compatibility check passes, and every consumer is instantly wrong by a factor of a hundred."
+          text:
+            br-ch1: total double   (euros → cents)
+            br-ch2: ""
+            br-ch3: the schema is byte-for-byte compatible
+            br-see1: every reader → decodes perfectly
+            br-see2: every reader → computes a number 100x too large
+            br-see3: no error, no alert, no failed build
+            br-v: WORST
+            br-v2: structurally safe, semantically fatal
+          show: [ br-l6 ]
+          fill:
+            br-v: "#c53b3b"
+            br-vbox: "#f9e3df"
+            br-note: "#c53b3b"
+        - say: "So the working rule is short: add optional fields with defaults, never rename, never remove, never narrow, and never redefine a meaning in place. If you need different semantics, you need a different field — or a different event."
+          text:
+            br-phase: five of these a registry catches · the sixth needs a human and a convention
+            br-ch1: new meaning → new field
+            br-ch2: new event shape → new event type
+            br-ch3: the old field keeps meaning exactly what it always did
+            br-see1: totalCents long = 0, alongside total
+            br-see2: producers fill both, consumers migrate, then total is deprecated
+            br-see3: expand, migrate, contract — never a swap in place
+            br-v: RULE
+            br-v2: additive, or a new name
+          fill:
+            br-v: "#2f6b3f"
+            br-vbox: "#e3eedc"
+  - anim:
+      id: anim-upcast
+      title: 2 · When the data cannot be migrated
+      svg: event-versioning/anim-upcast.svg
+      alt: An old event loaded from an append-only store and passed through a chain of upcasters until it reaches the shape the current handler expects
+      steps:
+        - say: An event-sourced store is the system of record. Three years of `OrderPlaced` events, in three different shapes, and an `UPDATE` over them is not on the menu — the history is the data, and rewriting it destroys the audit trail that justified event sourcing in the first place.
+          hl: [ uc-store ]
+        - say: A projection is being rebuilt, so the loader reaches a 2023 record. It is a v1 event, and today's handler has never heard of v1.
+          unhl: [ uc-store ]
+          hl: [ uc-e1 ]
+          show: [ uc-rec ]
+          text:
+            uc-rect: "v1 { total, name }"
+        - say: "Instead of touching the store, the read path transforms. The v1→v2 upcaster adds the field that v2 introduced, using the rule the business was implicitly following in 2023: everything was in euros."
+          move: { uc-rec: [ 215, -20 ] }
+          unhl: [ uc-e1 ]
+          hl: [ uc-up1 ]
+          text:
+            uc-rect: "v2 { total, name, EUR }"
+            uc-u1t: adds currency = "EUR"
+        - say: "The v2→v3 upcaster then splits `name` into `firstName` and `lastName`. Note what it has to do when the split is ambiguous — it must choose, and that choice is now part of your domain logic forever."
+          move: { uc-rec: [ 395, -20 ] }
+          unhl: [ uc-up1 ]
+          hl: [ uc-up2 ]
+          text:
+            uc-rect: "v3 { total, first, last, EUR }"
+            uc-u2t: splits name on the first space
+        - say: The handler receives a v3 object. It contains no version check, no `if (legacy)`, no branch — the entire cost of three years of evolution has been paid in two small functions at the edge.
+          move: { uc-rec: [ 580, -20 ] }
+          unhl: [ uc-up2 ]
+          hl: [ uc-dom ]
+          text:
+            uc-domt: handles v3 · knows nothing else
+            uc-phase: the domain only ever sees the current shape — that is the whole point
+          fill:
+            uc-domt: "#2f6b3f"
+        - say: A 2026 record skips both upcasters, because the chain is keyed by the version stamped on each event. Which is why every event needs that stamp from day one, even when there is only one version.
+          unhl: [ uc-dom ]
+          hl: [ uc-e3 ]
+          text:
+            uc-phase: no version on the event? then no upcaster can ever be written
+            uc-u1t: skipped · already v2 or later
+            uc-u2t: skipped · already v3
+        - say: "The temptation is always to run a migration over the store and delete the upcasters. Resist it: other consumers have their own copies and their own offsets, signatures and hashes break, and you would be inventing data that was never captured. A 2023 event genuinely does not know the currency."
+          unhl: [ uc-e3 ]
+          hl: [ uc-store ]
+          text:
+            uc-storet: rewriting history breaks audit, signatures and every other reader
+          fill:
+            uc-storet: "#c53b3b"
+        - say: "The honest cost: the chain only grows. Each upcaster is permanent code with its own tests, and after ten versions the chain is a small subsystem nobody wants to touch."
+          unhl: [ uc-store ]
+          text:
+            uc-phase: upcasters are cheap to add and impossible to remove
+            uc-note: keep each one tiny, pure and total — no I/O, no lookups, no clock
+        - say: "When that becomes unbearable there is one escape: copy-and-transform into a new stream, leave the original untouched and archived, and start the chain again from v1. A migration that adds a stream rather than editing one."
+          hl: [ uc-store ]
+          text:
+            uc-storet: old stream archived, read-only · new stream starts clean
+            uc-phase: you may not rewrite history, but you may write a new history beside it
+          fill:
+            uc-storet: "#2f6b3f"
+
+concepts:
+  - term: Breaking change
+    short: Any change that makes a consumer you did not deploy produce a wrong answer or no answer at all.
+    see: [ Backward compatibility, Forward compatibility, Semantic change ]
+    detail: |-
+      The definition is deliberately about consumers rather than schemas, because the schema diff is not the thing that hurts. Adding a field with a default is a large diff and no breakage; changing the unit of an existing field is a zero-line diff and total breakage.
+
+      Two questions settle almost every case. Can a reader built against the old shape handle the new data? Can a reader built against the new shape handle the old data? In a system with replay you need both answers to be yes, because old data never actually goes away.
+
+      #### Quick classification
+
+      | Change | Verdict |
+      | --- | --- |
+      | Add optional field with a default | safe |
+      | Add required field | breaks new readers on old data |
+      | Rename or remove a field | breaks |
+      | Widen a type | safe backward, unsafe forward |
+      | Change the meaning of a field | breaks silently |
+
+      #### How it relates
+
+      - The one kind no tooling catches is the semantic change, which is why conventions matter as much as checks.
+  - term: Backward compatibility
+    short: A reader built against the new schema can still read data written with the old one — so consumers may be deployed first.
+    see: [ Forward compatibility, Breaking change, Defaults ]
+    detail: |-
+      This is the one to default to on any durable stream, because old data is permanent: the partition still holds it, and a rebuild will read it. "We will upgrade everything and then it's fine" is only true until someone replays.
+
+      It is preserved by adding fields with defaults and by removing nothing. It is destroyed by requiring something that old records do not contain.
+
+      #### Keeps it
+
+      | Change | Backward-safe |
+      | --- | --- |
+      | Add optional field with default | yes |
+      | Remove a field | yes, for the new reader |
+      | Rename | no |
+      | Add required field | no |
+      | Narrow a type | no |
+
+      #### How it relates
+
+      - Backward means consumers first; forward means producers first. The pair is the deployment order.
+  - term: Forward compatibility
+    short: A reader built against the old schema can cope with data written using the new one — so producers may be deployed first.
+    see: [ Backward compatibility, Tolerant reader, Deployment order ]
+    detail: |-
+      This is the property you need when you do not control the consumers: partners, mobile apps in the field, another business unit with a quarterly release. You cannot make them upgrade, so the new data has to be survivable by the code they already shipped.
+
+      It depends almost entirely on the reader being tolerant — ignoring unknown fields rather than failing. A strict reader makes forward compatibility impossible no matter what the producer does.
+
+      #### Keeps it
+
+      | Change | Forward-safe |
+      | --- | --- |
+      | Add a field | yes, if readers ignore unknowns |
+      | Remove an optional field | yes |
+      | Remove a required field | no |
+      | Widen a type | no |
+      | Add an enum value | only with an unknown fallback |
+
+      #### How it relates
+
+      - Forward compatibility is a property of your consumers' code at least as much as of your schema.
+  - term: Tolerant reader
+    short: A consumer that reads only the fields it needs and ignores everything else, which is what makes evolution possible at all.
+    see: [ Forward compatibility, Weak schema, Breaking change ]
+    detail: |-
+      Postel's principle applied to messages. Deserialize permissively, validate only what you use, never fail on an unknown field, and never depend on field order or on the exact serialisation of things you do not care about.
+
+      Most strict-reader failures are accidental: a JSON deserializer configured to reject unknown members, an XSD validation step, a hand-rolled parser with a field count. Each of those turns an additive, harmless producer change into an outage in a service three teams away.
+
+      ```csharp
+      // the one setting that decides whether you are tolerant
+      var opts = new JsonSerializerOptions
+      {
+          UnmappedMemberHandling = JsonUnmappedMemberHandling.Skip,  // the default — keep it
+      };
+      ```
+
+      #### Rules
+
+      | Rule | Why |
+      | --- | --- |
+      | Ignore unknown fields | producers will add them |
+      | Bind only what you use | fewer reasons to break |
+      | Never depend on order | serialisers reorder |
+      | Have a fallback for unknown enums | new values will arrive |
+
+      #### How it relates
+
+      - A tolerant reader is the precondition for forward compatibility; without it, nothing a producer does is safe.
+  - term: Defaults
+    short: The value a reader uses when a field is simply not present — the single most load-bearing concept in schema evolution.
+    see: [ Backward compatibility, Breaking change, Expand and contract ]
+    detail: |-
+      Almost every "safe" change on this page is safe only because of a default. A new field with one is additive; the same field without one is a breaking change. In Avro the default is declared in the schema; in Protobuf every scalar has an implicit zero value; in JSON Schema it is a convention your code must honour.
+
+      Choose the default carefully, because it is a business decision wearing a technical hat. `currency = "EUR"` asserts something about every historical record you own. When no honest default exists, that is the signal that you need a new event type, not a new field.
+
+      #### Defaults by format
+
+      | Format | Mechanism |
+      | --- | --- |
+      | Avro | `"default"` in the field, required for compatibility |
+      | Protobuf | implicit zero value; `optional` to detect presence |
+      | JSON Schema | `default` keyword, enforced by your code |
+      | Your domain | "absent" may need to be distinguishable from "zero" |
+
+      #### How it relates
+
+      - If you cannot name a correct default for historical data, the change is not additive.
+  - term: Semantic change
+    short: Same field, same type, different meaning — compatible by every mechanical check and broken for every consumer.
+    see: [ Breaking change, Defaults, Deprecation ]
+    detail: |-
+      Euros become cents. A status code gains a new meaning. `createdAt` switches from local time to UTC. `quantity` starts counting cases instead of units. The schema diff is empty, the registry is content, the build is green, and every downstream calculation is wrong from the first message.
+
+      There is no tool for this. The defence is a convention: a change in meaning gets a new field name, with the old one kept and deprecated. `totalCents` beside `total` is ugly, explicit and correct.
+
+      Encoding the unit in the name — `amountCents`, `durationMs`, `createdAtUtc` — makes the whole class of problem much harder to create by accident.
+
+      #### Red flags in a pull request
+
+      | Phrase | Risk |
+      | --- | --- |
+      | "we now store it in…" | unit change |
+      | "this flag now also means…" | overloaded field |
+      | "same field, better precision" | silent rounding change |
+      | "we fixed the timezone" | every historical record reinterpreted |
+
+      #### How it relates
+
+      - This is the one case where expand-and-contract is not optional but the only correct approach.
+  - term: Explicit version
+    short: Stamping a version on the event itself, so a reader can branch and an upcaster can exist.
+    see: [ Upcaster, Version in the type name, Deployment order ]
+    detail: |-
+      Put a version somewhere from the very first release, even when there is only one. It costs nothing then and is impossible to add retroactively — events written without it can never be told apart from any later shape.
+
+      The usual place is a metadata header or envelope field rather than the payload, so routing and upcasting can happen before deserialisation. Kafka headers, Service Bus application properties and CloudEvents' `type` and `dataschema` attributes all serve.
+
+      #### Where to put it
+
+      | Location | Good for |
+      | --- | --- |
+      | Message header | routing and upcasting before decode |
+      | Envelope field | self-contained messages |
+      | Type name (`OrderPlacedV2`) | explicit, greppable, verbose |
+      | Schema id | the registry case — implicit but exact |
+
+      #### How it relates
+
+      - An upcaster chain is keyed on this value; without it, no upcaster can be written at all.
+  - term: Version in the type name
+    short: Treating `OrderPlacedV2` as a new event type rather than a new version of an old one.
+    see: [ Explicit version, New topic per version, Expand and contract ]
+    detail: |-
+      When a change really is breaking — a restructure, a split, a different meaning — the cleanest answer is often to stop pretending it is the same event. Publish both for a period, let consumers migrate one at a time, then retire the old type.
+
+      It is verbose and it is honest. The alternative, forcing a genuinely new concept through a compatible-looking schema, usually produces a message where half the fields are meaningless depending on the value of another field.
+
+      #### When to use it
+
+      | Situation | Verdict |
+      | --- | --- |
+      | One optional field added | no, just add it |
+      | A field's meaning changes | yes, or a new field |
+      | The event splits into two | yes |
+      | Required data is now absent | yes |
+
+      #### How it relates
+
+      - This is expand and contract applied to the event type instead of to a field.
+  - term: New topic per version
+    short: Publishing the new shape to a new topic and dual-publishing during the transition.
+    see: [ Version in the type name, Dual publishing, Deprecation ]
+    detail: |-
+      The heaviest option and sometimes the only honest one. `orders.v2` gets the new shape, `orders.v1` keeps receiving the old one from a translator or from the producer itself, and consumers move when they are ready.
+
+      It costs double storage, double throughput and a translation component that must be maintained until the last consumer leaves. In exchange, neither side needs a compatibility story at all, and the cut-over is observable: you can see the old topic's consumer group count fall to zero.
+
+      #### Costs and benefits
+
+      | Aspect | Effect |
+      | --- | --- |
+      | Storage / throughput | roughly doubled during transition |
+      | Consumer migration | fully independent, at their pace |
+      | Observability | lag per topic shows who is left |
+      | Ordering across versions | lost — the big caveat |
+
+      #### How it relates
+
+      - Lost cross-version ordering is the reason this is a last resort for anything where sequence matters.
+  - term: Dual publishing
+    short: Writing both the old and the new shape during the migration window, so neither side is forced to move first.
+    see: [ New topic per version, Deprecation, Expand and contract ]
+    detail: |-
+      Either the producer emits both, or a small translator consumes the new topic and republishes to the old one. The translator is usually better: one component owns the mapping, and the producer stays simple.
+
+      The hazards are idempotency and ordering. A consumer that somehow reads both streams must deduplicate on a stable event id, and the two streams have no mutual ordering guarantee — so dual publishing is comfortable for notifications and dangerous for state machines.
+
+      #### Checklist
+
+      | Item | Why |
+      | --- | --- |
+      | Stable event id across both | so duplicates can be detected |
+      | One owner for the mapping | translator, not both producers |
+      | Metric per topic | to see who has migrated |
+      | A written end date | or it never ends |
+
+      #### How it relates
+
+      - Without a deprecation date, dual publishing quietly becomes permanent and doubles your maintenance forever.
+  - term: Upcaster
+    short: A function that converts an old event shape into the next one at read time, leaving the stored bytes untouched.
+    see: [ Explicit version, Event store, Downcaster ]
+    detail: |-
+      The event-sourcing answer to versioning. Events are immutable facts; you cannot migrate them, so you transform them on the way out. Each upcaster handles exactly one step — v1 to v2 — and the chain composes, so a v1 event passes through every step while a v4 event passes through none.
+
+      Keep each one pure and total: no database lookups, no clock, no network. An upcaster that queries something will eventually run during a replay when that something is unavailable, or returns a value that did not exist when the event was written.
+
+      ```csharp
+      public sealed class V1ToV2 : IUpcaster
+      {
+          public bool CanUpcast(EventRecord e) => e.Type == "OrderPlaced" && e.Version == 1;
+
+          public EventRecord Upcast(EventRecord e) => e with
+          {
+              Version = 2,
+              Payload = e.Payload.With("currency", "EUR"),   // what the business meant in 2023
+          };
+      }
+      ```
+
+      #### Rules
+
+      | Rule | Reason |
+      | --- | --- |
+      | One version step per upcaster | the chain stays composable |
+      | Pure and total | replays must be deterministic |
+      | Test with real archived payloads | synthetic v1 events are not v1 events |
+      | Never delete one | the old events are still there |
+
+      #### How it relates
+
+      - An upcaster is only possible because every event carries an explicit version.
+  - term: Downcaster
+    short: The reverse translation, producing an old shape for a consumer that has not migrated.
+    see: [ Upcaster, Dual publishing, Deprecation ]
+    detail: |-
+      Less common and more awkward, because it is lossy by construction: new data that the old shape has no room for simply disappears. It is useful when you own the store and the new shape but not the consumer — an external partner, a legacy reporting job, a mobile app in the field.
+
+      Prefer a translator component publishing a compatibility stream over downcasting inside the main read path, so the lossiness is explicit and the main path stays simple.
+
+      #### Where it fits
+
+      | Case | Better option |
+      | --- | --- |
+      | Partner API over events | downcast in a dedicated translator |
+      | Internal consumer | make them upgrade |
+      | Reporting / BI | project to a view instead |
+      | Mobile clients | version the API, not the event |
+
+      #### How it relates
+
+      - A downcaster is dual publishing implemented as a function instead of as a second producer.
+  - term: Deployment order
+    short: The rollout sequence that your compatibility choice forces on you — and the question to answer before merging.
+    see: [ Backward compatibility, Forward compatibility, Expand and contract ]
+    detail: |-
+      Backward compatible means new readers handle old data, so you deploy consumers first and producers whenever. Forward compatible means old readers handle new data, so you deploy producers first. Both — "full" — means you can deploy in any order, which is why it is worth the extra strictness on busy streams.
+
+      Write the order into the pull request description. During an incident, "which goes first?" is not a question anyone should be deriving from a schema file at 3am.
+
+      #### Order by property
+
+      | Property | Deploy first |
+      | --- | --- |
+      | Backward only | consumers |
+      | Forward only | producers |
+      | Both | either |
+      | Neither | nobody — split the change |
+
+      #### How it relates
+
+      - "Neither" is not a deployment problem; it is a signal that the change must become an expand-and-contract sequence.
+  - term: Expand and contract
+    short: Add the new thing, migrate everyone, then remove the old thing — the sequence that turns a breaking change into three safe ones.
+    see: [ Deprecation, Semantic change, Deployment order ]
+    detail: |-
+      Every breaking change can be decomposed. Add `totalCents` beside `total`; have producers populate both; let consumers migrate on their own schedule; when nobody reads `total` any more, remove it. Three deployments, none of them breaking, and a rollback point after each.
+
+      The discipline is in finishing. The expand step is easy and gets done; the contract step is boring and does not. A codebase full of half-finished expansions is strictly worse than the breaking change would have been, because now every consumer has to understand both fields.
+
+      #### The three phases
+
+      | Phase | Action |
+      | --- | --- |
+      | Expand | add the new field; write both |
+      | Migrate | consumers switch to the new one |
+      | Contract | stop writing the old one, then remove it |
+
+      #### How it relates
+
+      - It needs a measurement of who still reads the old field, or the contract step never happens.
+  - term: Deprecation
+    short: Announcing that a field or event type is going away, with a date and a way to tell who is still using it.
+    see: [ Expand and contract, Dual publishing, Consumer-driven contracts ]
+    detail: |-
+      An event has no `Sunset` header and no access log, so deprecation has to be built. Mark the field in the schema's doc string, announce the date, and — the part people skip — instrument it, so you can see whether anyone is still reading.
+
+      Usage is observable if you make it so: a required `consumer` header on anything calling your API, consumer group listings on the topic, or a contract test each consumer registers. Without one of those, "is anyone still using this?" is unanswerable and the field stays forever.
+
+      #### A deprecation that works
+
+      | Step | Detail |
+      | --- | --- |
+      | Mark in the schema | `doc: "deprecated 2026-12; use totalCents"` |
+      | Announce with a date | not "soon" |
+      | Measure consumers | groups, contract tests, headers |
+      | Remove after the date | and only then |
+
+      #### How it relates
+
+      - Deprecation is the contract step of expand and contract, with a calendar attached.
+  - term: Consumer-driven contracts
+    short: Each consumer declares what it needs, and the producer's build fails if a change would break any of those declarations.
+    see: [ Deprecation, Breaking change, Tolerant reader ]
+    detail: |-
+      A compatibility check answers "is this schema legal?". A contract test answers "does this break Team B?" — which is the question you actually care about, and it is strictly narrower: a field nobody consumes can be removed freely.
+
+      Pact and Spring Cloud Contract both support message contracts, not only HTTP. Each consumer publishes the shape it needs; the producer's pipeline verifies against all of them. It is also the most reliable answer to "who still uses this field?".
+
+      #### What it adds over a schema check
+
+      | Question | Schema check | Contract test |
+      | --- | --- | --- |
+      | Is the schema legal? | yes | no |
+      | Does it break a real consumer? | no | yes |
+      | Can I delete this field? | no | yes |
+      | Who is still on v1? | no | yes |
+
+      #### How it relates
+
+      - This is what makes the contract step of expand and contract decidable rather than a guess.
+  - term: Weak schema
+    short: Keeping the wire format loose — an envelope plus a payload — and validating in the handler instead of at decode time.
+    see: [ Tolerant reader, Explicit version, Semantic change ]
+    detail: |-
+      The opposite discipline to a strict registered schema. The envelope carries type, version, id and timestamp; the payload is JSON that each consumer picks fields out of. Evolution becomes trivially easy, and the cost is that nothing is checked anywhere until something fails at runtime.
+
+      It is a reasonable choice for genuinely heterogeneous integration surfaces and a poor one for a core domain stream. The hybrid most teams land on is a strict schema for the envelope and a looser one for the payload.
+
+      #### Trade-off
+
+      | | Strong schema | Weak schema |
+      | --- | --- | --- |
+      | Breaking changes caught | at build | at runtime, by a user |
+      | Evolution friction | real | none |
+      | Tooling | registry, codegen | none needed |
+      | Good for | core domain events | integration edges |
+
+      #### How it relates
+
+      - A weak schema makes the tolerant-reader discipline mandatory rather than merely wise.
+
+commands:
+  heading: Essential patterns & code
+  tocLabel: Patterns & code
+  note: if you cannot name a correct default for every historical record, the change is not additive.
+  groups:
+    - group: Additive changes, done properly
+      items:
+        - lang: json
+          code: |-
+            // Avro — the default is the entire difference between safe and breaking
+            {
+              "type": "record", "name": "OrderPlaced",
+              "fields": [
+                { "name": "orderId",  "type": "string" },
+                { "name": "total",    "type": "double",
+                  "doc": "DEPRECATED 2026-12 — euros. Use totalCents." },
+                { "name": "totalCents", "type": "long", "default": 0,
+                  "doc": "Minor units. Authoritative from v3." },
+                { "name": "currency", "type": ["null","string"], "default": null }
+              ]
+            }
+          what: "A unit change expressed as expand-and-contract: a new field, the old one kept and marked, and a date in the doc string."
+        - code: |-
+            # Protobuf — compatibility is about numbers, and removal is about reserving them
+            message OrderPlaced {
+              string order_id    = 1;
+              double total       = 2 [deprecated = true];   // euros, kept for old readers
+              int64  total_cents = 5;                        // new number, never a recycled one
+              reserved 3, 4;                                 // retired fields
+              reserved "legacy_amount";
+            }
+          what: Renaming a Protobuf field is free; reusing a number silently reinterprets historical bytes. `reserved` is the guard rail.
+    - group: Reading tolerantly
+      items:
+        - lang: csharp
+          code: |-
+            // bind only what you need, ignore the rest, and have a fallback for unknown values
+            public sealed record OrderPlaced(string OrderId, long TotalCents)
+            {
+                [JsonExtensionData]
+                public Dictionary<string, JsonElement>? Extra { get; init; }   // keep, don't fail
+            }
+
+            // unknown enum values WILL arrive — decide now what they mean
+            var status = Enum.TryParse<OrderStatus>(raw, ignoreCase: true, out var s)
+                ? s
+                : OrderStatus.Unknown;   // never throw, never default to a real state
+          what: "`JsonUnmappedMemberHandling.Disallow` and a throwing enum parse are the two settings that turn additive producer changes into your outage."
+        - lang: python
+          code: |-
+            # the same discipline, Python side
+            from dataclasses import dataclass
+
+            @dataclass(frozen=True)
+            class OrderPlaced:
+                order_id: str
+                total_cents: int
+
+                @classmethod
+                def from_event(cls, d: dict) -> "OrderPlaced":
+                    return cls(                       # read what you need; ignore everything else
+                        order_id=d["orderId"],
+                        total_cents=d.get("totalCents") or round(d["total"] * 100),
+                    )
+          what: The fallback also handles records written before `totalCents` existed — the migration expressed in one line of reader code.
+    - group: Carrying the version
+      items:
+        - lang: csharp
+          code: |-
+            // stamp it from day one, in a header, so routing happens before deserialisation
+            var msg = new Message<string, byte[]>
+            {
+                Key = order.OrderId,
+                Value = payload,
+                Headers = new Headers
+                {
+                    { "event-type",    Encoding.UTF8.GetBytes("OrderPlaced") },
+                    { "event-version", Encoding.UTF8.GetBytes("3") },
+                    { "event-id",      Encoding.UTF8.GetBytes(eventId.ToString()) },
+                },
+            };
+          what: A version added later cannot classify the events already written. This is the cheapest thing on the page and the one most often skipped.
+    - group: An upcaster chain
+      items:
+        - lang: csharp
+          code: |-
+            public interface IUpcaster
+            {
+                bool CanUpcast(StoredEvent e);
+                StoredEvent Upcast(StoredEvent e);
+            }
+
+            // apply repeatedly until nothing matches: v1 walks the whole chain, v3 skips it
+            public StoredEvent Current(StoredEvent e)
+            {
+                while (_chain.FirstOrDefault(u => u.CanUpcast(e)) is { } up)
+                    e = up.Upcast(e);
+                return e;
+            }
+          what: Each upcaster handles exactly one step. Pure functions only — an upcaster that calls a database will one day run during a replay when that database is gone.
+        - lang: python
+          code: |-
+            # same shape, and the test that actually matters
+            UPCASTERS = [v1_to_v2, v2_to_v3]
+
+            def current(event: dict) -> dict:
+                for up in UPCASTERS:
+                    if up.applies(event):
+                        event = up(event)
+                return event
+
+            def test_real_archived_v1_payloads():
+                for raw in load("fixtures/production-v1-sample.jsonl"):   # real bytes, not synthetic
+                    assert current(raw)["version"] == 3
+          what: Test against payloads taken from the real store. A hand-written v1 fixture is the shape you remember, not the shape you wrote.
+    - group: Finding out who is still on the old version
+      items:
+        - lang: promql
+          code: |-
+            # who still consumes the deprecated topic, and is anyone reading the old field?
+            count by (consumergroup) (kafka_consumergroup_lag{topic="orders.v1"})
+
+            # instrument the reader, not the schema
+            sum by (consumer, field) (rate(event_field_read_total{field="total"}[1d]))
+
+            # the contract step is unblocked only when this is zero
+            sum(rate(event_field_read_total{field="total"}[7d])) == 0
+          what: '"Is anyone still using this?" has to be a query, not a guess, or the contract step never happens and the field lives forever.'
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - Producers and consumers release independently, which is the point of events in the first place.
+      - Additive-only discipline makes most changes a non-event requiring no coordination.
+      - Old records stay readable, so replay and rebuilds keep working years later.
+      - Explicit versions make the migration path inspectable instead of folkloric.
+      - Expand-and-contract gives a rollback point after every step.
+      - Upcasters keep version handling at the edge, so domain code only ever sees the current shape.
+  bad:
+    heading: Cons
+    items:
+      - Semantic changes pass every automated check and break everything downstream.
+      - Deprecated fields outlive everyone unless you can measure who reads them.
+      - Dual publishing doubles throughput and storage for the whole transition.
+      - Upcaster chains only grow, and each link is permanent code with permanent tests.
+      - Defaults are business decisions that quietly assert something about historical data.
+      - "\"Nobody uses that field\" is almost never verifiable at the moment you want it to be."
+
+useCases:
+  - title: Adding multi-currency support
+    body: Orders have always been in euros. Add `currency` with a default of `EUR` and `totalCents` beside `total`. Old consumers never notice; new ones get explicit units; `total` is marked deprecated with a date and removed once the read metric reaches zero.
+  - title: Splitting one event into two
+    body: "`OrderPlaced` has grown to carry payment details that belong elsewhere. Publish `OrderPlaced` v2 and a new `PaymentAuthorized`, dual-publish the old shape for a quarter, and track the old topic's consumer groups until it is empty."
+  - title: Rebuilding a projection from three years of history
+    body: A read model is rebuilt from offset zero and meets every schema version ever written. An upcaster chain keyed on the event version converts each record to the current shape, so the projection code contains no version branches at all.
+  - title: An external partner on an old contract
+    body: Partners consume an event stream and upgrade on their own schedule. FORWARD compatibility plus a translator that downcasts to the old shape lets the internal model evolve while every partner build keeps working.
+  - title: Correcting a unit that was wrong from the start
+    body: "`duration` has always been in seconds but the docs said milliseconds, and two consumers each guessed differently. Add `durationMs`, fix both consumers explicitly, then deprecate and remove `duration` — never redefine it in place."
+
+when:
+  note: expand, migrate, contract. the third step is the one that needs a date and an owner.
+  good:
+    heading: Use it when…
+    items:
+      - Events are durable and can be replayed, so old shapes never truly go away.
+      - More than one team consumes the stream on its own release cadence.
+      - You cannot coordinate a simultaneous deployment of producers and consumers.
+      - The event store is the system of record and the data cannot be migrated at all.
+      - External parties consume the stream and will not upgrade on request.
+  bad:
+    heading: Avoid the ceremony when…
+    items:
+      - Producer and consumer are the same deployment unit, always shipped together. Use **a shared type and a compile error**.
+      - The queue is transient and drained within seconds, with no replay. Use **a brief drain window** and change both sides.
+      - The change is genuinely additive with a default. Use **nothing** — just add it and deploy.
+      - Nothing has been published yet. Use **the chance to get the shape right** while it is still free.
+      - The stream is one internal cache invalidation signal. Use **a simpler message** and stop versioning it.
+
+gotchas:
+  items:
+    - mistake: Changing what a field means while keeping its shape
+      why: Euros to cents, local time to UTC, units to cases — the schema diff is empty, every compatibility check passes, and every consumer is instantly and silently wrong.
+      fix: a new meaning always gets a new field name, with the old one kept and deprecated. Put the unit in the name so the mistake becomes hard to make.
+    - mistake: Treating a rename as one change
+      why: A rename is a delete plus an add. It breaks readers of the old shape and readers of the new shape, in both directions at once.
+      fix: add the new field, write both for a release, migrate consumers, then remove the old one. Never swap in place.
+    - mistake: Shipping events with no version
+      why: Without a version stamp you cannot tell the shapes apart afterwards, so no upcaster, no routing and no migration path can ever be written for the records already in the store.
+      fix: stamp type, version and event id in headers from the very first release, even when there is only one version.
+    - mistake: Expanding and never contracting
+      why: The additive step is easy and gets done; removing the old field is boring and does not. Every consumer now has to understand both fields forever, which is worse than the original change would have been.
+      fix: open the removal ticket with the date at the same time as the expand step, and instrument the old field so "is anyone still reading it?" is a query.
+    - mistake: Assuming old data is gone
+      why: "\"We upgraded everything\" is true until someone rebuilds a projection from offset zero and meets a 2023 record that nothing in the current codebase can parse."
+      fix: treat retention as the horizon your compatibility promise must cover, and use transitive compatibility checks for anything long-lived.
+    - mistake: A strict reader
+      why: One deserializer configured to reject unknown members turns every additive producer change into an outage in a service two teams away, and the producer did nothing wrong.
+      fix: ignore unknown fields, bind only what you use, and give every enum an explicit unknown fallback rather than throwing.
+    - mistake: An upcaster that does I/O
+      why: It will eventually run during a replay when the service it calls is unavailable, or it will return today's value for a question that was asked in 2023 — producing a different result on every rebuild.
+      fix: upcasters are pure, total functions of the event alone. No clock, no network, no database, no configuration.
+    - mistake: Dual publishing with no end date
+      why: The temporary bridge becomes permanent infrastructure, doubling throughput and maintenance indefinitely, and nobody can say whether it is still needed.
+      fix: a dated plan with a measurement attached — consumer groups on the old topic, or contract tests — and a ticket that closes it.
+
+alternatives:
+  columns:
+    - Strategy
+    - Best for
+    - Cost
+    - Consumer impact
+    - Key difference vs additive versioning
+  rows:
+    - self: true
+      cells:
+        - "**Additive + defaults**"
+        - almost every change
+        - very low
+        - none
+        - —
+    - cells:
+        - "**New event type**"
+        - a genuine restructure
+        - medium
+        - migrate when ready
+        - Stops pretending it is the same event; needs a deprecation plan
+    - cells:
+        - "**New topic per version**"
+        - breaking changes with external consumers
+        - high
+        - fully independent
+        - Clean separation, double cost, and no ordering between versions
+    - cells:
+        - "**Upcasters**"
+        - event-sourced stores
+        - medium, permanent
+        - invisible
+        - Translates on read because the data can never be migrated
+    - cells:
+        - "**Migrate the data**"
+        - mutable stores you fully own
+        - one-off, risky
+        - coordinated downtime
+        - Impossible for append-only stores and for anything replicated elsewhere
+    - cells:
+        - "**Weak schema / envelope**"
+        - heterogeneous integration edges
+        - low upfront
+        - none until it fails
+        - Moves every check to runtime, where a user finds it
+    - cells:
+        - "**Lockstep deployment**"
+        - one team owning both ends
+        - low
+        - a coordinated release
+        - Avoids versioning entirely by giving up independent deployment
+  notes:
+    - "**Pick additive changes with defaults** for anything that can possibly be expressed that way."
+    - "**Pick a new event type** when the meaning changed, not just the shape."
+    - "**Pick a new topic** when external consumers cannot be coordinated and ordering across versions does not matter."
+    - "**Pick upcasters** whenever the store is append-only — there is no other option."
+    - "**Pick lockstep deployment** only while both ends genuinely live in the same release unit, and expect that to stop being true."
+
+resources:
+  - url: https://martinfowler.com/articles/consumerDrivenContracts.html
+    title: Martin Fowler — Consumer-Driven Contracts
+    why: how to know whether a change breaks a real consumer rather than merely a schema.
+  - url: https://martinfowler.com/bliki/ParallelChange.html
+    title: Martin Fowler — Parallel Change (expand and contract)
+    why: the three-step sequence that turns any breaking change into safe ones.
+  - url: https://martinfowler.com/bliki/TolerantReader.html
+    title: Martin Fowler — Tolerant Reader
+    why: the consumer-side discipline that makes forward compatibility possible at all.
+  - url: https://www.eventstore.com/blog/how-to-version-your-events
+    title: Versioning in an Event Sourced System
+    why: upcasters, weak schemas and copy-and-transform, from the event-sourcing side.
+  - url: https://cloudevents.io/
+    title: CloudEvents
+    why: a standard envelope with type and schema attributes, so the version has somewhere to live.
+  - url: https://docs.pact.io/
+    title: Pact
+    why: consumer-driven contract testing, including message contracts rather than only HTTP.
