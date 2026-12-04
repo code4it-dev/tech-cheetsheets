@@ -1,0 +1,638 @@
+title: Request coalescing
+slug: request-coalescing
+tagline: Six people asked the same question at once. Ask it once; tell all six.
+asof: Dec 2026 · examples are .NET 9+, Python asyncio, nginx, Varnish and CDN edge config
+description: "Request coalescing cheatsheet: collapsing concurrent duplicate work into one upstream call, where the boundary belongs — in-process, at the reverse proxy, at the CDN edge — plus batching, scatter-back and the cancellation and failure traps."
+aliases:
+  - Request coalescing
+  - coalescing
+  - request collapsing
+  - collapsed forwarding
+  - duplicate suppression
+keywords:
+  - coalescing
+  - deduplication
+  - caching
+  - stampede
+  - batching
+  - cdn
+  - proxy
+  - concurrency
+  - resilience
+related: [ cache-stampede, reverse-proxy, caching-strategies ]
+category: "Reliability & resilience"
+
+overview:
+  - "Request coalescing is the habit of noticing that work already in flight is the work you are about to start, and joining it instead. One registry keyed by request identity, one upstream call per key, one result handed to every waiter. That is the whole pattern."
+  - "It is the cheapest lever in a read-heavy system, because duplicate concurrent work is everywhere and nobody plans it. Forty pods each loading the same config, two hundred GraphQL resolvers each fetching one user, five thousand requests all missing the same cache key at the same instant: none of these look like fan-out in the code, because each caller is minding its own business. The duplication only exists in the aggregate, which is exactly where nobody is looking."
+  - "The reduction depends on the boundary you put it behind. In-process coalescing takes 5,000 concurrent calls to 1 per process, so with 40 pods the origin sees 40. A shared lease takes that 40 to 1. Edge collapsing at a CDN does the same thing for public traffic before it ever reaches you. The factors multiply, and each boundary costs more than the last."
+  - "What coalescing cannot do is reduce work that is not concurrent. The fan-in is roughly `rate × duration` — a 1 ms call at 100 req/s has a fan-in of 0.1 and nothing to collapse, while a 2 s call at 100 req/s has 200 duplicates in flight at all times. Measure that number before writing any of this code."
+
+architecture:
+  svg: request-coalescing/architecture.svg
+  alt: Six concurrent callers over three distinct keys, an in-flight registry collapsing them to three upstream calls, and one result fanned back to every waiter
+  caption: Upstream work scales with the number of distinct keys in flight, not with the number of callers.
+
+howItWorks:
+  - md: Two different collapses, often confused. The first animation collapses **the same key** across boundaries — that is deduplication, and the reductions multiply. The second collapses **different keys** into one call — that is batching, and it trades a little latency for far fewer round trips.
+  - note: "if you cannot say what the fan-in factor is, you do not yet know whether this will help"
+  - anim:
+      id: anim-funnel
+      title: Every boundary multiplies
+      svg: request-coalescing/anim-funnel.svg
+      alt: Animated funnel turning on edge collapsing, in-process coalescing and a shared lease one at a time
+      steps:
+        - say: "Five thousand requests a second for one object, and no coalescing anywhere. Every request is its own unit of work all the way down, so the origin sees all 5,000 — this is what a cache miss on a hot key looks like."
+          hl: [ fn-origin ]
+        - say: "Turn on **in-process coalescing** in the app. Each pod now keeps a registry of what it is already loading, so the hundred-odd concurrent requests landing on one pod become one upstream call."
+          hl: [ fn-pods ]
+          unhl: [ fn-origin ]
+          fill:
+            fn-pods: "#e3eedc"
+          text:
+            fn-pods-s: "on — 1 call per pod"
+            fn-a4: "40"
+            fn-load: 40 /s
+            fn-ostate: comfortable
+            fn-caption: One call per pod. Forty pods, forty calls — a 125× reduction for a dictionary.
+        - say: "Forty is not one. The pods cannot see each other, so each repeats the same work — fine for a 12 ms lookup, expensive for a two-second report. A **shared lease** in Redis elects one loader across the whole fleet; the other 39 serve the stale value."
+          hl: [ fn-lease ]
+          unhl: [ fn-pods ]
+          fill:
+            fn-lease: "#e3eedc"
+          text:
+            fn-lease-s: "on — 1 loader"
+            fn-a4: "1"
+            fn-load: 1 /s
+            fn-ostate: idle
+            fn-caption: One loader for the whole fleet. The cost is a round trip on every miss.
+        - say: "Now the public path. A CDN with **collapsed forwarding** holds concurrent misses for the same object at each edge POP and forwards one. Forty POPs means the app sees 40 requests a second instead of 5,000 — and this costs you a config flag, not code."
+          hl: [ fn-edge ]
+          unhl: [ fn-lease ]
+          fill:
+            fn-edge: "#e3eedc"
+          text:
+            fn-edge-s: "on — 1 per POP"
+            fn-a2: "40"
+            fn-a3: "40"
+            fn-caption: The cheapest boundary is the one furthest from you.
+        - say: "Add an **origin shield** — one designated POP that all the others go through — and those 40 become 1. The app now sees a single request per refresh for an object that 5,000 people a second are reading."
+          text:
+            fn-a2: "40"
+            fn-a3: "1"
+            fn-edge-s: "on + shield"
+            fn-caption: Shield, then pods, then lease. Each boundary sees only what the previous one let through.
+        - say: "Count it: 40 at the edge, 40 across the pods, one lease at the end. The factors **multiply**, which is why a stack of cheap boundaries beats one expensive one — and why the first boundary you add gives you most of the win."
+          show: [ fn-score ]
+          unhl: [ fn-edge ]
+        - say: "One caveat, and it is the one people trip on. Coalescing can only merge calls that **overlap in time**. The number of merge candidates is `rate × duration`: at 1 ms per call and 100 req/s there is almost never a second caller to merge with, and all this machinery buys you nothing but complexity."
+          show: [ fn-note ]
+  - anim:
+      id: anim-batch
+      title: Batching — collapsing different keys
+      svg: request-coalescing/anim-batch.svg
+      alt: Animated batching of two hundred key lookups into one IN query within a five millisecond window
+      steps:
+        - say: "Two hundred resolvers in one GraphQL response, each needing one user by id. They run concurrently and none of them knows the others exist — the classic N+1, in its most innocent-looking form."
+          hl: [ b-res ]
+        - say: "Without batching this is 200 round trips. Each is only 1.2 ms, but they serialise against a limited pool: the user waits a quarter of a second for data the database could have produced in three milliseconds."
+          text:
+            b-q: "queries: 200"
+            b-rt: "round trips: 200"
+            b-total: "total wait: 240 ms"
+            b-caption: 200 trivial queries. The database is bored; the user is not.
+          hl: [ b-db ]
+          unhl: [ b-res ]
+        - say: "Now put a batch buffer in front. The first `Load(7)` opens a **window** — typically one event-loop tick, or a few milliseconds — during which arriving keys are collected instead of sent."
+          hl: [ b-buf ]
+          unhl: [ b-db ]
+          text:
+            b-q: "queries: 0"
+            b-rt: "round trips: 0"
+            b-total: "total wait: 0 ms"
+            b-win: "window: open (5 ms)"
+            b-s1t: "7"
+            b-dedupe: 1 collected
+            b-caption: The first caller starts the clock. Nobody has waited yet.
+        - say: "Keys accumulate. Duplicates do not take a new slot — if two resolvers ask for user 42, they share one entry, so batching and deduplication happen in the same pass."
+          text:
+            b-s2t: "42"
+            b-s3t: "99"
+            b-s4t: "+197"
+            b-dedupe: 200 collected, 184 distinct
+            b-count: 200 pending
+          fill:
+            b-s1: "#e3eedc"
+            b-s2: "#e3eedc"
+            b-s3: "#e3eedc"
+            b-s4: "#e3eedc"
+        - say: "The window closes and the buffer flushes **one** query with all 184 distinct ids. The database does one index scan instead of 184 round trips, which is a different kind of work entirely."
+          hl: [ b-db ]
+          unhl: [ b-buf ]
+          text:
+            b-win: "window: closed — flushed"
+            b-flow: 1 query
+            b-q: "queries: 1"
+            b-sql: WHERE id IN (184 ids)
+            b-rt: "round trips: 1"
+            b-total: "total wait: 8 ms"
+        - say: "The rows come back as a set, and the batcher **scatters** them: each row is matched to the waiter that asked for it, and ids with no row resolve to `null` rather than being silently dropped. Getting that mapping wrong is this pattern's classic bug."
+          show: [ b-back, b-back-t ]
+          text:
+            b-res-sub: each await resolves with its own row
+            b-count: 0 pending
+            b-caption: 240 ms to 8 ms, and the database did less work, not more.
+          unhl: [ b-db ]
+        - say: "The trade is explicit: every caller pays up to one window of extra latency so that all of them pay one round trip between them. Keep the window at a tick or a few milliseconds, and cap the batch — a 10,000-id `IN` clause is its own kind of slow query."
+          show: [ b-note ]
+
+concepts:
+  - term: In-flight registry
+    short: The map from request identity to the operation already running for it. The entire pattern is this map, plus the discipline of removing entries.
+    see: [ Deduplication key, Failure fan-out, Single-flight ]
+    detail: |
+      A dictionary from key to a shared future, plus three rules: insert atomically, hand the same object to every later caller, and remove the entry when the work finishes — whatever the outcome.
+
+      Each rule maps to a bug if you get it wrong:
+
+      - **Not atomic** → two callers both think they are first, and you get two upstream calls plus a lost entry that is never cleaned up. Use `GetOrAdd` with a `Lazy`, `computeIfAbsent`, or a lock — never check-then-insert.
+      - **Not shared** → each caller awaits its own copy, which is just the original problem with extra memory.
+      - **Not removed** → the registry becomes a cache, with none of a cache's properties: no TTL, no eviction, no bound, and a permanently cached failure.
+
+      The subtle point is **lifetime**. The registry is not a cache and must not act like one: entries exist only while the call is in flight. If you want results to survive the call, that is a cache, and it belongs behind the registry, not inside it.
+
+      #### How it relates
+      - **Single-flight** is this registry with a name and a published API.
+      - What goes wrong when entries outlive the call is **Failure fan-out**.
+
+  - term: Deduplication key
+    short: The identity that decides whether two requests are "the same request". Everything depends on getting it right.
+    see: [ In-flight registry, Safe to share, Batching ]
+    detail: |
+      Too coarse and you serve one caller another's data — a security bug, not a performance one. Too fine and nothing ever matches, so the registry is pure overhead.
+
+      The key must include **everything that changes the answer** and nothing that does not:
+
+      | Include | Exclude |
+      | --- | --- |
+      | Resource id, query parameters that filter or sort | Trace ids, request ids |
+      | Tenant, and the caller's permission scope | Timing, retry counts |
+      | Locale, currency, feature-flag variant that changes output | `User-Agent`, unless it changes the response |
+      | API version / response shape | Anything purely observational |
+
+      The dangerous omission is almost always **authorisation scope**. If `GET /reports/sales` returns different rows for different roles, then the role belongs in the key; coalescing across roles means the first caller's answer is returned to the second. Mirror whatever your cache key policy is, and if the response varies by a header, it must vary the key too — this is exactly what HTTP's `Vary` is for.
+
+      #### How it relates
+      - It is the key of the **In-flight registry** and the test for whether a result is **Safe to share**.
+
+  - term: Fan-in factor
+    short: How many duplicate calls are actually in flight at once — roughly rate × duration. It decides whether coalescing is worth anything.
+    see: [ Coalescing window, "Little's Law", Latency coupling ]
+    detail: |
+      This is Little's Law applied to duplicate work: `L = λ × W`, where λ is the arrival rate for one key and W is how long the call takes. L is the number of concurrent duplicates, so it is also the best reduction coalescing can possibly give you.
+
+      #### Common values
+      | Call rate (per key) | Duration | Concurrent duplicates | Worth coalescing? |
+      | --- | --- | --- | --- |
+      | 100 /s | 1 ms | 0.1 | No — they rarely overlap |
+      | 100 /s | 50 ms | 5 | Marginal |
+      | 1,000 /s | 50 ms | 50 | Yes |
+      | 100 /s | 2 s | 200 | Yes, urgently |
+      | 5,000 /s | 400 ms | 2,000 | This is what takes systems down |
+
+      Two consequences worth internalising. First, **slow calls coalesce best**, which is fortunate: the expensive things are the ones worth protecting. Second, the factor grows during an incident — when the origin slows down, W grows, so L grows, so the duplication gets worse exactly when you can least afford it. Coalescing is therefore self-reinforcing in the good direction: the worse things get, the more it saves.
+
+      #### How it relates
+      - It is the quantity **Little's Law** gives you, and the reason a **Coalescing window** sometimes has to be artificial.
+
+  - term: Coalescing window
+    short: The span during which arriving requests may join an existing call — either naturally (the call's duration) or artificially (a timer).
+    see: [ Fan-in factor, Batching, Latency coupling ]
+    detail: |
+      Deduplication has a natural window: the life of the in-flight call. You join whatever is running; if nothing is running, you start it. No waiting, no added latency.
+
+      Batching needs an **artificial** window, because its whole purpose is to collect work that has not arrived yet. That means deliberately delaying the first caller. The window is a direct latency tax on every request, so the sizes that survive production are small:
+
+      | Window | Typical use | Cost |
+      | --- | --- | --- |
+      | One event-loop tick (~0 ms) | DataLoader default; GraphQL resolvers | Negligible |
+      | 1–10 ms | Key-value and RPC batching | Bounded, usually invisible |
+      | 50–200 ms | Writes, telemetry, log shipping | Visible; only for async paths |
+      | 1 s+ | Bulk ingestion, ETL | Not a request path at all |
+
+      The right default is "one tick": it costs nothing measurable and still catches everything a single request fanned out, which is where most of the duplication is.
+
+      #### How it relates
+      - Its size only matters when the **Fan-in factor** is low; when it is high the natural window already collects plenty.
+      - A long window creates **Latency coupling** between unrelated callers.
+
+  - term: Collapsed forwarding
+    short: A cache or proxy holding concurrent misses for the same object and forwarding only one to the origin.
+    see: [ Origin shield, In-flight registry, Reverse proxy ]
+    detail: |
+      The same registry, implemented in the infrastructure rather than your code — and therefore free of your deploy cycle. Varnish calls it *request coalescing*, nginx exposes it as `proxy_cache_lock`, CDNs call it collapsed forwarding or request collapsing.
+
+      ```
+      # nginx
+      proxy_cache_lock on;              # only one request per key goes upstream
+      proxy_cache_lock_timeout 5s;      # after this, the others go upstream too
+      proxy_cache_lock_age 5s;          # or retry the lock if the holder is slow
+      proxy_cache_use_stale updating;   # better: serve the old object while it refreshes
+      ```
+
+      Two traps. `proxy_cache_lock_timeout` defaults to 5 s, so with it on and `use_stale` off, the waiting requests sit blocked for up to five seconds before stampeding anyway — you have delayed the herd rather than removed it. And collapsing only applies to **cacheable** responses: anything with `Cache-Control: no-store`, a `Set-Cookie`, or an unlisted `Vary` header is forwarded as-is, every time.
+
+      #### How it relates
+      - It is an **In-flight registry** that lives in the **Reverse proxy**; an **Origin shield** chains several of them.
+
+  - term: Origin shield
+    short: One designated cache layer that every edge location goes through, so the origin sees one request per object instead of one per POP.
+    see: [ Collapsed forwarding, Fan-in factor ]
+    detail: |
+      A CDN with 200 points of presence collapses perfectly at each one and still sends 200 requests to your origin on a cold object. A shield — a single mid-tier POP, usually near the origin region — turns that into one.
+
+      | Layer | Requests reaching the next layer |
+      | --- | --- |
+      | Users | 5,000 /s |
+      | 200 edge POPs, collapsing | 200 per refresh |
+      | Shield POP, collapsing | 1 per refresh |
+      | Origin | 1 |
+
+      Available as "Origin Shield" on CloudFront and Fastly, "Tiered Cache" on Cloudflare, and as a tiered configuration on Akamai. It costs an extra hop — typically 10–40 ms on a miss — and nothing at all on a hit, which makes it close to free for anything with a decent hit ratio.
+
+      It also raises the shield's own hit ratio, since it aggregates the long tail across every edge. That second-order effect is often the bigger win for large catalogues.
+
+      #### How it relates
+      - It is a second layer of **Collapsed forwarding**, and it multiplies against the edge's own **Fan-in factor**.
+
+  - term: Batching
+    short: Collecting requests for *different* keys inside a window and sending them as one call. The sibling of deduplication, not the same thing.
+    see: [ Scatter-back, Coalescing window, Deduplication key ]
+    detail: |
+      Deduplication merges identical work. Batching merges *different* work that happens to go to the same place: 184 distinct user ids become `WHERE id IN (...)`, 50 distinct Redis keys become one `MGET`, 100 distinct writes become one bulk insert.
+
+      The gain is almost entirely in round trips, not in the work itself. At 1 ms of network latency, 200 individual lookups cost 200 ms of waiting and perhaps 3 ms of database time; one batched query costs 1 ms of waiting and the same 3 ms. That ratio is why the N+1 problem is so punishing on a remote database and barely noticeable on a local one.
+
+      Limits worth setting from day one:
+
+      - **Max batch size** — an `IN` clause with 10,000 ids may blow past parameter limits, plan caches, or a sensible query plan. 100–1,000 is the usual sweet spot.
+      - **Max window** — so a quiet period never leaves a caller waiting.
+      - **Partial failure policy** — if 3 of 184 ids fail, does the whole batch fail?
+
+      The canonical implementation is Facebook's DataLoader; `MGET`, `mget`, JDBC batch and Kafka's producer `linger.ms` are all the same idea.
+
+      #### How it relates
+      - It needs a **Coalescing window** to collect, and **Scatter-back** to return results to the right waiter.
+
+  - term: Scatter-back
+    short: Matching each result in a batch response to the caller that asked for it — including the callers whose key returned nothing.
+    see: [ Batching, Failure fan-out ]
+    detail: |
+      The step everyone implements by index, and index is wrong. A database returns the rows it found, in whatever order it found them, and omits the ids that do not exist. Zipping the result array against the request array by position silently gives caller #7 caller #9's data as soon as one id is missing.
+
+      Always re-key the response and look each waiter up:
+
+      ```csharp
+      var rows = await db.QueryAsync<User>(
+          "SELECT * FROM users WHERE id = ANY(@ids)", new { ids });
+      var byId = rows.ToDictionary(r => r.Id);
+
+      foreach (var (id, waiter) in pending)
+          waiter.SetResult(byId.TryGetValue(id, out var u) ? u : null);  // null, not skipped
+      ```
+
+      The contract DataLoader fixes in its documentation is worth copying verbatim: the batch function must return exactly one entry per requested key, in the same order, with `null` (or an `Error`) for keys that have no value. Enforce it with an assertion — a mismatch is a data-leak bug, and it will not show up in tests where every id exists.
+
+      #### How it relates
+      - It is the second half of **Batching**; getting it wrong is a sibling of **Failure fan-out**.
+
+  - term: Shared cancellation
+    short: The rule that one caller abandoning its request must not cancel work that other callers are awaiting.
+    see: [ In-flight registry, Failure fan-out ]
+    detail: |
+      This is the single most common production bug in coalescing code, and it is invisible in tests because it needs two callers and a cancellation.
+
+      The shape: caller #1 misses, creates the shared task, and passes its own `CancellationToken` (or its `asyncio` task, or its context) into the loader. Callers #2 to #40 join. Caller #1's client disconnects; its token fires; the shared task is cancelled; all forty requests fail. They retry — and start a brand-new stampede.
+
+      The fix is to give the shared work its own lifetime:
+
+      ```csharp
+      // the shared load gets its own token and its own timeout
+      using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+      var task = _inFlight.GetOrAdd(key, _ => LoadAsync(key, cts.Token));
+      return await task.WaitAsync(callerToken);   // the CALLER may stop waiting
+      ```
+
+      In Python, `asyncio.shield` around the shared task does the same job. The principle: a caller may stop *waiting*; it may not stop the *work*.
+
+      #### How it relates
+      - It is a property of the **In-flight registry**, and getting it wrong produces a **Failure fan-out** on every disconnect.
+
+  - term: Failure fan-out
+    short: One failed shared call failing every waiter at once — acceptable; caching that failure for later callers — not.
+    see: [ In-flight registry, Shared cancellation, Circuit breaker ]
+    detail: |
+      When the shared call throws, all N waiters see the same exception. That is correct behaviour and not a bug: they were going to call the same thing and get the same error. What matters is what happens *next*.
+
+      - **Remove the entry in a `finally`.** If a failed task stays in the registry, every future caller inherits a permanently cached failure, and the only cure is a restart.
+      - **Do not let N waiters become N retries.** Forty failures turning into forty immediate retries is an amplifier. Put the retry behind one place — a **Circuit breaker**, or a single retry on the loader with the others simply failing.
+      - **Decide what the losers get.** A stale value or a degraded response is almost always better than propagating an exception to forty users.
+
+      There is also a correctness subtlety for non-idempotent work: if the shared call might have partially succeeded, the waiters cannot know, so they must not all retry it. That is the argument for only coalescing reads.
+
+      #### How it relates
+      - It is the failure mode of the **In-flight registry**; a **Circuit breaker** stops it becoming a retry storm.
+
+  - term: Latency coupling
+    short: Everyone joining a call inherits its latency — including the part that had already elapsed before they arrived.
+    see: [ Fan-in factor, Coalescing window, Percentiles ]
+    detail: |
+      A caller joining a shared load 10 ms into a 400 ms call waits the remaining 390 ms. Had it run its own query, it might have been served in 50 ms by a less contended connection. Coalescing trades *mean* work for *tail* latency: fewer calls, but the slowest one now dictates the experience of everybody who joined it.
+
+      This is almost always a good trade, because the alternative — N concurrent calls — makes every one of them slower anyway. But two cases deserve care:
+
+      - **A hung upstream.** Without a timeout on the shared call, every joiner is hung too, and the registry entry never clears. Always bound the shared work independently of the callers.
+      - **Mixed deadlines.** A caller with a 100 ms budget joining a call with a 5 s timeout will time out while still holding its place. Let callers stop waiting independently (`WaitAsync(callerToken)`) rather than inheriting the shared deadline.
+
+      Measure it: emit "waited for someone else's call" separately from "ran my own". If joiners' p99 is far worse than leaders', the shared timeout is wrong.
+
+      #### How it relates
+      - It is the cost side of the **Fan-in factor**, and it is why **Percentiles** on joiners and leaders should be tracked apart.
+
+  - term: Safe to share
+    short: The test for whether one response may legitimately be handed to another caller — which is a correctness question, not a performance one.
+    see: [ Deduplication key, Batching, Idempotency & deduplication ]
+    detail: |
+      Coalescing is a cache with a lifetime of one call, and it inherits every correctness question a cache has.
+
+      **Only coalesce reads.** Two concurrent `POST /orders` are two orders, not one — merging them loses a customer's purchase. If a write genuinely is idempotent and carries an idempotency key, deduplication belongs at that key, handled explicitly, not implicitly by a coalescer.
+
+      **Authorisation must be in the key, or checked after.** The safest arrangement is to coalesce the raw fetch and apply filtering per caller afterwards, so the shared value is the same for everyone by construction.
+
+      **Freshness must be acceptable.** The second caller gets a result produced before it asked. That is a few hundred milliseconds of staleness — fine for a catalogue, not fine for "did my write land?" read-after-write checks, which should bypass the coalescer entirely.
+
+      #### A quick test
+      | Question | If no |
+      | --- | --- |
+      | Is the operation a read? | Do not coalesce |
+      | Would every caller get a byte-identical response? | Put the difference in the key |
+      | Is a result from a moment ago acceptable? | Bypass for that path |
+
+      #### How it relates
+      - It is the correctness constraint behind the **Deduplication key**; for writes, use **Idempotency & deduplication** instead.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: "start at the edge, then the process, then the fleet — cheapest boundary first"
+  groups:
+    - group: "In-process deduplication"
+      items:
+        - lang: csharp
+          code: |
+            public sealed class Coalescer<TKey, TValue> where TKey : notnull
+            {
+                private readonly ConcurrentDictionary<TKey, Lazy<Task<TValue>>> _inFlight = new();
+
+                public async Task<TValue> GetAsync(
+                    TKey key, Func<TKey, CancellationToken, Task<TValue>> loader,
+                    CancellationToken callerToken = default)
+                {
+                    var lazy = _inFlight.GetOrAdd(key, k => new Lazy<Task<TValue>>(
+                        () => RunAsync(k, loader),
+                        LazyThreadSafetyMode.ExecutionAndPublication));
+
+                    // the caller may stop waiting; it may not stop the work
+                    return await lazy.Value.WaitAsync(callerToken);
+                }
+
+                private async Task<TValue> RunAsync(
+                    TKey key, Func<TKey, CancellationToken, Task<TValue>> loader)
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    try     { return await loader(key, cts.Token); }
+                    finally { _inFlight.TryRemove(key, out _); }   // never keep a result or a failure
+                }
+            }
+          what: "The whole pattern: atomic insert, shared task, unconditional removal, independent cancellation."
+        - lang: python
+          code: |
+            import asyncio
+            from collections.abc import Awaitable, Callable
+
+            class Coalescer:
+                def __init__(self) -> None:
+                    self._in_flight: dict[str, asyncio.Task] = {}
+
+                async def get(self, key: str, loader: Callable[[str], Awaitable]):
+                    task = self._in_flight.get(key)
+                    if task is None:
+                        task = asyncio.create_task(asyncio.wait_for(loader(key), timeout=5))
+                        self._in_flight[key] = task
+                        task.add_done_callback(lambda _: self._in_flight.pop(key, None))
+                    return await asyncio.shield(task)   # my cancellation must not kill the load
+          what: "asyncio equivalent — `shield` is the line that prevents the forty-requests-die bug."
+        - lang: csharp
+          code: |
+            // .NET 9+: HybridCache coalesces concurrent factory calls out of the box.
+            builder.Services.AddHybridCache();
+            var user = await cache.GetOrCreateAsync($"user:{id}", ct => _db.GetUserAsync(id, ct));
+          what: "If you are on .NET 9 you usually do not need the class above."
+    - group: "Batching"
+      items:
+        - lang: csharp
+          code: |
+            // Channel-based batcher: flush on size OR on window, whichever comes first.
+            var channel = Channel.CreateUnbounded<(int Id, TaskCompletionSource<User?> Waiter)>();
+
+            _ = Task.Run(async () =>
+            {
+                var buffer = new List<(int, TaskCompletionSource<User?>)>(capacity: 200);
+                while (await channel.Reader.WaitToReadAsync())
+                {
+                    using var window = new CancellationTokenSource(TimeSpan.FromMilliseconds(5));
+                    buffer.Clear();
+                    try
+                    {
+                        while (buffer.Count < 200 &&
+                               await channel.Reader.WaitToReadAsync(window.Token))
+                            while (buffer.Count < 200 && channel.Reader.TryRead(out var item))
+                                buffer.Add(item);
+                    }
+                    catch (OperationCanceledException) { /* window closed */ }
+
+                    await FlushAsync(buffer);
+                }
+            });
+          what: "Two flush triggers — size and time — so neither a burst nor a lull can stall."
+        - lang: csharp
+          code: |
+            async Task FlushAsync(List<(int Id, TaskCompletionSource<User?> Waiter)> batch)
+            {
+                var ids  = batch.Select(b => b.Id).Distinct().ToArray();     // dedupe in the same pass
+                var rows = await _db.QueryAsync<User>(
+                    "SELECT * FROM users WHERE id = ANY(@ids)", new { ids });
+                var byId = rows.ToDictionary(r => r.Id);
+
+                foreach (var (id, waiter) in batch)
+                    waiter.TrySetResult(byId.GetValueOrDefault(id));          // null, never skipped
+            }
+          what: "Scatter-back by key, never by index — the missing-row bug lives here."
+        - lang: python
+          code: |
+            async def flush(batch: list[tuple[int, asyncio.Future]]) -> None:
+                ids = list({id for id, _ in batch})
+                rows = await conn.fetch("SELECT * FROM users WHERE id = ANY($1)", ids)
+                by_id = {r["id"]: r for r in rows}
+                for id, fut in batch:
+                    if not fut.done():
+                        fut.set_result(by_id.get(id))     # one entry per key, in order
+          what: "Same contract in Python: exactly one result per requested key."
+    - group: "At the proxy and the edge"
+      items:
+        - lang: bash
+          code: |
+            # nginx — collapse concurrent misses, and serve stale while one refreshes
+            proxy_cache_lock on;
+            proxy_cache_lock_timeout 5s;
+            proxy_cache_lock_age 5s;
+            proxy_cache_use_stale updating error timeout http_500 http_502 http_503;
+            proxy_cache_background_update on;
+            proxy_cache_key "$scheme$request_method$host$request_uri$http_accept_language";
+          what: "Coalescing with no application change. Note the key: anything that varies the response belongs in it."
+        - lang: markup
+          code: |
+            Cache-Control: public, max-age=60, stale-while-revalidate=300
+            Vary: Accept-Language, Accept-Encoding
+          what: "What the origin must say for a CDN to collapse safely — `Vary` is part of the dedup key."
+        - lang: bash
+          code: |
+            # Varnish coalesces by default; the knob is how long a waiter will wait.
+            sub vcl_backend_response {
+                set beresp.grace = 1h;     # serve stale instead of queueing behind the fetch
+            }
+          what: "In Varnish, `grace` is what stops coalescing from becoming a queue."
+    - group: "Measure it"
+      items:
+        - lang: promql
+          code: |
+            # the fan-in you are actually getting: callers served per upstream call
+            sum(rate(coalesce_waiters_total[5m])) / sum(rate(coalesce_loads_total[5m]))
+
+            # joiners vs leaders — if joiners are far worse, the shared timeout is wrong
+            histogram_quantile(0.99, sum by (le, role) (rate(coalesce_wait_seconds_bucket[5m])))
+
+            # registry size: this should oscillate near zero, never grow
+            max(coalesce_inflight_entries)
+          what: "Three numbers: the win, the tail cost, and whether you are leaking entries."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - "Upstream load becomes proportional to distinct keys in flight, not to traffic — the single best defence against a stampede."
+      - "The in-process version is a dictionary and a `finally`; the proxy and CDN versions are config, with no code at all."
+      - "It helps most exactly when things are worst: as upstream latency grows, so does the fan-in, so does the saving."
+      - "Batching turns N+1 round trips into one, which is usually a 10–50× latency win on a remote database."
+      - "Boundaries multiply — edge, shield, process and lease compose into reductions of several thousand ×."
+      - "Fully observable in one ratio: waiters per upstream call."
+  bad:
+    heading: Cons
+    items:
+      - "Joiners inherit the leader's latency, including the part that elapsed before they arrived."
+      - "A wrong dedup key hands one caller another's data — a correctness and privacy bug, not a slow page."
+      - "One failure fails every waiter, and a retained entry turns that into a permanently cached failure."
+      - "Cancellation is subtly wrong by default in both .NET and asyncio, and only breaks under concurrency."
+      - "Batching adds a window of latency to every caller and a new failure mode: partial batch failure."
+      - "It does nothing at all when calls do not overlap, which is most low-traffic, low-latency endpoints."
+
+useCases:
+  - title: Config and feature flags read on every request
+    body: "Forty pods, each reloading the same flag document every 30 seconds. In-process coalescing makes that one call per pod per refresh; without it, each pod's concurrent requests each trigger their own load and the config service sees thousands of reads a second for a document that changes twice a day."
+  - title: GraphQL resolvers and the N+1 problem
+    body: "A query returning 200 posts, each with an author, issues 200 user lookups. A DataLoader with a per-tick window collapses them into one `WHERE id IN (...)` — 240 ms of serialised round trips becomes 8 ms, with the database doing strictly less work."
+  - title: Viral object on a CDN
+    body: "A single video thumbnail goes from 10 req/s to 50,000. Edge POPs collapse concurrent misses so the origin sees one request per POP; an origin shield reduces those to one in total. Without collapsing, a cold object at 200 POPs means 200 simultaneous origin fetches of the same bytes."
+  - title: Expensive partner lookup behind a quota
+    body: "A credit-check API bills per call and rate-limits at 10/s. Coalescing on the subject id means concurrent checks of the same person cost one call, which keeps you inside both the quota and the bill. This is a case where correctness of the dedup key matters most — the key must include everything the partner varies on."
+  - title: Cold start after a deploy
+    body: "A fleet restarts and every pod initialises the same reference data at once. Without coalescing it is one load per pod per concurrent request; with in-process coalescing plus a lease it is one load, full stop — and the rest of the fleet starts from the cached value."
+
+when:
+  note: "coalesce reads, batch round trips, and never merge two writes"
+  good:
+    heading: "Use it when…"
+    items:
+      - "`rate × duration` for a single key is more than a handful — that number *is* the available saving."
+      - "The upstream is expensive, metered, rate-limited or slow: a partner API, a report, a model call."
+      - "Concurrent callers would get byte-identical responses, with authorisation already in the key."
+      - "You are making many small round trips to one remote store in one request — batch them."
+      - "You already have a CDN or reverse proxy in front: turn on collapsing there first; it costs a config line."
+  bad:
+    heading: "Avoid it when…"
+    items:
+      - "The operation writes. Two identical `POST`s are two intents — use **Idempotency & deduplication** instead."
+      - "Responses differ per caller and you cannot put the difference in the key. Cache per-caller instead."
+      - "Calls are fast and rarely overlap: the registry costs more than the duplicates did."
+      - "The caller needs its own write back. Read-after-write paths should bypass the coalescer."
+      - "The real problem is that the upstream is down. Use a **Circuit breaker** and **Graceful degradation** first."
+
+gotchas:
+  items:
+    - mistake: "Passing the first caller's cancellation token into the shared load."
+      why: "One client disconnecting cancels work that forty other requests are awaiting. They all fail, all retry, and you have manufactured a stampede out of a cancellation."
+      fix: "Give the shared work its own token and timeout; let callers abandon the *wait* with `WaitAsync(callerToken)` or `asyncio.shield`."
+    - mistake: "Leaving the completed entry in the registry."
+      why: "The registry silently becomes an unbounded, un-evictable cache — and if the entry holds a faulted task, every future caller inherits that failure until the process restarts."
+      fix: "Remove in a `finally` or a completion callback, unconditionally. If you want to keep results, put a real cache behind the registry."
+    - mistake: "A dedup key that omits tenant, role or locale."
+      why: "The first caller's response is handed to the second. It is a data-leak bug that passes every single-user test and shows up as a support ticket."
+      fix: "Derive the key from everything that varies the response — mirror your cache key and `Vary` policy, and coalesce the raw fetch rather than the filtered one."
+    - mistake: "Zipping batch results by index."
+      why: "The store returns only the rows it found. One missing id shifts every later result by one, so callers receive other callers' data with no error anywhere."
+      fix: "Re-key the response into a dictionary and resolve each waiter by its own key, with `null` for misses. Assert that counts match."
+    - mistake: "Relying on `proxy_cache_lock` alone."
+      why: "Waiters block for up to `proxy_cache_lock_timeout` (5 s by default) and then all go upstream anyway — you have delayed the stampede and added five seconds to the p99."
+      fix: "Pair it with `proxy_cache_use_stale updating` and `proxy_cache_background_update on` so waiters are served the old object instead of queueing."
+    - mistake: "No timeout on the shared call."
+      why: "A hung upstream hangs every joiner and the registry entry never clears, so new arrivals keep joining a call that will never finish. This is how one slow dependency consumes an entire thread pool."
+      fix: "Bound the shared work independently of any caller, and alarm when the registry holds entries older than that bound."
+    - mistake: "Batch windows measured in tens of milliseconds."
+      why: "Every caller pays the window, not just the ones that benefit. A 50 ms window on a 20 ms endpoint has tripled its latency to save round trips that were not the bottleneck."
+      fix: "Default to one event-loop tick. Only widen it with a measurement showing round trips, not processing, are the cost."
+    - mistake: "Celebrating a 95% reduction in origin calls without checking the tail."
+      why: "The mean dropped because fewer calls run; the p99 may have risen because joiners now wait for a leader that started earlier and is slower under load."
+      fix: "Track leader and joiner latency as separate series. If joiners are materially worse, shorten the shared timeout or serve stale to them instead."
+
+alternatives:
+  columns: [ Approach, Collapses, Where it lives, Added latency, "Key difference vs coalescing" ]
+  rows:
+    - self: true
+      cells: [ "**Request coalescing**", "Concurrent duplicate work", "Process, proxy, edge", "Joiners inherit the leader", "—" ]
+    - cells: [ "**Caching**", "Repeated work over time", "Anywhere", "None on a hit", "Works across time, not just concurrency — but every miss still needs coalescing" ]
+    - cells: [ "**Lock / lease**", "Duplicate work across processes", "Shared store", "A round trip per miss", "Cross-process reach; coalescing is free but stops at the process boundary" ]
+    - cells: [ "**Batching**", "Different keys, same destination", "Client library", "Up to one window", "Reduces round trips rather than duplicate work; often used together" ]
+    - cells: [ "**Rate limiting**", "Too many requests per caller", "Edge or gateway", "None", "Rejects rather than merges — duplicates from different callers are all legitimate" ]
+    - cells: [ "**Refresh-ahead**", "Expiry itself", "Background job", "None", "Push instead of pull: nothing ever misses, so there is nothing to coalesce" ]
+  notes:
+    - "**Pick caching** first, always — coalescing protects the miss path, it does not replace the cache."
+    - "**Pick a lease** when one duplicate rebuild per pod is still too many."
+    - "**Pick batching** when the cost is round trips to one store rather than duplicate work."
+    - "**Pick refresh-ahead** when the hot set is small enough to enumerate and keep permanently warm."
+
+resources:
+  - url: https://github.com/graphql/dataloader
+    title: "DataLoader"
+    why: "The reference implementation of batching plus deduplication, and a README that states the batch-function contract precisely."
+  - url: https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_cache_lock
+    title: "nginx proxy_cache_lock"
+    why: "Collapsed forwarding in four directives, with the timeout semantics spelled out."
+  - url: https://pkg.go.dev/golang.org/x/sync/singleflight
+    title: "golang.org/x/sync/singleflight"
+    why: "The in-flight registry in about forty readable lines, including the duplicate-suppression counter."
+  - url: https://learn.microsoft.com/en-us/aspnet/core/performance/caching/hybrid
+    title: "HybridCache in ASP.NET Core"
+    why: "Coalescing, two-level caching and tag invalidation as a first-class .NET API."
+  - url: https://developer.fastly.com/learning/concepts/request-collapsing/
+    title: "Request collapsing at Fastly"
+    why: "A clear explanation of edge collapsing, including when it does not apply to your responses."

@@ -1,0 +1,725 @@
+title: Cache locks & leases
+slug: cache-lock-lease
+tagline: One rebuilder for the whole fleet — and a clock, because the rebuilder might never come back.
+asof: Dec 2026 · examples are Redis 7+, memcached and .NET 9+/Python
+description: "Cache locks and leases cheatsheet: electing one rebuilder across a fleet with SET NX EX, choosing the lease TTL, releasing safely with a token, what the losers should do, fencing tokens, and why a cache lease is an optimisation and never a correctness guarantee."
+aliases:
+  - Cache locks & leases
+  - cache lock
+  - rebuild lock
+  - lease
+  - distributed lock
+  - mutex key
+keywords:
+  - lock
+  - lease
+  - redis
+  - stampede
+  - caching
+  - distributed-lock
+  - fencing
+  - ttl
+  - concurrency
+related: [ cache-stampede, redis, single-flight ]
+category: "Data & databases"
+
+overview:
+  - "A cache lock — better called a **lease**, because it expires — is a short-lived key in the shared cache that says *I am rebuilding this value; nobody else should*. One caller wins the race, does the expensive work and writes the result; everyone else takes a cheaper path."
+  - "It is the only stampede defence that crosses the process boundary. In-process coalescing makes each pod do one rebuild; with forty pods that is still forty. When one rebuild is genuinely expensive — a two-second report, a fan-out across three services, a metered partner call — forty is forty too many, and a lease takes it to one."
+  - "The mechanism is four lines: `SET lease:<key> <token> NX EX 10`, rebuild if it succeeded, write the value, delete the lease with a compare-and-delete. Everything hard about it is in two questions that the four lines do not answer: **what do the losers do while they wait**, and **what happens if the holder never comes back**."
+  - "And one boundary is worth stating up front. A lease over a network is an *efficiency* mechanism: it makes duplicate work unlikely, not impossible. A process can pause for longer than its lease, wake up, and act as though it still holds it. For a cache that means a wasted rebuild or a briefly stale value; for anything where two writers would be a correctness bug, you need fencing or a real transaction instead."
+
+architecture:
+  svg: cache-lock-lease/architecture.svg
+  alt: The path through a cache miss — claim the lease, rebuild and release if you win, take a fallback if you lose — plus the two questions about crashes and pauses
+  caption: The four lines are the easy part. The design is what the losers do, and what the clock does when the holder stops.
+
+howItWorks:
+  - md: "The first animation is the lease doing its job, including the case it exists for — the holder dying halfway through. The second is its limit: a holder that is merely *paused* is indistinguishable from one that is working, and no TTL can fix that."
+  - note: "a lock with no expiry is not safer — it is one crash away from a key nobody can ever rebuild"
+  - anim:
+      id: anim-lease
+      title: One rebuilder, and a holder that crashes
+      svg: cache-lock-lease/anim-lease.svg
+      alt: Animated lease where two pods race, the winner crashes mid-rebuild and the TTL lets the second pod take over
+      steps:
+        - say: "The soft TTL on `home:feed` has passed: the value is stale but still servable, and a refresh is due. Two pods out of forty notice in the same millisecond. Without a lease, both rebuild — and so do the other thirty-eight."
+          hl: [ l-a, l-b ]
+        - say: "Pod A claims the lease: `SET lease:feed a1f3 NX EX 2`. **NX** makes it an atomic test-and-set — it succeeds only if the key does not exist — and **EX** is the part that matters most, because it is what frees the lease if A never comes back."
+          hl: [ l-a ]
+          unhl: [ l-b ]
+          fill:
+            l-a: "#e3eedc"
+          text:
+            l-a-s: WON the lease
+            l-a-tok: "token: a1f3"
+            l-a-sub: will rebuild
+            l-lease: lease:feed → a1f3
+            l-lease-ttl: TTL 2 s
+            l-clock: t = 0.1 s
+        - say: "Pod B issues exactly the same command a microsecond later and gets `nil` back. It has lost — and this is the decision that defines the whole design: it does **not** wait. It serves the stale `v1` it can already see, in 0.3 ms."
+          hl: [ l-b ]
+          unhl: [ l-a ]
+          text:
+            l-b-s: lost the race
+            l-b-sub: serves stale v1
+            l-b-sub2: 0.3 ms — no waiting
+            l-caption: The losers are served immediately. A lease that blocks them is worse than no lease.
+        - say: "A rebuilds. One origin call for the whole fleet, 1.4 seconds of fan-out and aggregation — the cost that justified introducing a lease in the first place."
+          hl: [ l-db ]
+          unhl: [ l-b ]
+          text:
+            l-db-s: rebuilding
+            l-db-q: "rebuilds: 1"
+            l-a-sub: 1.4 s of work
+            l-clock: t = 0.4 s
+        - say: "At one second, pod A is killed — an OOM kill, a node drain, a deploy. It never writes the value and it never releases the lease. If the lease had no expiry, `home:feed` would now be unbuildable by anyone, forever."
+          hl: [ l-a ]
+          unhl: [ l-db ]
+          fill:
+            l-a: "#f9e3df"
+          text:
+            l-a-s: CRASHED
+            l-a-sub: no value written
+            l-a-sub2: no release sent
+            l-db-s: query abandoned
+            l-clock: t = 1.0 s
+            l-caption: The holder is gone. The lease is still held by a pod that no longer exists.
+        - say: "At two seconds the **TTL expires on its own** and Redis deletes the key. Nobody had to detect the crash, no health check was involved, no operator was paged. This is the single reason leases are safe to use and plain locks are not."
+          hl: [ l-redis ]
+          unhl: [ l-a ]
+          text:
+            l-lease: lease:feed → (none)
+            l-lease-ttl: expired — auto-released
+            l-clock: t = 2.0 s
+            l-caption: The clock did the recovery. That is what the TTL is for.
+        - say: "Pod B's next refresh check wins the now-free lease, rebuilds, writes `v2` with a jittered hard TTL, and releases with a compare-and-delete so it cannot remove a lease that already belongs to somebody else."
+          hl: [ l-b ]
+          unhl: [ l-redis ]
+          fill:
+            l-b: "#e3eedc"
+          text:
+            l-b-s: WON the lease
+            l-b-tok: "token: b7c2"
+            l-b-sub: rebuilt and wrote v2
+            l-b-sub2: released with CAS
+            l-lease: lease:feed → (none)
+            l-lease-ttl: released
+            l-val: home:feed → v2
+            l-val-ttl: TTL 330 s ±10%
+            l-db-q: "rebuilds: 2"
+            l-clock: t = 3.5 s
+        - say: "Total damage from a crash mid-rebuild: one wasted rebuild and about two seconds of extra staleness, while every user was served the whole time. That is the deal a lease offers — and it only holds because the TTL was longer than the rebuild and shorter than anyone's patience."
+          show: [ l-score, l-note ]
+          unhl: [ l-b ]
+  - anim:
+      id: anim-fence
+      title: The limit — a paused holder
+      svg: cache-lock-lease/anim-fence.svg
+      alt: Animated fencing scenario where a paused holder overwrites a newer value, and a fencing token rejects the stale write
+      steps:
+        - say: "Holder A has the lease with a two-second TTL and is rebuilding from a snapshot it read at t = 0. The lease counter stands at 33 — Redis incremented it when the lease was granted. Everything here is correct."
+          hl: [ x-a ]
+        - say: "At half a second, A **pauses**. Not a crash: a stop-the-world GC, a VM live-migration, CPU steal on a noisy host, a laptop lid closing. From the outside it is indistinguishable from slow work, which is precisely the problem."
+          fill:
+            x-a: "#fbf3c4"
+          text:
+            x-a-s: PAUSED (GC)
+            x-a-sub: still believes it holds
+            x-a-sub2: the lease
+            x-clock: t = 0.5 s
+            x-caption: A is frozen. It has no idea, and neither does anyone else.
+        - say: "At two seconds the lease expires — correctly, by design. The system cannot tell a paused holder from a dead one, so it must assume the worst. Nobody has made a mistake, and yet the invariant *only one writer* has just quietly ended."
+          hl: [ x-lease ]
+          unhl: [ x-a ]
+          text:
+            x-lease-h: held by (nobody)
+            x-lease-ttl: expired
+            x-clock: t = 2.0 s
+        - say: "Holder B takes the lease. The counter increments to **34**, B rebuilds with data that now includes a write A never saw, and stores `v2` tagged with its fence number."
+          hl: [ x-b ]
+          unhl: [ x-lease ]
+          fill:
+            x-b: "#e3eedc"
+          text:
+            x-b-s: holds the lease
+            x-b-f: fence = 34
+            x-b-sub: rebuilt from fresh data
+            x-b-sub2: wrote v2
+            x-lease-h: held by B
+            x-lease-ttl: TTL 2 s
+            x-lease-f: counter = 34
+            x-cache-v: v2
+            x-cache-f: written by fence 34
+            x-cache-age: built at t = 2.1 s
+            x-cache-s: fresh
+            x-clock: t = 3.1 s
+        - say: "A wakes up. From its point of view no time has passed: it finishes its rebuild and writes the value it computed from the **old** snapshot — over the newer one — with a full five-minute TTL. The cache is now wrong, and nothing anywhere logged an error."
+          hl: [ x-a ]
+          unhl: [ x-b ]
+          fill:
+            x-a: "#f9e3df"
+            x-cache: "#f9e3df"
+          text:
+            x-a-s: resumed — writes v1-old
+            x-a-sub: built from a t=0 snapshot
+            x-a-sub2: unaware of B
+            x-cache-v: v1-old
+            x-cache-f: written by fence 33
+            x-cache-age: built at t = 0 s
+            x-cache-s: silently stale for 5 min
+            x-clock: t = 3.2 s
+            x-caption: A regression that no timeout, retry or monitor will catch.
+            x-out-t: two live holders → the older write wins → nothing fails loudly
+          show: [ x-out ]
+        - say: "The write carried A's fence number, 33. The store compares it with the last writer's — 34 — and **rejects** it. That is a fencing token: a monotonically increasing number handed out with the lease, checked at the point of the write."
+          hl: [ x-cache ]
+          unhl: [ x-a ]
+          fill:
+            x-cache: "#e3eedc"
+          text:
+            x-cache-v: v2
+            x-cache-f: written by fence 34
+            x-cache-age: built at t = 2.1 s
+            x-cache-s: A’s write refused (33 < 34)
+            x-a-s: write rejected
+            x-out-t: fencing turns a silent corruption into a rejected write and a metric
+            x-caption: The lease still failed. The fence is what made the failure harmless.
+        - say: "Be honest about what this costs. A plain `SET` cannot fence; you need a Lua compare-and-set on a stored fence field, or a store that supports conditional writes. If that is not available, keep rebuilds far shorter than the lease, write with a version check, and remember that **a cache lease is an optimisation** — never the thing standing between you and a double charge."
+          show: [ x-note ]
+          unhl: [ x-cache ]
+
+concepts:
+  - term: Lease
+    short: A lock that expires on its own. The expiry is not a safety net bolted on — it is the defining feature.
+    see: [ Lease TTL, Lease token, Fencing token ]
+    detail: |
+      A lock held by a process that has died is a permanent outage of whatever it protected. In a single machine the operating system cleans up; across a network nobody can tell death from slowness, so the only universally available cleanup is time.
+
+      Hence a lease: an exclusive claim with a deadline, after which the system assumes the holder is gone. Three consequences follow, and all three are visible in the animations above:
+
+      - **Crash safety is automatic.** No failure detector, no heartbeat service, no operator.
+      - **Exclusivity is not guaranteed.** Once the lease expires the holder may still be alive and working, so two writers can coexist.
+      - **The TTL is a trade-off, not a tuning knob.** Short means faster recovery and more overlap; long means less overlap and a longer outage after a crash.
+
+      The vocabulary is also worth pinning down. Memcached's "lease", from Facebook's 2013 paper, is the same concept with a nice extra: the lease token is required to *set* the value, so a late writer is rejected — fencing, built into the cache.
+
+      #### How it relates
+      - Its deadline is the **Lease TTL**; its proof of ownership is the **Lease token**; its unfixable gap is closed by a **Fencing token**.
+
+  - term: SET NX EX
+    short: Redis's atomic claim — set this key only if it does not exist, and give it an expiry, in one round trip.
+    see: [ Lease, Lease token, Redis ]
+    detail: |
+      ```
+      SET lease:home:feed a1f3c9 NX EX 10
+      ```
+
+      Four parts, all load-bearing:
+
+      | Part | Role |
+      | --- | --- |
+      | `lease:<key>` | Separate from the value key, so releasing a lease never deletes data |
+      | `a1f3c9` | A unique **token** proving who the holder is |
+      | `NX` | Atomic test-and-set — succeeds only if absent |
+      | `EX 10` | The deadline, applied in the same atomic operation |
+
+      Doing it in two commands (`SETNX` then `EXPIRE`) is the classic bug: a crash between them leaves a lease with no expiry and the key becomes permanently unbuildable. A single `SET … NX EX` has no such window, and has been the correct form since Redis 2.6.8.
+
+      Outside Redis the same primitive exists under other names: memcached's `add`, DynamoDB's conditional put with `attribute_not_exists`, etcd's compare-and-swap with a lease, blob storage leases, `INSERT` on a unique key.
+
+      #### How it relates
+      - It is the atomic claim that creates a **Lease**, carrying the **Lease token** as its value.
+
+  - term: Lease token
+    short: A unique value stored in the lease key that identifies the holder, so a release can only free your own lease.
+    see: [ Compare-and-delete, Lease TTL, Lease ]
+    detail: |
+      Without a token, release is `DEL lease:key`, and that is a bug waiting for a slow rebuild:
+
+      1. A takes the lease, TTL 10 s.
+      2. A's rebuild takes 12 s. At 10 s the lease expires.
+      3. B takes the lease.
+      4. A finishes and runs `DEL lease:key` — **deleting B's lease.**
+      5. C takes the lease. Now B and C are both rebuilding, and C may delete B's lease in turn.
+
+      One slow rebuild has produced a permanent state where the lease is useless. A token fixes it: A releases only if the stored value is still A's token.
+
+      Generate it per acquisition — a GUID, a ULID, a random 16 bytes. Never a process id, pod name or hostname: those are reused across restarts, and a restarted pod will happily delete its predecessor's lease.
+
+      #### How it relates
+      - It is what makes **Compare-and-delete** possible, and what stops a long rebuild from breaking the **Lease TTL** contract.
+
+  - term: Compare-and-delete
+    short: Releasing the lease only if you still hold it, as one atomic operation — which on Redis means a Lua script.
+    see: [ Lease token, SET NX EX ]
+    detail: |
+      ```lua
+      -- release.lua  KEYS[1]=lease key  ARGV[1]=my token
+      if redis.call("GET", KEYS[1]) == ARGV[1] then
+        return redis.call("DEL", KEYS[1])
+      end
+      return 0
+      ```
+
+      It must be atomic. Reading the token, comparing it in the client and then deleting leaves a window in which the lease expires and is re-acquired between the read and the delete — exactly the bug the token was introduced to prevent. Redis executes a script atomically, which is why this is the canonical three-line Lua script in every Redis codebase.
+
+      Return value is worth checking: `0` means the lease was no longer yours, which means your rebuild outlived its TTL. That is a signal, not a nuisance — count it, and if it is anything but zero, raise the TTL or shorten the rebuild.
+
+      In .NET, `StackExchange.Redis` ships `LockRelease`/`LockTake` doing precisely this. Python's `redis.asyncio.lock.Lock` does the same, with an optional watchdog.
+
+      #### How it relates
+      - It consumes the **Lease token** written by **SET NX EX**.
+
+  - term: Lease TTL
+    short: The deadline on the lease, chosen from the rebuild's p99 at the top and the caller's patience at the bottom.
+    see: [ Watchdog renewal, Lease, Fencing token ]
+    detail: |
+      Two failure modes bracket the choice:
+
+      - **Too short** → the lease expires mid-rebuild, a second holder starts, and you get overlapping rebuilds. Wasteful, and with no fencing it can mean an older value overwriting a newer one.
+      - **Too long** → after a crash the key is unbuildable for the remainder of the TTL. If the losers are serving stale this is survivable; if they are blocking, it is an outage.
+
+      #### Common values
+      | Rebuild p99 | Lease TTL | Why |
+      | --- | --- | --- |
+      | 10–50 ms | 2 s | 40× headroom; a crash costs 2 s of staleness |
+      | 0.5–2 s | 10 s | Covers a GC pause and a slow origin |
+      | 10 s+ | 30 s, **renewed** | Too long to leave unmonitored — use a watchdog |
+      | unknown | measure first | A guessed TTL is a guessed outage length |
+
+      The rule of thumb: `TTL ≥ 3 × rebuild p99`, and `TTL ≤ the staleness your readers tolerate`. If those two constraints cannot both be met, the rebuild is too slow to protect with a lease — precompute it instead.
+
+      #### How it relates
+      - When no single value works, **Watchdog renewal** extends it while the work runs; what it still cannot prevent is handled by a **Fencing token**.
+
+  - term: Watchdog renewal
+    short: A background timer that extends the lease while the holder is demonstrably alive, so the TTL can be short without being wrong.
+    see: [ Lease TTL, Fencing token, Lock convoy ]
+    detail: |
+      Take a short lease — say 10 s — and have a timer extend it every 3 s for as long as the work is running. A crash stops the renewals, so the lease is free within 10 s instead of whatever the worst-case rebuild would have required.
+
+      ```lua
+      -- renew.lua: extend only if still mine
+      if redis.call("GET", KEYS[1]) == ARGV[1] then
+        return redis.call("PEXPIRE", KEYS[1], ARGV[2])
+      end
+      return 0
+      ```
+
+      Redisson calls this a watchdog and does it automatically; Python's `redis.asyncio.lock.Lock(..., blocking=False)` has a `extend()` and a thread-based variant. Rules that make it safe:
+
+      - **Renew on a fraction of the TTL** — a third is usual, so a missed renewal is not immediately fatal.
+      - **Stop at a maximum.** Unbounded renewal recreates the infinite lock: a wedged-but-alive process holds the key forever. Cap total hold time and let the lease die.
+      - **Renew with the token**, as above. A renewal that extends someone else's lease is worse than none.
+      - **A renewal failure means you have already lost it** — abandon the rebuild rather than finishing and writing.
+
+      #### How it relates
+      - It makes a short **Lease TTL** practical, and a missed renewal is the moment a **Fencing token** earns its place.
+
+  - term: Fencing token
+    short: A monotonically increasing number handed out with each lease and checked at the write, so a late writer is rejected.
+    see: [ Lease TTL, Lease, Optimisation not correctness ]
+    detail: |
+      A lease cannot prevent two holders — a pause longer than the TTL is enough. What a fencing token does is make the *stale* one harmless.
+
+      Redis gives you the counter for free:
+
+      ```lua
+      -- acquire.lua -> returns a fence number, or 0 if the lease is taken
+      if redis.call("SET", KEYS[1], ARGV[1], "NX", "EX", ARGV[2]) then
+        return redis.call("INCR", KEYS[2])          -- KEYS[2] is the fence counter
+      end
+      return 0
+      ```
+
+      ```lua
+      -- write.lua: accept only a fence at least as high as the last one
+      local last = tonumber(redis.call("HGET", KEYS[1], "fence") or "0")
+      if tonumber(ARGV[2]) < last then return 0 end
+      redis.call("HSET", KEYS[1], "value", ARGV[1], "fence", ARGV[2])
+      redis.call("EXPIRE", KEYS[1], ARGV[3])
+      return 1
+      ```
+
+      The essential point, made by Martin Kleppmann in his 2016 critique of Redlock: **the check must happen at the resource being protected**, not at the lock service. A lock that says "you may proceed" and is never consulted again cannot stop anything.
+
+      For a cache the stakes are low — a rejected write means one stale value avoided. For a payment or a file write, a fence (or a real transaction) is the difference between correct and not.
+
+      #### How it relates
+      - It closes the gap left by the **Lease TTL**, and it is why a lease is an **Optimisation not correctness**.
+
+  - term: Loser policy
+    short: What the callers that did not win the lease do next. The single most consequential decision in the design.
+    see: [ Lock convoy, Stale-while-revalidate, Cache stampede ]
+    detail: |
+      Four options, in descending order of how often they are right:
+
+      | Policy | Caller waits | Use when |
+      | --- | --- | --- |
+      | **Serve stale** | 0 ms | There is a previous value and seconds of staleness are acceptable — most read paths |
+      | **Degrade** | 0 ms | No stale value, but a smaller or default answer exists |
+      | **Wait briefly, then proceed** | 50–200 ms | No fallback exists and the rebuild is fast; the bypass is the safety valve |
+      | **Block until the value appears** | unbounded | Almost never |
+
+      The last one is where leases earn their bad reputation. Thousands of callers polling a key every 20 ms is a self-inflicted load spike on the cache, with every request thread parked; when the holder is slow, they all time out together, retry together, and you have rebuilt the stampede on top of the lock meant to prevent it.
+
+      The healthy pattern — soft TTL plus stale fallback plus lease — means the lease is only ever on the *refresh*, never on the response. Nobody is ever waiting for it.
+
+      #### How it relates
+      - Blocking produces a **Lock convoy**; serving stale needs **Stale-while-revalidate**; getting it wrong recreates the **Cache stampede**.
+
+  - term: Lock convoy
+    short: Callers queueing behind a lock faster than it is released, so the queue — not the work — becomes the bottleneck.
+    see: [ Loser policy, Watchdog renewal, Backpressure ]
+    detail: |
+      The signature on a dashboard is unmistakable: origin load is low, cache load is high, and p99 is pinned at exactly the lock-wait timeout. The system is not working hard; it is waiting in an orderly line.
+
+      How a cache lease turns into a convoy:
+
+      1. Losers poll the value key every 20 ms waiting for the rebuild.
+      2. The rebuild is slow under load, so the queue grows.
+      3. Polling adds load to the cache, making everything slower.
+      4. The lease expires mid-rebuild; a new holder starts; the queue restarts its wait.
+
+      Three fixes, in order of preference: do not block at all (serve stale); bound the wait far below the client timeout and then bypass the lock; and if you must wait, wait on a notification — a Redis pub/sub message or a blocking `BLPOP` on a per-key channel — rather than polling.
+
+      #### How it relates
+      - It is the **Loser policy** chosen badly; what should have been applied is **Backpressure**, not a queue.
+
+  - term: Double-checked read
+    short: Re-reading the value immediately after winning the lease, because somebody may have written it while you were racing.
+    see: [ Loser policy, Lease, Caching strategies ]
+    detail: |
+      Between the miss and the lease acquisition there is a window — one round trip — in which another holder may have finished and written the value. Winning the lease does not mean the value is still missing; it means nobody *else* is rebuilding right now.
+
+      ```csharp
+      if (await cache.TryGetAsync(key) is { } hit) return hit;          // 1st check
+      if (!await TryAcquireLeaseAsync(key, token, ttl))
+          return stale ?? await WaitBrieflyThenBypassAsync(key);
+      try
+      {
+          if (await cache.TryGetAsync(key) is { } fresh) return fresh;  // 2nd check
+          var value = await RebuildAsync(key);
+          await cache.SetAsync(key, value, Jittered(ttl));
+          return value;
+      }
+      finally { await ReleaseAsync(key, token); }
+      ```
+
+      Without the second check, a burst of misses produces a series of sequential rebuilds, each winning the lease the previous one just released — the stampede, serialised rather than removed. The extra read costs a fraction of a millisecond and removes that entirely.
+
+      #### How it relates
+      - It is the step that makes the **Loser policy** correct in the rare case where a loser becomes a winner moments later.
+
+  - term: Memcached lease
+    short: Facebook's variant, where the cache hands out a token on a miss and refuses any `set` that does not present the current one.
+    see: [ Fencing token, Lease, Cache stampede ]
+    detail: |
+      Described in *Scaling Memcache at Facebook* (NSDI 2013), and still the cleanest design in this area because the cache itself enforces it:
+
+      - On a miss, memcached returns a **lease token** to one client and tells the others to wait or use a stale value.
+      - A `set` is accepted only if it presents the current token.
+      - The token is invalidated when the key is deleted, so a value computed before an invalidation **cannot** be written after it.
+
+      That last property fixes two problems at once: the stampede, and the stale-set race where a slow reader writes an outdated value over a fresher one. It is fencing, inside the cache, where the check is cheap and unavoidable.
+
+      Facebook also rate-limits token issue to roughly one per key per 10 seconds, which turns a herd into a trickle without any client cooperation at all.
+
+      Redis has no equivalent built in; you approximate it with a Lua compare-and-set on a version field, which is the **Fencing token** pattern applied to the value key.
+
+      #### How it relates
+      - It is a **Fencing token** implemented in the cache server, and it also solves the stale-write race that a plain **Lease** leaves open.
+
+  - term: Redlock
+    short: Redis's multi-node locking algorithm, and the long-running argument about what a distributed lock can promise.
+    see: [ Fencing token, Optimisation not correctness, Lease ]
+    detail: |
+      Redlock acquires the same lease on N independent Redis masters and considers it held if a majority grant it within a bounded time. It removes the single-point-of-failure objection to a one-node lease.
+
+      It does not remove the pause problem, and that is the heart of Martin Kleppmann's 2016 critique and Salvatore Sanfilippo's reply. The substance both sides agree on:
+
+      - Redlock survives the loss of a minority of nodes, which a single-instance lease does not.
+      - No lock service can prevent a holder from pausing past its lease and acting afterwards.
+      - Therefore, if two writers would be a correctness problem, the protected resource must check a **Fencing token** — and if it can do that, it can usually enforce correctness on its own.
+      - It assumes bounded clock drift between nodes, which is an assumption and not a fact.
+
+      For cache rebuilds the practical conclusion is simple: Redlock is more machinery than the problem needs. A single-instance lease on the same Redis that holds the cache is the right scope, because if that Redis is down there is no cache to rebuild into.
+
+      #### How it relates
+      - It is a more available **Lease**, and it does not change the **Optimisation not correctness** boundary.
+
+  - term: Optimisation not correctness
+    short: The line to hold — a cache lease reduces duplicate work; it must never be the only thing preventing a wrong outcome.
+    see: [ Fencing token, Redlock, Idempotency & deduplication ]
+    detail: |
+      Test every use of a cache lease with one question: **if the lease failed silently and two holders ran at once, what would happen?**
+
+      | Answer | Verdict |
+      | --- | --- |
+      | Two rebuilds, one wasted | Fine — this is the intended use |
+      | A stale value briefly overwrites a fresh one | Acceptable with a short TTL; better with a fence |
+      | Two emails, two charges, two shipments | **Wrong tool** — use idempotency keys and a transaction |
+      | Two writers corrupt a file | **Wrong tool** — use a conditional write or a real lease on the storage |
+
+      The mechanism to reach for instead depends on where the state lives: a database transaction with the right isolation, a conditional write (`If-Match`, `attribute_not_exists`, optimistic concurrency), an idempotency key on the operation, or a storage lease that the storage itself enforces.
+
+      A cache lease is a performance optimisation that happens to look like mutual exclusion. Treating it as mutual exclusion is how a nice latency improvement becomes an incident.
+
+      #### How it relates
+      - **Fencing token** is what upgrades it where that is possible; for operations with side effects, use **Idempotency & deduplication**.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: "count how often release returns 0 — every one of those is a rebuild that outlived its lease"
+  groups:
+    - group: "Acquire, release, renew"
+      items:
+        - lang: bash
+          code: |
+            # claim — atomic test-and-set WITH the expiry, in one command
+            SET lease:home:feed a1f3c9 NX EX 10
+            # -> OK    you are the holder
+            # -> (nil) somebody else is
+
+            TTL lease:home:feed      # how long before it frees itself
+            GET lease:home:feed      # who holds it (the token)
+          what: "Never `SETNX` then `EXPIRE`: a crash between them leaves a lease that never expires."
+        - lang: lua
+          code: |
+            -- release.lua  KEYS[1]=lease  ARGV[1]=token
+            if redis.call("GET", KEYS[1]) == ARGV[1] then
+              return redis.call("DEL", KEYS[1])
+            end
+            return 0          -- 0 means your rebuild outlived its lease: count this
+
+            -- renew.lua  KEYS[1]=lease  ARGV[1]=token  ARGV[2]=ms
+            if redis.call("GET", KEYS[1]) == ARGV[1] then
+              return redis.call("PEXPIRE", KEYS[1], ARGV[2])
+            end
+            return 0
+          what: "Compare-and-delete and compare-and-extend. Both must be atomic, so both are scripts."
+    - group: "The full rebuild path"
+      items:
+        - lang: csharp
+          code: |
+            public async Task<Feed> GetFeedAsync(string key, CancellationToken ct)
+            {
+                var entry = await ReadEnvelopeAsync(key);
+                if (entry is { IsFresh: true }) return entry.Value;          // 1st check
+
+                var token = Guid.NewGuid().ToString("N");
+                var won = await _db.StringSetAsync(
+                    $"lease:{key}", token, TimeSpan.FromSeconds(10), When.NotExists);
+
+                if (!won)
+                    return entry?.Value                                      // serve stale
+                        ?? await WaitBrieflyThenBypassAsync(key, TimeSpan.FromMilliseconds(150), ct);
+
+                try
+                {
+                    var again = await ReadEnvelopeAsync(key);                // 2nd check
+                    if (again is { IsFresh: true }) return again.Value;
+
+                    var value = await RebuildAsync(key, ct);
+                    await WriteEnvelopeAsync(key, value, Jittered(TimeSpan.FromMinutes(5)));
+                    return value;
+                }
+                finally
+                {
+                    var freed = await ReleaseAsync(_db, key, token);
+                    if (freed == 0) _metrics.Increment("lease.expired_during_rebuild");
+                }
+            }
+          what: "Double-checked read, stale fallback, unconditional release, and the metric that tells you the TTL is wrong."
+        - lang: python
+          code: |
+            import uuid
+
+            async def get_feed(key: str) -> dict:
+                entry = await read_envelope(key)
+                if entry and entry.fresh:
+                    return entry.value
+
+                token = uuid.uuid4().hex
+                if not await r.set(f"lease:{key}", token, nx=True, ex=10):
+                    if entry:
+                        return entry.value                       # serve stale, do not block
+                    return await wait_briefly_then_bypass(key, 0.15)
+
+                try:
+                    again = await read_envelope(key)
+                    if again and again.fresh:
+                        return again.value
+                    value = await rebuild(key)
+                    await write_envelope(key, value, ttl=jittered(300))
+                    return value
+                finally:
+                    if await r.eval(RELEASE_LUA, 1, f"lease:{key}", token) == 0:
+                        metrics.incr("lease.expired_during_rebuild")
+          what: "Same shape in Python. `redis.asyncio.lock.Lock` wraps acquire/release if you prefer a context manager."
+    - group: "Fencing"
+      items:
+        - lang: lua
+          code: |
+            -- acquire_fenced.lua  KEYS[1]=lease  KEYS[2]=fence counter
+            if redis.call("SET", KEYS[1], ARGV[1], "NX", "EX", ARGV[2]) then
+              return redis.call("INCR", KEYS[2])     -- your fence number
+            end
+            return 0
+
+            -- write_fenced.lua  KEYS[1]=value hash  ARGV[1]=value ARGV[2]=fence ARGV[3]=ttl
+            local last = tonumber(redis.call("HGET", KEYS[1], "fence") or "0")
+            if tonumber(ARGV[2]) < last then return 0 end          -- a late writer: refuse
+            redis.call("HSET", KEYS[1], "value", ARGV[1], "fence", ARGV[2])
+            redis.call("EXPIRE", KEYS[1], ARGV[3])
+            return 1
+          what: "The fence is checked where the value is written — a check at the lock would prove nothing."
+        - lang: csharp
+          code: |
+            var fence = (long)await _db.ScriptEvaluateAsync(AcquireFenced,
+                new RedisKey[] { $"lease:{key}", "fence:counter" },
+                new RedisValue[] { token, 10 });
+
+            if (fence == 0) return stale;                       // lost the race
+
+            var value   = await RebuildAsync(key, ct);
+            var written = (long)await _db.ScriptEvaluateAsync(WriteFenced,
+                new RedisKey[] { $"v:{key}" },
+                new RedisValue[] { Serialize(value), fence, 300 });
+
+            if (written == 0) _metrics.Increment("lease.stale_write_rejected");  // the fence did its job
+          what: "A rejected write is a success story: it is the overwrite that did not happen."
+    - group: "Watch it"
+      items:
+        - lang: promql
+          code: |
+            # rebuilds that outlived their lease — if this is non-zero, raise the TTL
+            rate(lease_expired_during_rebuild_total[5m])
+
+            # how often the lease is contended at all: 1.0 means it never helps
+            sum(rate(lease_attempts_total[5m])) / sum(rate(lease_acquired_total[5m]))
+
+            # losers that blocked rather than serving stale — this should be ~0
+            rate(lease_waited_total[5m])
+
+            # the fence doing its job
+            rate(lease_stale_write_rejected_total[5m])
+          what: "TTL correctness, contention, convoy risk and fencing, in four lines."
+        - lang: bash
+          code: |
+            redis-cli --scan --pattern 'lease:*' | head          # leases outstanding right now
+            redis-cli TTL lease:home:feed                        # -1 means NO EXPIRY: a bug
+          what: "`-1` from TTL is the single highest-signal check on this page."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - "The only stampede defence that reaches across processes: forty pods, one rebuild."
+      - "Crash recovery is automatic and needs no failure detector — the TTL does it."
+      - "Four lines of Redis, no new infrastructure if you already have a shared cache."
+      - "Scoped per key, so unrelated rebuilds never contend with each other."
+      - "Pairs naturally with stale-while-revalidate: the lease covers the refresh, not the response."
+      - "Every failure mode is observable — expired-during-rebuild, contention ratio, rejected fenced writes."
+  bad:
+    heading: Cons
+    items:
+      - "Adds a round trip to the miss path, and a hard dependency on the cache being up."
+      - "Mutual exclusion is not guaranteed: a pause longer than the TTL produces two holders."
+      - "A badly chosen TTL turns a crash into an unbuildable key, or a rebuild into an overlapping convoy."
+      - "Blocking losers replaces a database stampede with a latency cliff and a cache stampede."
+      - "Fencing needs cooperation from the value store, which plain `SET` does not provide."
+      - "More moving parts than single-flight, for a win that only matters when rebuilds are expensive."
+
+useCases:
+  - title: Expensive aggregate behind a shared cache
+    body: "A tenant dashboard aggregates six services and takes 1.4 s to build. Forty pods each coalescing internally still means forty rebuilds per expiry — 56 seconds of fan-out. A lease makes it one, and the other thirty-nine pods serve the stale copy while it runs."
+  - title: Metered partner call
+    body: "A credit-scoring API bills per call and rate-limits at 10/s. The cache TTL is 15 minutes, but a fleet-wide expiry means forty simultaneous calls and a 429. A lease per subject key keeps it to one call per key per refresh, which keeps you inside both the quota and the contract."
+  - title: Model or index warm-up
+    body: "A recommendation index takes 40 s to build and 2 GB of memory. Two pods building it at once risks an OOM kill on the node. A lease with a watchdog renewal and a 60-second TTL means one builder, with automatic takeover if it dies."
+  - title: Invalidation storm after a bulk import
+    body: "An import invalidates 200,000 keys. Without leases every reader of every key rebuilds concurrently. Leases plus a stale window turn it into a controlled trickle — one rebuild per key — and the jittered TTLs stop the same thing recurring an hour later."
+  - title: Cold start of a shared cache
+    body: "After a Redis failover every key is missing at once. Leases bound the concurrency per key, but the real protection here is the loser policy: with no stale value to serve, the losers must degrade or shed, not queue. This is the case where a lease alone is not enough."
+
+when:
+  note: "single-flight first; a lease only when one rebuild per pod is still too expensive"
+  good:
+    heading: "Use it when…"
+    items:
+      - "`pods × rebuild cost` is a number that hurts — forty pods × two seconds is eighty seconds of origin work per expiry."
+      - "The rebuild is metered, rate-limited or resource-heavy: a partner call, an index build, a large aggregation."
+      - "There is a stale value to serve, so the losers never have to wait."
+      - "You already run a shared cache, so the lease adds no new infrastructure or failure domain."
+      - "Duplicate rebuilds are merely wasteful — not a correctness problem."
+  bad:
+    heading: "Avoid it when…"
+    items:
+      - "The rebuild is cheap. Forty duplicate 12 ms queries are not worth a round trip and a new failure mode — use **Single-flight**."
+      - "Two concurrent executions would be a correctness bug. Use **Idempotency & deduplication** and a real transaction."
+      - "The losers would have to block, and there is no stale value. Prefer **Graceful degradation** or **Load shedding**."
+      - "Rebuild time is unbounded or unknown: no TTL is defensible. Precompute on a schedule instead."
+      - "The hot set is small and enumerable — refresh it ahead of time and nothing ever needs a lease."
+
+gotchas:
+  items:
+    - mistake: "`SETNX` followed by `EXPIRE`."
+      why: "A crash between the two leaves a lease with no expiry. `TTL` returns `-1`, the key is permanently unbuildable, and the only cure is a manual `DEL` at three in the morning."
+      fix: "One command: `SET key token NX EX n`. Add a scan for `TTL == -1` on `lease:*` to your checks."
+    - mistake: "Releasing with a bare `DEL`."
+      why: "If your rebuild outlived the TTL you are deleting somebody else's lease, and from then on every holder deletes the next one's — the lease stops excluding anything."
+      fix: "Store a unique token and release with the compare-and-delete Lua script. Count the zero returns."
+    - mistake: "Making the losers block and poll."
+      why: "Thousands of clients polling every 20 ms park their request threads and hammer the cache. When the holder is slow they all time out together and retry together."
+      fix: "Serve stale, or degrade. If you must wait, bound it well under the client timeout and then bypass the lease entirely."
+    - mistake: "A lease TTL shorter than the rebuild."
+      why: "The lease expires mid-rebuild, a second holder starts, and under load you get a rolling convoy of overlapping rebuilds — plus the risk that the slower one overwrites the newer value."
+      fix: "`TTL ≥ 3 × rebuild p99`, or renew with a watchdog. Alarm on `lease.expired_during_rebuild`."
+    - mistake: "Not re-reading the value after winning the lease."
+      why: "Another holder may have finished during the one round trip you spent racing. You rebuild something that already exists, and under a burst this serialises into a chain of unnecessary rebuilds."
+      fix: "Double-checked read: check, acquire, check again, then rebuild."
+    - mistake: "Using the pod name or process id as the lease token."
+      why: "They are reused. A restarted pod with the same name will happily release a lease taken by its successor, and the exclusion silently stops working."
+      fix: "A fresh GUID or ULID per acquisition, never an identity that survives a restart."
+    - mistake: "Assuming the lease guarantees one writer."
+      why: "A GC pause, VM migration or CPU steal longer than the TTL produces two live holders, and the slower one can write an older value over a newer one with a full TTL ahead of it. Nothing logs an error."
+      fix: "Fence the write with a monotonic counter checked at the value key, or accept the exposure and keep the window small. Never protect money or files this way."
+    - mistake: "Reaching for Redlock for cache rebuilds."
+      why: "It adds nodes, clock assumptions and complexity to solve an availability problem you do not have: if the Redis holding your cache is down, there is nothing to rebuild into."
+      fix: "A single-instance lease on the same Redis as the cache. Spend the complexity budget on the loser policy instead."
+
+alternatives:
+  columns: [ Approach, Scope, Round trips, "Crash behaviour", "Key difference vs a lease" ]
+  rows:
+    - self: true
+      cells: [ "**Cache lease**", "Whole fleet, per key", "+1 on miss", "TTL frees it", "—" ]
+    - cells: [ "**Single-flight**", "One process", "0", "Nothing to free", "Free and simpler, but forty pods still mean forty rebuilds" ]
+    - cells: [ "**Memcached lease**", "Whole fleet, per key", "0 (part of the miss)", "Token invalidated", "The cache enforces it, so a late write is rejected without extra work" ]
+    - cells: [ "**Redlock**", "Whole fleet, multi-node", "+N", "TTL frees it", "Survives losing a Redis node; same pause problem, more machinery" ]
+    - cells: [ "**etcd / ZooKeeper lock**", "Whole fleet", "+1, consensus", "Session expiry", "Stronger guarantees and real fencing; far heavier for a cache rebuild" ]
+    - cells: [ "**Refresh-ahead job**", "One scheduler", "0 on the read path", "Next tick retries", "Nothing races because nothing rebuilds on demand — needs an enumerable hot set" ]
+  notes:
+    - "**Pick single-flight** unless you can name the cost of one rebuild per pod."
+    - "**Pick a refresh-ahead job** when the hot set is small enough to list: no lock, no race, no stale window."
+    - "**Pick etcd or ZooKeeper** when you genuinely need fencing and a real session, which usually means you are not protecting a cache."
+    - "**Pick a database transaction** the moment the answer to \"what if two ran at once\" involves money, messages or files."
+
+resources:
+  - url: https://redis.io/docs/latest/develop/use-cases/patterns/distributed-locks/
+    title: "Distributed locks with Redis"
+    why: "The official write-up of `SET NX EX`, the token, the release script and the Redlock algorithm."
+  - url: https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html
+    title: "How to do distributed locking — Martin Kleppmann"
+    why: "The fencing-token argument, and the clearest statement of the efficiency-versus-correctness split."
+  - url: http://antirez.com/news/101
+    title: "Is Redlock safe? — Salvatore Sanfilippo"
+    why: "The reply. Reading both is how you form your own view on what a lock can promise."
+  - url: https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf
+    title: "Scaling Memcache at Facebook (NSDI 2013)"
+    why: "Where cache leases were introduced, including the stale-set race and the rate-limited token issue."
+  - url: https://redis.io/docs/latest/develop/interact/programmability/eval-intro/
+    title: "Redis scripting with EVAL"
+    why: "Why the release and fence checks must be scripts, and how atomicity is guaranteed."
