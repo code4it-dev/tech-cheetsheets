@@ -1,0 +1,888 @@
+title: HyperLogLog
+slug: hyperloglog
+tagline: Count a billion distinct visitors in 12 KB, and be wrong by less than one per cent. There is no catch, only a limitation.
+asof: Dec 2026 · Flajolet et al. 2007; HLL++ 2013; as shipped in Redis, BigQuery, Presto and Druid
+description: "HyperLogLog cheatsheet: estimating cardinality from the longest run of leading zeros, stochastic averaging across registers, the harmonic mean, precision and error, sparse and dense encodings, merging sketches, and why intersections go wrong."
+aliases:
+  - HyperLogLog
+  - HLL
+  - HyperLogLog++
+  - cardinality estimation
+  - distinct count
+  - approximate count distinct
+  - PFCOUNT
+  - LogLog
+keywords:
+  - hyperloglog
+  - cardinality
+  - distinct count
+  - probabilistic data structure
+  - sketch
+  - analytics
+  - redis
+  - streaming
+  - approximation
+  - memory efficiency
+related: [ bloom-filters, count-min-sketch, redis, back-of-the-envelope, percentiles ]
+category: "Data & databases"
+
+overview:
+  - "\"How many distinct users visited today?\" is an expensive question. Answering it exactly means remembering every id you have seen so that the next one can be compared against them — 40 million visitor ids is a couple of gigabytes of hash set, per day, per dimension you want to slice by."
+  - "**HyperLogLog** answers it from a fixed-size summary instead. Hash each item to a uniform random bit string and note how many zeros it starts with. A run of ten leading zeros is a 1-in-1024 event, so having seen one suggests you have seen roughly a thousand distinct things. Keep the longest run you have observed and you have an estimate — a terrible one, until you split the stream across thousands of independent registers and take the harmonic mean of their answers."
+  - "That is the whole algorithm, and the numbers are the reason it is everywhere. Redis uses 16,384 six-bit registers — 12 KB — for a standard error of 0.81% at any cardinality up to about 2⁶⁴. The same 12 KB counts a thousand items or a billion. Two sketches merge by taking the larger of each register, which means daily sketches roll into monthly ones without ever re-reading the data, and shards can be summarised independently and combined at the end."
+footnote: "HyperLogLog answers \"how many distinct\" and nothing else. It cannot tell you whether a particular item was seen — that is a Bloom filter — nor how often — that is a Count-Min sketch — nor list what is inside. If the question is \"who\", no sketch will help."
+
+architecture:
+  svg: hyperloglog/architecture.svg
+  alt: An item hashed, the first p bits selecting a register, the leading zeros of the remainder giving a rank, the register keeping the maximum, and the harmonic mean of all registers estimating cardinality
+  caption: Split the stream across m registers by hash prefix, keep one small number in each, and average them in a way that tolerates luck.
+
+howItWorks:
+  - md: The first animation builds the estimate from the idea up, because the idea — a long run of zeros is rare, so seeing one implies many trials — is the part that has to click. The second covers merging, which is the property that makes HyperLogLog practical rather than merely clever.
+  - note: a register holds one number between 0 and 63. that is all the memory any item ever gets.
+  - anim:
+      id: anim-count
+      title: 1 · From leading zeros to a count
+      svg: hyperloglog/anim-count.svg
+      alt: Items hashed into sixteen registers, each keeping the longest run of leading zeros it has seen, and the harmonic mean of those registers estimating the number of distinct items
+      steps:
+        - say: "Start with the intuition. Hash an item and you get a uniformly random bit string, so the chance it begins with k zeros is 2^−k. Seeing a hash that starts with ten zeros is a 1-in-1024 event — so you have probably hashed about a thousand distinct things."
+          hl: [ hl-op ]
+          text:
+            hl-e1: "P(hash starts with k zeros) = 2^−k    →    if you have seen one, you have probably tried about 2^k times"
+            hl-e2: "so the longest run of leading zeros is a rough logarithm of how many distinct items went in"
+            hl-estt: "estimate: 0 distinct items"
+        - say: "Tracking that in one counter is hopeless, though. One unusually lucky hash in the first hundred items and the estimate is ten times too high and stays there — the maximum never comes back down."
+          unhl: [ hl-op ]
+          text:
+            hl-e2: "but a single maximum is dominated by luck, and a maximum can only ever go up"
+            hl-e3: "one freak hash early in the stream poisons the estimate permanently"
+            hl-estt: "one register alone: wrong by a factor of 2 to 10, routinely"
+          fill:
+            hl-est: "#f9e3df"
+            hl-estt: "#c53b3b"
+        - say: "So split the stream. Use the first 4 bits of the hash to choose one of 16 registers, and the remaining bits for the zero count. Each register sees roughly one sixteenth of the items, independently — stochastic averaging."
+          text:
+            hl-opt: "p = 4 bits → m = 2⁴ = 16 registers"
+            hl-e1: "first p bits → which register    ·    the rest → count the leading zeros, add 1"
+            hl-e2: "16 independent estimates instead of 1, and they can be averaged"
+            hl-e3: " "
+            hl-estt: "estimate: 0 distinct items"
+          fill:
+            hl-est: "#e8ece2"
+            hl-estt: "#23362e"
+        - say: "Add `visitor:a81f`. Its hash starts `0110`, which is 6, so register 6. The rest begins `0001101…` — three zeros, so the rank is 4. `M[6]` becomes max(0, 4) = 4."
+          show: [ hl-ptr ]
+          move:
+            hl-ptr: [ 252, 0 ]
+          text:
+            hl-opt: "hll.Add(\"visitor:a81f\")"
+            hl-hbt: "hash = 0110 0001101…   →   register 6, rank 4"
+            hl-v6: "4"
+            hl-e1: "M[6] = max(M[6], 4) = 4"
+            hl-e2: "the item itself is not stored, and never will be"
+            hl-estt: "estimate: ~1 distinct item"
+          fill:
+            hl-r6: "#e3eedc"
+            hl-v6: "#2f6b3f"
+        - say: "Add `visitor:3c29`. Hash begins `1011` — register 11 — and the rest starts with a 1, so no leading zeros and a rank of 1. A boring hash, which is the usual case."
+          move:
+            hl-ptr: [ 462, 0 ]
+          text:
+            hl-opt: "hll.Add(\"visitor:3c29\")"
+            hl-hbt: "hash = 1011 1100100…   →   register 11, rank 1"
+            hl-v11: "1"
+            hl-e1: "M[11] = max(M[11], 1) = 1"
+            hl-e2: "most hashes are boring — that is exactly why a long run is informative"
+            hl-estt: "estimate: ~2 distinct items"
+          fill:
+            hl-r11: "#e3eedc"
+            hl-v11: "#2f6b3f"
+        - say: "Now add `visitor:a81f` again. Identical input, identical hash, same register, same rank, and `max(4, 4)` is 4. Nothing changes — duplicates are free and invisible, with no lookup to perform."
+          move:
+            hl-ptr: [ 252, 0 ]
+          text:
+            hl-opt: "hll.Add(\"visitor:a81f\")   // again"
+            hl-hbt: "hash = 0110 0001101…   →   register 6, rank 4   →   max(4, 4) = 4"
+            hl-e1: "no change, no comparison against stored items, no allocation"
+            hl-e2: "this is why order does not matter and why the sketch is idempotent"
+            hl-estt: "estimate: ~2 distinct items"
+          fill:
+            hl-r6: "#f6e05e"
+        - say: "Fast-forward through 50,000 distinct visitors. Every register has been hit about three thousand times, and each holds the longest run it happened to see — values that cluster around 11 to 13."
+          hide: [ hl-ptr ]
+          text:
+            hl-opt: "50,000 distinct visitors added"
+            hl-hbt: "each register saw ~3,125 items"
+            hl-v0: "12"
+            hl-v1: "11"
+            hl-v2: "13"
+            hl-v3: "11"
+            hl-v4: "12"
+            hl-v5: "14"
+            hl-v6: "11"
+            hl-v7: "12"
+            hl-v8: "13"
+            hl-v9: "11"
+            hl-v10: "12"
+            hl-v11: "12"
+            hl-v12: "11"
+            hl-v13: "13"
+            hl-v14: "12"
+            hl-v15: "11"
+            hl-e1: "the registers still occupy 16 × 6 bits = 12 bytes, as they did when empty"
+            hl-e2: "register 5 saw a freak 14 — with one register that would have been the whole answer"
+            hl-estt: "now: turn sixteen small numbers into one count"
+          fill:
+            hl-r6: "#e3eedc"
+            hl-r5: "#f6e05e"
+        - say: "The estimate is the harmonic mean of 2^M[j] across the registers, times m² and a constant. Harmonic, not arithmetic — it is dominated by the *small* values, so register 5's lucky 14 barely moves it."
+          text:
+            hl-opt: "E = α₁₆ · m² / Σ 2^−M[j]"
+            hl-hbt: "α₁₆ = 0.673   ·   m = 16   ·   Σ 2^−M[j] ≈ 0.00456"
+            hl-e1: "arithmetic mean would let one outlier dominate; harmonic mean damps it"
+            hl-e2: "this single change is the difference between LogLog (1.30/√m) and HyperLogLog (1.04/√m)"
+            hl-estt: "estimate: 50,412 distinct — true value 50,000, off by 0.8%"
+          fill:
+            hl-r5: "#e3eedc"
+            hl-est: "#e3eedc"
+            hl-estt: "#2f6b3f"
+        - say: "And the error is a formula, not a hope. The standard error is 1.04 over the square root of m — so 16 registers give 26%, and the 16,384 Redis uses give 0.81% in 12 KB, at any cardinality."
+          text:
+            hl-opt: "standard error = 1.04 / √m"
+            hl-hbt: "m = 16 → 26%   ·   m = 1,024 → 3.25%   ·   m = 16,384 → 0.81%"
+            hl-e1: "the memory is constant: 12 KB counts a thousand items or a billion, identically"
+            hl-e2: "to halve the error you quadruple the registers — the usual square-root bargain"
+            hl-foot: "and the sketch still contains no visitor ids, so it is cheap to keep and safe to share"
+            hl-estt: "16,384 registers × 6 bits = 12 KB → ±0.81%, for any cardinality up to 2⁶⁴"
+  - anim:
+      id: anim-merge
+      title: 2 · Merging sketches, and the intersection trap
+      svg: hyperloglog/anim-merge.svg
+      alt: Two HyperLogLog sketches merged register by register with a maximum, then the inclusion-exclusion trick for intersections shown amplifying the error
+      steps:
+        - say: "Two sketches, built independently — one from Monday's traffic, one from Tuesday's. Neither process ever saw the other's data, and the two machines never spoke."
+          hl: [ hm-ra, hm-rb ]
+          text:
+            hm-ca: "4.0 M"
+            hm-cb: "4.4 M"
+            hm-v: "two days of unique visitors, 12 KB each, and nothing stored about any visitor"
+        - say: "To union them, take the larger value in each position. That is the whole merge — eight comparisons here, 16,384 in Redis, and no access to the original data."
+          unhl: [ hm-ra, hm-rb ]
+          show: [ hm-down ]
+          text:
+            hm-opsym: "max, register by register"
+            hm-m0: "3"
+            hm-m1: "6"
+            hm-m2: "7"
+            hm-m3: "2"
+            hm-m4: "4"
+            hm-m5: "4"
+            hm-m6: "5"
+            hm-m7: "8"
+            hm-cm: "6.1 M"
+            hm-v: "merging is a register-wise maximum — O(m), and it needs nothing but the two sketches"
+          fill:
+            hm-rm: "#e3eedc"
+        - say: "It is correct rather than approximate, because each register holds \"the longest zero-run seen here\". The longest over the union is simply the larger of the two longest, so the merged sketch is bit-identical to one built from both streams."
+          text:
+            hm-c1: "merge(A, B) is the exact sketch you would get by feeding both streams into one HLL"
+            hm-c2: "so the merged estimate carries the same 0.81% error — merging does not compound it"
+            hm-v: "no accumulated error, whatever order or depth you merge in"
+          fill:
+            hm-verd: "#e3eedc"
+            hm-v: "#2f6b3f"
+        - say: "That is what makes it usable at scale. Keep one sketch per hour, and any question — a day, a week, a campaign, one country, one cohort — is a fold over a handful of 12 KB blobs."
+          text:
+            hm-c1: "720 hourly sketches = 8.6 MB for a month of traffic, at any slice you kept"
+            hm-c2: "\"uniques for the last 30 days\" = 720 register-wise maxima, in milliseconds"
+            hm-c3: "and shards summarise independently, then combine at the end — no shuffle"
+            hm-v: "this, not the compression, is why HyperLogLog is in every analytics engine"
+        - say: "Note what the union is not. 4.0 M plus 4.4 M is 8.4 M, and the merged sketch says 6.1 M — because the 2.3 M people who came on both days are counted once, which is the entire point."
+          text:
+            hm-c1: "|A| + |B| = 8.4 M      merged |A ∪ B| = 6.1 M"
+            hm-c2: "the difference is the overlap, and a sketch of a union handles it for free"
+            hm-c3: "summing daily counts to get a monthly one is the oldest mistake in analytics"
+            hm-v: "a union of sketches is not a sum of counts"
+          fill:
+            hm-verd: "#e8ece2"
+            hm-v: "#23362e"
+        - say: "Intersections have no such trick. There is no register operation for \"items in both\", so the only route is inclusion–exclusion: |A ∩ B| = |A| + |B| − |A ∪ B|."
+          hl: [ hm-side ]
+          text:
+            hm-s1: "no merge for ∩"
+            hm-s2: "a register says what"
+            hm-s3: "the longest run was,"
+            hm-s4: "not which items"
+            hm-s5: "caused it — so there is"
+            hm-s6: "nothing to intersect"
+            hm-s7: "min() does NOT"
+            hm-s8: "give the intersection"
+            hm-c1: "|A ∩ B| = |A| + |B| − |A ∪ B| = 4.0 M + 4.4 M − 6.1 M = 2.3 M"
+            hm-c2: " "
+            hm-c3: " "
+        - say: "And subtracting estimates subtracts their errors into the answer. Each term carries about ±0.8% of a multi-million number, so the 2.3 M result arrives with roughly ±60 K of accumulated uncertainty."
+          unhl: [ hm-side ]
+          text:
+            hm-c1: "4.0 M ±32 K  +  4.4 M ±36 K  −  6.1 M ±49 K   →   2.3 M ± ~69 K"
+            hm-c2: "0.8% error on each input becomes about 3% on the intersection"
+            hm-c3: "and the smaller the true overlap, the larger that percentage grows"
+            hm-v: "the error is fixed in absolute terms, so it is ruinous for a small difference"
+          fill:
+            hm-verd: "#f9e3df"
+            hm-v: "#c53b3b"
+        - say: "Taken far enough it breaks entirely. Two 10 M sets overlapping in 50 K give an estimate whose error band is larger than the answer — a result that can come back negative."
+          text:
+            hm-c1: "|A| = 10 M ±81 K   |B| = 10 M ±81 K   |A ∪ B| = 19.95 M ±162 K"
+            hm-c2: "|A ∩ B| = 50 K ± ~190 K   →   the uncertainty is four times the answer"
+            hm-c3: "use a Theta sketch or MinHash for intersections, or exact sets when both fit"
+            hm-v: "unions: free and exact. intersections: only when the overlap is a large share of both sets."
+
+concepts:
+  - term: Cardinality
+    short: The number of distinct values in a multiset — the question HyperLogLog exists to answer approximately.
+    see: [ Register, Standard error, Merge ]
+    detail: |-
+      Counting distinct values exactly requires remembering every distinct value, because deciding whether the next item is new means comparing it against all the previous ones. That makes exact cardinality linear in the answer, which is fine for thousands and painful for billions.
+
+      It is also the aggregate that refuses to compose. Sums and counts roll up by addition, so daily totals add into a monthly total; distinct counts do not, because anyone appearing on two days would be counted twice. Exact systems solve this by re-scanning the raw data for every time window and every slice, which is where the cost actually lands.
+
+      HyperLogLog attacks both problems at once: constant memory per sketch, and a merge operation that makes rolling up a fold rather than a re-scan.
+
+      #### Exact cost versus a sketch
+
+      | Distinct items | Exact `HashSet` | HLL (p = 14) |
+      | --- | --- | --- |
+      | 1,000 | ~60 KB | 12 KB |
+      | 1 M | ~60 MB | 12 KB |
+      | 100 M | ~6 GB | 12 KB |
+      | 1 B | ~60 GB | 12 KB |
+
+      #### How it relates
+
+      - A **register** is the unit of storage that makes the memory constant.
+      - **Merge** is what makes cardinality composable at all.
+  - term: Rank (leading zeros)
+    short: The position of the first 1 bit in a hash — a long run of zeros is rare, so observing one implies many distinct trials.
+    see: [ Register, Hash quality, Harmonic mean ]
+    detail: |-
+      The observable the algorithm is built on. For a uniformly random bit string, the probability of beginning with exactly `k` zeros is `2^−(k+1)`, so a hash starting with ten zeros turns up roughly once per thousand distinct items. The rank is defined as that count plus one, so the first bit being 1 gives a rank of 1.
+
+      Because the hash is a deterministic function of the item, duplicates produce the same rank every time. That is what makes the structure duplicate-proof without storing anything: adding the same visitor a million times updates the same register with the same value, a million times, to no effect.
+
+      Implementations compute it with a count-leading-zeros instruction, so the whole operation is a hash, a shift and a `lzcnt` — a few nanoseconds.
+
+      #### Rank frequency
+
+      | Rank | Probability | Seen roughly once per |
+      | --- | --- | --- |
+      | 1 | 1/2 | 2 items |
+      | 4 | 1/16 | 16 items |
+      | 10 | 1/1,024 | 1,000 items |
+      | 20 | 1/1,048,576 | 1 M items |
+      | 30 | ~1/10⁹ | 1 B items |
+
+      #### How it relates
+
+      - A **register** stores the maximum rank it has been shown.
+      - A biased **hash quality** destroys the probabilities this whole table rests on.
+  - term: Register
+    short: One small counter — six bits in practice — holding the largest rank seen among the items that hash to it.
+    see: [ Precision (p), Rank (leading zeros), Sparse vs dense ]
+    detail: |-
+      The sketch is an array of `m = 2^p` registers and nothing else. Each holds a number between 0 and 63, which fits in six bits, and six bits is enough because a rank above 63 would need a hash with 63 leading zeros — an event that implies more items than there are addresses in a 64-bit space.
+
+      Updating is `M[j] = max(M[j], rank)`. Only ever increasing is what makes the structure order-independent, idempotent and mergeable: the final state depends on the *set* of items seen, never the sequence.
+
+      The memory is therefore decided entirely at construction. Redis's 16,384 registers at six bits is 12,288 bytes, whether the sketch has counted one item or ten billion.
+
+      #### Register array size
+
+      | p | m | Dense size | Standard error |
+      | --- | --- | --- | --- |
+      | 10 | 1,024 | 768 B | 3.25% |
+      | 12 | 4,096 | 3 KB | 1.63% |
+      | 14 | 16,384 | 12 KB | 0.81% |
+      | 16 | 65,536 | 48 KB | 0.41% |
+      | 18 | 262,144 | 192 KB | 0.20% |
+
+      #### How it relates
+
+      - **Precision (p)** fixes how many registers there are, and so the size and the error.
+      - **Sparse vs dense** is how a nearly empty register array is stored more cheaply.
+  - term: Precision (p)
+    short: The number of hash bits used to select a register. It fixes m, the memory and the error, and cannot be changed later.
+    see: [ Register, Standard error, Merge ]
+    detail: |-
+      One knob. `p` bits of the hash select among `m = 2^p` registers, so `p` determines the size (`m × 6` bits dense) and the accuracy (`1.04/√m`). Everything else about a HyperLogLog is fixed.
+
+      14 is the near-universal default — Redis, Presto and most libraries — because 12 KB and 0.81% is the point where both numbers stop mattering for most work. Going to `p = 16` quarters nothing: it halves the error and quadruples the memory, which is the right trade only when you are subtracting estimates or reporting a headline figure.
+
+      `p` is also a compatibility constraint. Sketches can only be merged with others of the same precision, so it becomes part of your stored format the moment you persist one. Redis exposes no way to change it on an existing key, and the only migration is to recount from raw data.
+
+      #### Choosing p
+
+      | p | Size | Error | Use |
+      | --- | --- | --- | --- |
+      | 11 | 1.5 KB | 2.3% | per-key counters at huge fan-out |
+      | 14 | 12 KB | 0.81% | the default; almost always right |
+      | 16 | 48 KB | 0.41% | headline numbers, intersections |
+      | 18 | 192 KB | 0.20% | rare; consider an exact count instead |
+
+      #### How it relates
+
+      - It is the exponent behind the **register** count.
+      - Mismatched `p` makes a **merge** impossible, so pick it before you persist anything.
+  - term: Stochastic averaging
+    short: Splitting the stream across m registers by hash prefix, so one estimate becomes m independent ones that can be averaged.
+    see: [ Precision (p), Harmonic mean, Standard error ]
+    detail: |-
+      The idea that turns a curiosity into an algorithm. A single maximum-rank counter is a valid estimator with a terrible variance — a freak hash early on inflates it permanently, since a maximum never decreases.
+
+      The fix is to run many estimators at once without running the data through many times. The first `p` bits of the hash choose the register, so each item updates exactly one, and each register sees an unbiased random sample of roughly `n/m` distinct items. The result is `m` independent small estimates from a single pass.
+
+      Crucially the split uses the *same* hash as the rank, just a different slice of its bits. That keeps it to one hash computation per item, and guarantees a given item always lands in the same register, which is what preserves idempotence.
+
+      #### Variance against register count
+
+      | m | Standard error | Typical overshoot |
+      | --- | --- | --- |
+      | 1 | ~100%+ | factors, not percentages |
+      | 64 | 13% | ±13% |
+      | 1,024 | 3.25% | ±3% |
+      | 16,384 | 0.81% | ±0.8% |
+
+      #### How it relates
+
+      - **Precision (p)** is how many bits are spent on this split.
+      - Averaging the registers correctly requires the **harmonic mean**, not the obvious one.
+  - term: Harmonic mean
+    short: Combining the registers as m² divided by the sum of 2^−M[j] — dominated by the small values, which is what damps lucky registers.
+    see: [ Stochastic averaging, Alpha correction, Standard error ]
+    detail: |-
+      Each register's own estimate of the items it saw is `2^M[j]`. Averaging those arithmetically keeps the problem the split was meant to solve, because one register with a rank of 25 contributes 33 million to the sum and swamps the rest.
+
+      The harmonic mean — `m / Σ 2^−M[j]` — inverts the weighting. Large values contribute almost nothing to the sum of reciprocals, so an outlier is nearly ignored, while small values dominate. Scaled by `m` and a constant, that is the HyperLogLog estimator.
+
+      This one substitution is what separates HyperLogLog from the earlier LogLog, improving the standard error from `1.30/√m` to `1.04/√m` — about 20% better accuracy for exactly the same memory, which is why the 2007 paper displaced its own predecessor.
+
+      #### The estimator
+
+      ```
+      E = α_m · m² / Σ_j 2^(−M[j])
+
+      α₁₆ = 0.673    α₃₂ = 0.697    α₆₄ = 0.709
+      α_m = 0.7213 / (1 + 1.079/m)      for m ≥ 128
+      ```
+
+      #### How it relates
+
+      - It is only applicable because **stochastic averaging** produced many estimates.
+      - **Alpha correction** is the constant that removes the remaining bias.
+  - term: Alpha correction
+    short: The multiplicative constant α that removes the systematic bias in the raw harmonic-mean estimate.
+    see: [ Harmonic mean, Small-range correction, HyperLogLog++ ]
+    detail: |-
+      The harmonic mean of `2^M[j]` is systematically too high, because the maximum of a set of geometric variables is a biased estimator of its parameter. Flajolet derived the constant that cancels it — an integral that evaluates to roughly 0.7213 for large `m`, with small-`m` special cases.
+
+      It is a single multiplication, and it is in every implementation as a literal. Getting it wrong, or using the large-`m` value at `m = 16`, produces an estimate that is consistently off by several per cent in the same direction — which is far harder to notice than noise, because it looks stable.
+
+      Alpha fixes the bias in the mid range only. At very low and very high cardinalities the estimator misbehaves for different reasons, which is what the small-range correction and HyperLogLog++ address.
+
+      #### Values
+
+      | m | α |
+      | --- | --- |
+      | 16 | 0.673 |
+      | 32 | 0.697 |
+      | 64 | 0.709 |
+      | ≥ 128 | 0.7213 / (1 + 1.079/m) |
+
+      #### How it relates
+
+      - It is the constant in front of the **harmonic mean**.
+      - **Small-range correction** handles the part alpha cannot.
+  - term: Small-range correction
+    short: At low cardinalities many registers are still zero, and the raw estimator is badly wrong — so a different formula is used.
+    see: [ Alpha correction, HyperLogLog++, Sparse vs dense ]
+    detail: |-
+      When `n` is small relative to `m`, most registers have never been touched. A zero register contributes `2^0 = 1` to the harmonic sum, which drags the estimate towards a floor that has nothing to do with the data.
+
+      The original paper patches this with linear counting below `2.5m`: count the empty registers `V` and estimate `m · ln(m/V)`, which is accurate precisely when the array is sparse. Above that threshold the ordinary estimator takes over.
+
+      The switch-over is visible if you plot error against cardinality — there is a bump around the boundary where neither estimator is at its best. HyperLogLog++ removes it with empirically measured bias tables, and is why Redis's counts are good in the hundreds as well as the billions.
+
+      #### Which estimator applies
+
+      | Range | Estimator |
+      | --- | --- |
+      | E ≤ 2.5m, some registers empty | linear counting: m · ln(m/V) |
+      | mid range | α · m² / Σ 2^−M[j] |
+      | E > 2³²/30 (32-bit hash) | −2³² · ln(1 − E/2³²) |
+      | any (HLL++) | bias-corrected tables, 64-bit hash |
+
+      #### How it relates
+
+      - It covers the range where **alpha correction** alone is not enough.
+      - **HyperLogLog++** replaces it with measured tables and a 64-bit hash.
+  - term: Standard error
+    short: "1.04/√m — the relative error, fixed by the register count and independent of how many items were counted."
+    see: [ Precision (p), Register, Intersection ]
+    detail: |-
+      The accuracy guarantee, and it is a distribution rather than a bound. About 68% of sketches land within one standard error of the truth, 95% within two, and the occasional sketch is worse — so a single number should be read as "±0.8%, usually", not as a hard limit.
+
+      Its independence from `n` is the surprising part: the same 12 KB is 0.81% accurate at a thousand items and at a billion. The cost of that is the square-root law — halving the error quadruples the memory, so there is a practical floor below which you should simply count exactly.
+
+      The relative error being constant means the *absolute* error grows with the count, which is the fact that makes intersections by subtraction so dangerous: 0.81% of 10 million is 81,000, and subtracting two such numbers leaves an uncertainty that can dwarf a small difference.
+
+      #### Error at each precision
+
+      | p | m | Error | ±on 10 M |
+      | --- | --- | --- | --- |
+      | 10 | 1,024 | 3.25% | ±325,000 |
+      | 12 | 4,096 | 1.63% | ±163,000 |
+      | 14 | 16,384 | 0.81% | ±81,000 |
+      | 16 | 65,536 | 0.41% | ±41,000 |
+
+      #### How it relates
+
+      - It is set entirely by **precision (p)**.
+      - It is why an **intersection** computed by subtraction is usually a bad idea.
+  - term: Sparse vs dense
+    short: A nearly empty sketch is stored as a list of touched registers, switching to the full array only when that becomes larger.
+    see: [ Register, HyperLogLog++, Precision (p) ]
+    detail: |-
+      A dense sketch is 12 KB whether it holds one item or a billion, which is wasteful when most sketches are small — and in practice most are, because systems keep one per key, per hour, per segment.
+
+      HyperLogLog++ adds a sparse encoding: a sorted list of `(register index, value)` pairs, difference-encoded and variable-length coded. A sketch of a hundred items costs a few hundred bytes, and conversion to dense happens automatically once the sparse form would exceed the dense size.
+
+      Sparse mode also gives better accuracy in its range, because it can record a higher-precision index — effectively `p' = 25` — and fall back to `p = 14` only on conversion. Redis implements both and switches at a configurable byte threshold.
+
+      #### Redis behaviour
+
+      | Setting | Default | Meaning |
+      | --- | --- | --- |
+      | `hll-sparse-max-bytes` | 3000 | sparse until the encoding exceeds this |
+      | Dense size | 12,288 B | always, once converted |
+      | Sparse size at ~100 items | ~200 B | grows with distinct count |
+      | Conversion | one-way | a dense sketch never returns to sparse |
+
+      #### How it relates
+
+      - It is an encoding of the same **register** array, not a different algorithm.
+      - It arrived with **HyperLogLog++**, along with the bias tables.
+  - term: Merge
+    short: The union of two sketches is the register-wise maximum — exact, cheap, and the reason HyperLogLog scales.
+    see: [ Register, Intersection, Cardinality ]
+    detail: |-
+      Because each register holds "the longest run seen here", and the longest run over `A ∪ B` is the larger of the longest over each, taking `max(A[j], B[j])` for every `j` produces precisely the sketch you would have built from both streams. The merge is exact, not approximate, and it adds no error.
+
+      The consequences are what make HyperLogLog an infrastructure component rather than a trick. Shards summarise independently and combine at the end with no shuffle. Hourly sketches fold into daily and monthly ones. Any slice you kept a sketch for can be unioned with any other after the fact — a question nobody asked at collection time.
+
+      Merging requires identical precision and identical hash function. Two sketches that differ in either cannot be combined, which makes both part of your stored format from the first time you persist one.
+
+      ```csharp
+      // the entire merge
+      for (var j = 0; j < m; j++)
+          merged[j] = Math.Max(a[j], b[j]);
+      ```
+
+      #### How it relates
+
+      - It works because a **register** only ever increases.
+      - There is no equivalent for **intersection**, which is where sketch algebra stops.
+  - term: Intersection
+    short: There is no merge for it. Inclusion–exclusion works arithmetically and amplifies the error until it swamps the answer.
+    see: [ Merge, Standard error, Theta sketch ]
+    detail: |-
+      A register records how long the longest run was, not which items produced it, so there is nothing to intersect. Taking the minimum register-wise is a common guess and gives a sketch of no set at all.
+
+      The only route is `|A ∩ B| = |A| + |B| − |A ∪ B|`, with all three terms estimated. Relative error is constant but absolute error grows with the count, so subtracting two large estimates leaves an uncertainty sized by the *inputs* rather than by the answer. When the overlap is a small fraction of either set, the error band exceeds the result — and the formula can return a negative number.
+
+      The rule of thumb: inclusion–exclusion is acceptable when the intersection is a large share of both sets, and unusable otherwise. For general intersections use a Theta sketch or MinHash, both of which keep sampled hash values and so support `∩` directly.
+
+      #### When inclusion–exclusion breaks
+
+      | |A| | |B| | True ∩ | Estimate error |
+      | --- | --- | --- | --- |
+      | 1 M | 1 M | 800 K | ~±2% — fine |
+      | 1 M | 1 M | 100 K | ~±15% — marginal |
+      | 10 M | 10 M | 50 K | ±400% — useless |
+
+      #### How it relates
+
+      - **Merge** handles unions exactly; this is the operation it has no analogue for.
+      - The damage is driven by absolute **standard error** on the input terms.
+  - term: Theta sketch
+    short: A KMV-family sketch that keeps the smallest k hash values, giving unions, intersections and differences with bounded error.
+    see: [ Intersection, Merge, Standard error ]
+    detail: |-
+      Apache DataSketches' answer to the intersection problem. A Theta sketch retains the `k` smallest hash values seen along with a threshold `θ`, so it holds an actual *sample* of the set rather than a summary of ranks. Sampled sets can be intersected and differenced, with error bounds that hold for the result.
+
+      The cost is memory. A Theta sketch at comparable accuracy is tens of kilobytes rather than 12 KB, and the error on a `∩` still depends on the overlap — but it is a bound on the answer, not a difference of two large numbers.
+
+      Rule of thumb: if every question is a union, HyperLogLog is smaller and simpler. If any question is an intersection or a set difference, start with Theta and skip the disappointment.
+
+      #### Choosing
+
+      | Need | Structure |
+      | --- | --- |
+      | Distinct counts and unions | HyperLogLog |
+      | Intersections, differences | Theta sketch |
+      | Jaccard similarity | MinHash |
+      | Exact answers, set fits in memory | a real set |
+
+      #### How it relates
+
+      - It exists because **intersection** has no sound HyperLogLog implementation.
+      - It supports **merge** too, at a higher memory cost per sketch.
+  - term: Hash quality
+    short: A 64-bit hash with good avalanche. Everything on this page assumes the hash output is indistinguishable from random.
+    see: [ Rank (leading zeros), HyperLogLog++, Precision (p) ]
+    detail: |-
+      The entire estimator rests on `P(k leading zeros) = 2^−k`. A hash that clusters, correlates its high bits with its low bits, or leaves structure in the input breaks that assumption, and the error is a bias you cannot see — the estimate is stably wrong rather than noisy.
+
+      A 32-bit hash has a second problem: collisions. By the birthday bound, distinct items start colliding around 2³² values, so a 32-bit HyperLogLog systematically undercounts above a few hundred million. This is exactly why HyperLogLog++ moved to a 64-bit hash and dropped the large-range correction the original needed.
+
+      Use xxHash64 or MurmurHash3 128-bit. As with any persisted sketch, the hash becomes part of the format: changing it makes every stored sketch incomparable with every new one.
+
+      #### Requirements
+
+      | Property | Why |
+      | --- | --- |
+      | 64-bit output | avoids collision undercount past ~10⁸ |
+      | Good avalanche | the leading-zero probabilities must hold |
+      | Prefix independent of suffix | register choice must not correlate with rank |
+      | Stable across processes | never `GetHashCode` or Python's `hash()` |
+
+      #### How it relates
+
+      - It is what makes the **rank (leading zeros)** distribution meaningful.
+      - The move to 64 bits is one of the two changes in **HyperLogLog++**.
+  - term: HyperLogLog++
+    short: Google's 2013 revision — a 64-bit hash, empirical bias correction and a sparse encoding. What every modern implementation actually ships.
+    see: [ Small-range correction, Sparse vs dense, Hash quality ]
+    detail: |-
+      Three changes to the 2007 algorithm, each fixing something that showed up in production at Google's scale.
+
+      A 64-bit hash replaces the 32-bit one, removing the collision-driven undercount above a few hundred million and making the large-range correction unnecessary. Empirically measured bias tables replace the awkward switch between linear counting and the raw estimator, smoothing the bump around the threshold. And a sparse representation makes small sketches cost hundreds of bytes instead of a flat 12 KB.
+
+      The accuracy gain is concentrated in the low and mid ranges, where the original was weakest and where most real sketches live. If you are using Redis, BigQuery, Presto or Druid, this is the version you are already running.
+
+      #### What changed
+
+      | | HLL (2007) | HLL++ (2013) |
+      | --- | --- | --- |
+      | Hash | 32-bit | 64-bit |
+      | Low-range | linear counting | measured bias tables |
+      | High-range | correction needed | none needed |
+      | Small sketches | 12 KB | hundreds of bytes |
+
+      #### How it relates
+
+      - It replaces the **small-range correction** with measured data.
+      - **Sparse vs dense** is its encoding contribution.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: sum daily unique counts to get a monthly one and you will be wrong every time. merge the sketches instead.
+  groups:
+    - group: Redis, which already has one
+      items:
+        - lang: csharp
+          code: |-
+            var db = ConnectionMultiplexer.Connect("localhost").GetDatabase();
+
+            // add visitors — returns true if the estimate changed
+            await db.HyperLogLogAddAsync("uv:2026-12-03", ["visitor:a81f", "visitor:3c29"]);
+
+            // the estimate, from 12 KB
+            long uniques = await db.HyperLogLogLengthAsync("uv:2026-12-03");
+
+            // a month of uniques, counted once each, from 31 sketches
+            var days = Enumerable.Range(0, 31)
+                .Select(d => (RedisKey)$"uv:{DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-d)}")
+                .ToArray();
+            long monthly = await db.HyperLogLogLengthAsync(days);   // PFCOUNT unions first
+          what: "`PFCOUNT` over several keys merges them and then counts, so the overlap is handled. Summing the individual counts would not."
+        - lang: python
+          code: |-
+            import redis
+            r = redis.Redis()
+
+            r.pfadd("uv:2026-12-03", "visitor:a81f", "visitor:3c29")
+            r.pfcount("uv:2026-12-03")                 # ~0.81% error
+
+            # persist a rolled-up sketch rather than recomputing the union each time
+            r.pfmerge("uv:2026-12", *[f"uv:2026-12-{d:02d}" for d in range(1, 32)])
+            r.pfcount("uv:2026-12")
+          what: "`PFMERGE` writes the union to a new key. Use it for roll-ups you will query repeatedly; `PFCOUNT` over many keys for one-off questions."
+        - code: |-
+            PFADD   uv:2026-12-03 visitor:a81f           # add, O(1)
+            PFCOUNT uv:2026-12-03                        # estimate, O(1)
+            PFCOUNT uv:2026-12-01 uv:2026-12-02          # union then estimate, O(n)
+            PFMERGE uv:week uv:2026-12-01 uv:2026-12-02  # store the union
+            DEBUG   OBJECT uv:2026-12-03                 # see sparse vs dense encoding
+
+            CONFIG SET hll-sparse-max-bytes 3000         # when to convert to dense
+          what: The whole API is four commands. `DEBUG OBJECT` is how you check whether a key is still in the cheap sparse encoding.
+    - group: In SQL engines
+      items:
+        - lang: sql
+          code: |-
+            -- BigQuery: sketches as a column, merged later
+            SELECT day, HLL_COUNT.INIT(user_id, 14) AS sketch
+            FROM events GROUP BY day;
+
+            -- any window, from the stored sketches, without touching events again
+            SELECT HLL_COUNT.MERGE(sketch) AS monthly_uniques
+            FROM daily_sketches WHERE day BETWEEN '2026-11-01' AND '2026-11-30';
+
+            -- Postgres (postgresql-hll), Presto, Druid and Spark all follow this shape:
+            --   an INIT/ADD function, a MERGE aggregate, and an ESTIMATE function
+          what: Store the sketch as a column and every future time window is a merge. This is the pattern that removes re-scans from an analytics pipeline.
+        - lang: sql
+          code: |-
+            -- the approximate form every engine exposes
+            SELECT APPROX_COUNT_DISTINCT(user_id) FROM events;   -- BigQuery, Spark, Athena
+            SELECT approx_distinct(user_id)       FROM events;   -- Presto / Trino
+            SELECT COUNT(DISTINCT user_id)        FROM events;   -- exact, and far slower
+
+            -- Presto lets you keep the sketch itself
+            SELECT cardinality(merge(cast(sketch AS HyperLogLog))) FROM daily;
+          what: "`APPROX_COUNT_DISTINCT` is HyperLogLog under another name. On billions of rows it is frequently 10–100× faster than the exact form."
+    - group: The algorithm itself
+      items:
+        - lang: csharp
+          code: |-
+            public sealed class HyperLogLog(int p = 14)
+            {
+                private readonly byte[] _m = new byte[1 << p];
+
+                public void Add(ReadOnlySpan<byte> item)
+                {
+                    var h = XxHash64.HashToUInt64(item);
+                    var j = (int)(h >> (64 - p));                 // first p bits: the register
+                    var rank = (byte)(BitOperations.LeadingZeroCount(h << p) + 1);
+                    if (rank > _m[j]) _m[j] = rank;               // max, so order never matters
+                }
+
+                public long Count()
+                {
+                    double sum = 0; var zeros = 0;
+                    foreach (var v in _m) { sum += 1.0 / (1 << v); if (v == 0) zeros++; }
+
+                    var m = _m.Length;
+                    var e = Alpha(m) * m * m / sum;               // harmonic mean, scaled
+                    return zeros > 0 && e <= 2.5 * m
+                        ? (long)(m * Math.Log((double)m / zeros)) // linear counting, small n
+                        : (long)e;
+                }
+
+                private static double Alpha(int m) => m switch
+                {
+                    16 => 0.673, 32 => 0.697, 64 => 0.709,
+                    _  => 0.7213 / (1 + 1.079 / m)
+                };
+            }
+          what: The complete algorithm. `Add` is a hash, a shift and a leading-zero count — a few nanoseconds, with no allocation.
+        - lang: python
+          code: |-
+            import math, xxhash
+
+            class HyperLogLog:
+                def __init__(self, p: int = 14) -> None:
+                    self.p, self.m = p, 1 << p
+                    self.regs = bytearray(self.m)
+
+                def add(self, item: bytes) -> None:
+                    h = xxhash.xxh64_intdigest(item)
+                    j = h >> (64 - self.p)                      # register index
+                    w = (h << self.p) & 0xFFFFFFFFFFFFFFFF      # the rest
+                    rank = 64 - w.bit_length() + 1 if w else 64  # leading zeros + 1
+                    self.regs[j] = max(self.regs[j], rank)
+
+                def __len__(self) -> int:
+                    total = sum(2.0 ** -v for v in self.regs)
+                    zeros = self.regs.count(0)
+                    alpha = 0.7213 / (1 + 1.079 / self.m)
+                    est = alpha * self.m ** 2 / total
+                    if zeros and est <= 2.5 * self.m:
+                        return round(self.m * math.log(self.m / zeros))
+                    return round(est)
+          what: The same thing in Python. Note that `regs` is a flat `bytearray` — the memory really is one byte per register and nothing else.
+        - lang: csharp
+          code: |-
+            // merging: the operation that makes everything else work
+            public static byte[] Merge(byte[] a, byte[] b)
+            {
+                if (a.Length != b.Length) throw new ArgumentException("precision mismatch");
+
+                var merged = new byte[a.Length];
+                for (var j = 0; j < a.Length; j++)
+                    merged[j] = Math.Max(a[j], b[j]);   // exact, no accumulated error
+                return merged;
+            }
+
+            // |A ∩ B| = |A| + |B| − |A ∪ B| — only when the overlap is large
+          what: Exact, associative and commutative, so sketches fold in any order. The precision check is not optional — mismatched sketches merge into nonsense.
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - Fixed memory — 12 KB counts a thousand distinct items or a billion, identically.
+      - The error is a formula you choose, `1.04/√m`, and it does not drift as the count grows.
+      - Merging is a register-wise maximum, exact and order-independent, so sketches fold freely.
+      - Add is a hash, a shift and a leading-zero count: nanoseconds, with no allocation.
+      - Duplicates cost nothing and need no lookup, so the structure suits unbounded streams.
+      - No item is ever stored, which makes sketches cheap to keep and far less sensitive to share.
+  bad:
+    heading: Cons
+    items:
+      - Cardinality only — it cannot tell you whether a given item was seen, or how often.
+      - Intersections and set differences have no sound implementation; subtraction amplifies the error.
+      - Precision is fixed at creation and cannot be changed without recounting from raw data.
+      - Error is relative, so ±0.81% of a billion is ±8 million — unusable where exact totals are required.
+      - Hash function and precision become part of the stored format, forever.
+      - Below a few thousand items an exact set is smaller, faster and correct.
+
+useCases:
+  - title: Unique visitors across arbitrary windows
+    body: One sketch per hour per dimension. Any question — a day, a week, a campaign, a country, a cohort — is a merge of stored 12 KB blobs, so the answer comes in milliseconds and the raw events never need to be re-scanned.
+  - title: Per-key counters at huge fan-out
+    body: "Distinct viewers per video across ten million videos. Exact sets would be terabytes; ten million sketches at p = 11 are about 15 GB, and most stay in the sparse encoding at a few hundred bytes because most videos have few viewers."
+  - title: Cardinality guards in a metrics pipeline
+    body: A label with unbounded values — a request id leaking into a tag — will destroy a time-series database. A sketch per label tracks distinct values continuously, cheaply enough to run on every series, and alerts before the ingestion collapses.
+  - title: Query planning in a database
+    body: The optimiser needs the distinct count of a column to choose a join order, and must have it without scanning the table. HyperLogLog sketches maintained per column or per partition give the estimate in constant time and merge as partitions are pruned.
+  - title: Reach and overlap in ad delivery
+    body: "Unique reach per campaign, per creative, per segment, combined after the fact in ways nobody planned for. Unions are free, so \"reach of campaigns A, B and D together\" needs no new pipeline — only the sketches that already exist."
+
+when:
+  note: if the answer is a headline number on a finance report, count it exactly. otherwise use a sketch.
+  good:
+    heading: Use it when…
+    items:
+      - You need distinct counts over large or unbounded streams and an approximate answer is acceptable.
+      - The same counts must be rolled up across time windows, shards or dimensions.
+      - Exact counting would mean storing or re-scanning more data than you want to pay for.
+      - The cardinality is large — tens of thousands upwards — so the sketch is actually smaller.
+      - Counts are needed continuously and cheaply, as a metric rather than as a report.
+      - You would rather not retain the identifiers themselves.
+  bad:
+    heading: Avoid it when…
+    items:
+      - The number must be exact — billing, compliance, regulatory reporting. Use **`COUNT(DISTINCT …)`**.
+      - You need intersections or set differences. Use **a Theta sketch** or **MinHash**.
+      - The question is membership, not cardinality. Use **a Bloom filter**.
+      - The question is frequency per item. Use **a Count-Min sketch**.
+      - Distinct counts are in the low thousands. Use **a `HashSet`** — smaller, faster and exact.
+      - You need to list or export the distinct values. Use **a real set**; a sketch keeps none of them.
+
+gotchas:
+  items:
+    - mistake: Summing daily counts to get a monthly one
+      why: Anyone who visited on two days is counted twice, so the total is inflated by exactly the overlap — which in a returning-user product is most of the audience. The number looks plausible, which is why it survives review.
+      fix: merge the sketches and count once. `PFCOUNT key1 key2 …` in Redis, `HLL_COUNT.MERGE` in BigQuery, `merge()` in Presto.
+    - mistake: Computing intersections by subtraction
+      why: "`|A| + |B| − |A ∪ B|` subtracts three estimates whose absolute errors are sized by the inputs. When the overlap is small relative to the sets, the error band exceeds the answer — and the result can be negative."
+      fix: use a Theta sketch or MinHash, which support intersection directly. Inclusion–exclusion is acceptable only when the overlap is a large share of both sets.
+    - mistake: Mixing precisions or hash functions
+      why: Sketches merge only when `p` and the hash match exactly. Mismatched sketches either refuse to merge or, in a hand-rolled implementation, merge into a number that means nothing.
+      fix: pin `p` and the hash in a header byte stored with the sketch, and refuse to merge on mismatch. Decide both before you persist the first one.
+    - mistake: Using it below a few thousand items
+      why: A dense sketch is 12 KB regardless, so counting 500 items costs more memory than the exact set would, and carries error on top. Small-range estimates are also the least accurate part of the curve.
+      fix: keep an exact set until it exceeds a threshold, then convert. Several libraries do this automatically; Redis approximates it with the sparse encoding.
+    - mistake: Reporting a sketch estimate as exact
+      why: "±0.81% of 50 million is ±400,000. Published as \"50,000,000 unique users\" it will not reconcile with any other system, and someone will spend a week looking for the bug."
+      fix: report rounded figures and state the method. Keep an exact pipeline for the handful of numbers that must reconcile.
+    - mistake: Hashing inconsistently across producers
+      why: Two services that add to the same sketch with different hashes, or with different serialisations of the same id, produce different ranks for the same user — and the sketch counts them as two distinct people.
+      fix: normalise the identifier (case, trimming, encoding) and fix the hash in a shared library. Add a format version so a change is visible rather than silent.
+    - mistake: One sketch per very fine-grained key
+      why: "At p = 14, ten million keys is 120 GB of dense sketches — more than the raw data you were trying to avoid storing."
+      fix: lower `p` for high-fan-out keys (p = 11 is 1.5 KB at 2.3% error), rely on the sparse encoding, and check it is actually in use with `DEBUG OBJECT`.
+    - mistake: Assuming the error is a hard bound
+      why: "`1.04/√m` is a standard deviation. Roughly one sketch in twenty is off by more than twice that, and one in a few hundred by more than three times — so an occasional outlier is the algorithm working as specified."
+      fix: treat the figure as a distribution in alerting and dashboards. Do not raise an incident over a single sketch landing 2% out.
+
+alternatives:
+  columns: [ Structure, Answers, Memory, Merge, "Key difference vs HyperLogLog" ]
+  rows:
+    - self: true
+      cells:
+        - "**HyperLogLog**"
+        - how many distinct?
+        - 12 KB
+        - union only
+        - "—"
+    - cells:
+        - "**`HashSet` / `COUNT(DISTINCT)`**"
+        - how many distinct, exactly
+        - ~60 B per item
+        - exact
+        - Exact and enumerable, at memory proportional to the answer
+    - cells:
+        - "**Linear counting**"
+        - how many distinct?
+        - a bit array sized for n
+        - union by OR
+        - Simpler and more accurate at low cardinality; saturates and fails above it
+    - cells:
+        - "**Theta sketch (KMV)**"
+        - distinct, unions, intersections
+        - 10s of KB
+        - all set ops
+        - Keeps a sample, so intersection and difference are sound
+    - cells:
+        - "**MinHash**"
+        - set similarity (Jaccard)
+        - k hashes
+        - union, similarity
+        - Built for overlap between sets rather than for counting one
+    - cells:
+        - "**Bloom filter**"
+        - is this item present?
+        - ~10 bits/item
+        - union by OR
+        - Answers membership; cannot give a count
+    - cells:
+        - "**Count-Min sketch**"
+        - how often this item?
+        - a fixed grid
+        - union by add
+        - Answers frequency per item; cannot give distinct counts
+    - cells:
+        - "**Sampling (1-in-N)**"
+        - approximate everything
+        - a share of the data
+        - "—"
+        - Keeps real rows so any question is answerable, with much worse accuracy on rare values
+  notes:
+    - "**Pick an exact count** for any number that must reconcile with another system, or when distinct counts stay in the thousands."
+    - "**Pick a Theta sketch** as soon as one question involves an intersection or a set difference."
+    - "**Pick MinHash** when the question is how similar two sets are rather than how large they are."
+    - "**Pick a Bloom filter** for membership and **a Count-Min sketch** for frequency — HyperLogLog answers neither."
+    - "**Pick sampling** when you cannot predict the questions, and can live with poor accuracy on anything rare."
+
+resources:
+  - url: https://algo.inria.fr/flajolet/Publications/FlFuGaMe07.pdf
+    title: "Flajolet et al. — HyperLogLog: the analysis of a near-optimal cardinality estimation algorithm"
+    why: the 2007 paper. The derivation of alpha and the harmonic-mean argument are worth the read even if you skip the analysis.
+  - url: https://static.googleusercontent.com/media/research.google.com/en//pubs/archive/40671.pdf
+    title: "HyperLogLog in Practice (Google, 2013)"
+    why: HLL++ — the 64-bit hash, the bias tables and the sparse encoding, with the production measurements that motivated each.
+  - url: https://antirez.com/news/75
+    title: "antirez — Redis new data structure: the HyperLogLog"
+    why: the clearest short explanation written by anyone, by the person who implemented it in Redis.
+  - url: https://redis.io/docs/latest/develop/data-types/probabilistic/hyperloglogs/
+    title: Redis — HyperLogLog
+    why: the four commands, the 12 KB figure and the sparse/dense behaviour, stated plainly.
+  - url: https://datasketches.apache.org/docs/HLL/HLL.html
+    title: Apache DataSketches — HLL and Theta
+    why: production-grade implementations plus a candid comparison of when Theta beats HLL.
+  - url: https://cloud.google.com/bigquery/docs/reference/standard-sql/hll_functions
+    title: BigQuery — HLL_COUNT functions
+    why: the store-the-sketch-as-a-column pattern, which is the one that removes re-scans from a pipeline.

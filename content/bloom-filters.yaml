@@ -1,0 +1,914 @@
+title: Bloom filters
+slug: bloom-filters
+tagline: A structure that can tell you "definitely not" and "probably yes", and nothing else. That turns out to be most of what you need.
+asof: Dec 2026 · Bloom 1970; counting, blocked and cuckoo variants; as shipped in RocksDB, Cassandra and Redis
+description: "Bloom filter cheatsheet: the bit array and k hash functions, why there are no false negatives, sizing m and k for a target false-positive rate, counting and scalable variants, cuckoo filters, and the LSM-tree use that made them ubiquitous."
+aliases:
+  - Bloom filter
+  - Bloom filters
+  - bloom
+  - counting Bloom filter
+  - scalable Bloom filter
+  - cuckoo filter
+  - approximate membership
+  - probabilistic set
+keywords:
+  - bloom filter
+  - probabilistic data structure
+  - approximate membership
+  - false positive
+  - hashing
+  - lsm tree
+  - caching
+  - sketch
+  - memory efficiency
+  - deduplication
+related: [ hyperloglog, count-min-sketch, caching-strategies, database-performance, redis ]
+category: "Data & databases"
+
+overview:
+  - "A set that answers \"have I seen this before?\" costs memory proportional to the data in it. A hash set of 100 million 40-byte email addresses is several gigabytes, and most of that is spent storing the addresses themselves so they can be compared exactly."
+  - "A **Bloom filter** declines to store them. It keeps a bit array of `m` bits and `k` hash functions; adding an item sets the `k` bits those functions point at, and testing an item checks whether all `k` are set. The items are never written down, so the memory cost depends on how many items there are and on the error rate you will accept — not on how big the items are. Around 10 bits per item buys a 1% false-positive rate, so those 100 million addresses fit in 120 MB."
+  - "The structure is deliberately lopsided. If any of the `k` bits is zero the item was definitely never added — a bit that was set is never cleared, so a negative answer is a proof. If all `k` are set the item is *probably* present, because those bits may have been set by other items. That asymmetry is the entire design: use it wherever a cheap, certain \"no\" saves an expensive lookup, and a rare wrong \"yes\" merely costs you that lookup anyway."
+footnote: "Bloom filters answer membership. For cardinality — \"how many distinct items?\" — use HyperLogLog; for frequency — \"how many times have I seen this one?\" — use a Count-Min sketch. All three trade exactness for a fixed, tiny memory footprint, and all three are useless if you need to enumerate what is inside."
+
+architecture:
+  svg: bloom-filters/architecture.svg
+  alt: A Bloom filter with k hash functions setting bits in a bit array on insert and checking the same bits on query, answering definitely-not or probably-yes
+  caption: The item is hashed to k positions and then thrown away. Only the bits remain, which is why the memory cost is independent of key size.
+
+howItWorks:
+  - md: The first animation builds a filter from scratch, including the false positive, because the false positive is the thing you have to understand before you can use one. The second shows the job that put a Bloom filter in every storage engine written since 2010.
+  - note: a bit that is set is never cleared. that one rule is where every property on this page comes from.
+  - anim:
+      id: anim-add
+      title: 1 · Two adds, three queries, one lie
+      svg: bloom-filters/anim-add.svg
+      alt: Adding two items to a 16-bit Bloom filter, then querying a present item, an absent item, and one that falsely tests positive
+      steps:
+        - say: "A filter is `m` bits and `k` hash functions, and nothing else. Sixteen bits here so it fits on screen; a real one is millions. There is no list, no table, no allocation per item."
+          hl: [ bf-op ]
+          text:
+            bf-v: "an empty filter: 16 bits, 2 bytes, and no idea what it is for yet"
+        - say: "Add `alice@mail.com`. The three hash functions map it to positions 3, 9 and 14 — deterministically, so the same string always lands on the same three."
+          unhl: [ bf-op ]
+          show: [ bf-p1, bf-p2, bf-p3 ]
+          move:
+            bf-p1: [ 126, 0 ]
+            bf-p2: [ 378, 0 ]
+            bf-p3: [ 588, 0 ]
+          text:
+            bf-opt: "filter.Add(\"alice@mail.com\")"
+            bf-hbt: "h₁ = 3   h₂ = 9   h₃ = 14"
+            bf-b3: "1"
+            bf-b9: "1"
+            bf-b14: "1"
+            bf-sett2: "three bits are on. alice@mail.com itself was never written anywhere."
+            bf-v: "adding an item costs k hash computations and k bit writes — no allocation, no growth"
+          fill:
+            bf-c3: "#e3eedc"
+            bf-c9: "#e3eedc"
+            bf-c14: "#e3eedc"
+            bf-b3: "#2f6b3f"
+            bf-b9: "#2f6b3f"
+            bf-b14: "#2f6b3f"
+        - say: "Add `bob@mail.com`. It hashes to 1, 9 and 12 — and position 9 is already set. The filter sets it again and loses the information that two different items wanted it."
+          move:
+            bf-p1: [ 42, 0 ]
+            bf-p2: [ 378, 0 ]
+            bf-p3: [ 504, 0 ]
+          text:
+            bf-opt: "filter.Add(\"bob@mail.com\")"
+            bf-hbt: "h₁ = 1   h₂ = 9   h₃ = 12   ← 9 was already set"
+            bf-b1: "1"
+            bf-b12: "1"
+            bf-sett2: "5 of 16 bits set for 2 items — the overlap at position 9 is normal and unrecorded"
+            bf-v: "collisions are not a bug here; they are the compression"
+          fill:
+            bf-c1: "#e3eedc"
+            bf-c12: "#e3eedc"
+            bf-c9: "#f6e05e"
+            bf-b1: "#2f6b3f"
+            bf-b12: "#2f6b3f"
+        - say: "Now query `alice@mail.com`. Hash it again — 3, 9, 14 — and all three bits are 1, so the answer is \"probably present\". It genuinely is."
+          move:
+            bf-p1: [ 126, 0 ]
+            bf-p2: [ 378, 0 ]
+            bf-p3: [ 588, 0 ]
+          text:
+            bf-opt: "filter.Contains(\"alice@mail.com\")"
+            bf-hbt: "h₁ = 3 ✓   h₂ = 9 ✓   h₃ = 14 ✓"
+            bf-sett2: "all k bits set → PROBABLY PRESENT"
+            bf-v: "a true positive — the common case, and the one that proves nothing"
+          fill:
+            bf-verd: "#e3eedc"
+            bf-v: "#2f6b3f"
+        - say: "Query `carol@mail.com`: positions 5, 3 and 11. Position 5 is zero. Since bits are only ever set, a zero bit proves nobody ever added anything that hashes there. The answer is certain."
+          move:
+            bf-p1: [ 210, 0 ]
+            bf-p2: [ 126, 0 ]
+            bf-p3: [ 462, 0 ]
+          text:
+            bf-opt: "filter.Contains(\"carol@mail.com\")"
+            bf-hbt: "h₁ = 5 ✗   h₂ = 3 ✓   h₃ = 11 ✗"
+            bf-sett2: "at least one bit is 0 → DEFINITELY NOT PRESENT"
+            bf-v: "one zero is enough, and it is a proof — this is why there are no false negatives"
+          fill:
+            bf-c5: "#f9e3df"
+            bf-c11: "#f9e3df"
+        - say: "Now the uncomfortable one. Query `dave@mail.com`: positions 1, 12 and 14. All three are set — by bob, by bob, and by alice. Dave was never added, and the filter says yes."
+          move:
+            bf-p1: [ 42, 0 ]
+            bf-p2: [ 504, 0 ]
+            bf-p3: [ 588, 0 ]
+          text:
+            bf-opt: "filter.Contains(\"dave@mail.com\")"
+            bf-hbt: "h₁ = 1 ✓   h₂ = 12 ✓   h₃ = 14 ✓   — all set by OTHER items"
+            bf-sett2: "FALSE POSITIVE: three unrelated items between them switched on dave's three bits"
+            bf-v: "the filter cannot tell who set a bit, so it cannot tell this apart from a real hit"
+          fill:
+            bf-c1: "#f6e05e"
+            bf-c12: "#f6e05e"
+            bf-c14: "#f6e05e"
+            bf-verd: "#f9e3df"
+            bf-v: "#c53b3b"
+        - say: "The rate is a parameter, not an accident. With five of sixteen bits set and k = 3 the chance is about 3%; a real filter sized at 10 bits per item holds it near 1%, and 15 bits gets you to 0.1%."
+          hide: [ bf-p1, bf-p2, bf-p3 ]
+          text:
+            bf-opt: "p ≈ (1 − e^(−kn/m))^k"
+            bf-hbt: "10 bits/item → ~1%   ·   15 bits/item → ~0.1%"
+            bf-sett2: "you choose the error rate up front, then size the filter for it — it does not drift"
+            bf-foot: "a 1% filter over 100 M items is 120 MB; the hash set it replaces would be several GB"
+            bf-v: "so use it where a wrong yes costs one wasted lookup and nothing more"
+          fill:
+            bf-verd: "#e8ece2"
+            bf-v: "#23362e"
+        - say: "And you cannot take anything out. Clearing bob's bits would clear position 9, which alice is also relying on — turning a false positive into a false negative, the one error the structure promises not to make."
+          text:
+            bf-opt: "filter.Remove(\"bob@mail.com\")   // there is no such method"
+            bf-hbt: "clearing bit 9 would make alice test NEGATIVE"
+            bf-sett2: "deletion needs counters per position — see Counting Bloom filter"
+            bf-foot: "rebuild the filter instead, or keep a second \"deleted\" filter and check both"
+            bf-v: "no deletion, no resize, no enumeration — this is the price of the space"
+          fill:
+            bf-c9: "#f9e3df"
+            bf-verd: "#f9e3df"
+            bf-v: "#c53b3b"
+  - anim:
+      id: anim-sstable
+      title: 2 · Why every storage engine ships one
+      svg: bloom-filters/anim-sstable.svg
+      alt: A key lookup across five SSTables, first without Bloom filters and then with one filter per table skipping most of the disk reads
+      steps:
+        - say: "An LSM-tree stores data in immutable sorted files across several levels. A read has to check each one from newest to oldest, because a key could be in any of them."
+          hl: [ bs-q ]
+          text:
+            bs-v: "five levels,"
+            bs-v2: "one key"
+            bs-v3: "every level may hold it"
+        - say: "So without help, `get(\"user:9931\")` costs five disk reads. If the key is in none of them, you have spent five random I/Os — around a millisecond — to learn nothing at all."
+          unhl: [ bs-q ]
+          text:
+            bs-tt2: "5"
+            bs-r0: "read"
+            bs-r1: "read"
+            bs-r2: "read"
+            bs-r3: "read"
+            bs-r4: "read"
+            bs-v3: "absent keys cost the most"
+            bs-v4: "and they are common"
+          fill:
+            bs-s0: "#f9e3df"
+            bs-s1: "#f9e3df"
+            bs-s2: "#f9e3df"
+            bs-s3: "#f9e3df"
+            bs-s4: "#f9e3df"
+            bs-tt2: "#c53b3b"
+            bs-verd: "#f9e3df"
+            bs-v: "#c53b3b"
+            bs-v2: "#c53b3b"
+        - say: "Give each SSTable a Bloom filter over its own keys, held in memory. At 10 bits per key, the filter for a 38-million-key level is about 45 MB — a rounding error next to the file it guards."
+          text:
+            bs-f0t: "120 K keys · 150 KB"
+            bs-f1t: "480 K keys · 600 KB"
+            bs-f2t: "2.1 M keys · 2.6 MB"
+            bs-f3t: "9.4 M keys · 11 MB"
+            bs-f4t: "38 M keys · 45 MB"
+            bs-tt2: "0"
+            bs-phase: "one filter per SSTable, in RAM, built once when the file is written"
+            bs-v3: "~59 MB of filters"
+            bs-v4: "guarding ~50 M keys"
+          fill:
+            bs-s0: "#e8ece2"
+            bs-s1: "#e8ece2"
+            bs-s2: "#e8ece2"
+            bs-s3: "#e8ece2"
+            bs-s4: "#e8ece2"
+            bs-tt2: "#5f6f66"
+            bs-verd: "#e8ece2"
+            bs-v: "#23362e"
+            bs-v2: "#23362e"
+        - say: "Now the same lookup. L0's filter says definitely not, so that file is never opened. Same for L1 and L2 — three disk reads avoided by three in-memory bit checks."
+          text:
+            bs-f0t: "definitely not ✗"
+            bs-f1t: "definitely not ✗"
+            bs-f2t: "definitely not ✗"
+            bs-r0: "skipped"
+            bs-r1: "skipped"
+            bs-r2: "skipped"
+            bs-phase: "each filter is checked in RAM before the file is touched"
+            bs-v3: "3 files skipped"
+          fill:
+            bs-f0t: "#c53b3b"
+            bs-f1t: "#c53b3b"
+            bs-f2t: "#c53b3b"
+            bs-f0: "#f9e3df"
+            bs-f1: "#f9e3df"
+            bs-f2: "#f9e3df"
+        - say: "L3's filter says maybe, so that file is read — and the key is there. One disk read instead of five, and the search stops because L3 is newer than L4."
+          text:
+            bs-f3t: "probably present ✓"
+            bs-r3: "READ · hit"
+            bs-tt2: "1"
+            bs-v3: "1 disk read"
+            bs-v4: "instead of 5"
+          fill:
+            bs-f3: "#e3eedc"
+            bs-f3t: "#2f6b3f"
+            bs-s3: "#e3eedc"
+            bs-r3: "#2f6b3f"
+            bs-tt2: "#2f6b3f"
+            bs-verd: "#e3eedc"
+            bs-v: "#2f6b3f"
+            bs-v2: "#2f6b3f"
+        - say: "Now a key that exists nowhere: `get(\"user:7777\")`. Four filters correctly say no. L2's says maybe — a false positive — so that file is opened and found not to contain it."
+          text:
+            bs-qt: "get(\"user:7777\")"
+            bs-f0t: "definitely not ✗"
+            bs-f1t: "definitely not ✗"
+            bs-f2t: "probably present ✓ (wrong)"
+            bs-f3t: "definitely not ✗"
+            bs-f4t: "definitely not ✗"
+            bs-r0: "skipped"
+            bs-r1: "skipped"
+            bs-r2: "READ · miss"
+            bs-r3: "skipped"
+            bs-r4: "skipped"
+            bs-tt2: "1"
+            bs-phase: "a false positive costs exactly one wasted read, then the correct answer"
+            bs-v3: "1 wasted read"
+            bs-v4: "no wrong answer"
+          fill:
+            bs-f2: "#f6e05e"
+            bs-f2t: "#c53b3b"
+            bs-f3: "#f9e3df"
+            bs-f4: "#f9e3df"
+            bs-f3t: "#c53b3b"
+            bs-f4t: "#c53b3b"
+            bs-s2: "#f6e05e"
+            bs-s3: "#e8ece2"
+        - say: "That is the bargain in one line. A 1% filter answers 99% of absent-key lookups from RAM, and the 1% it gets wrong costs a read you would have done anyway without the filter."
+          text:
+            bs-phase: "the error is never a wrong answer — only occasional wasted work"
+            bs-f0t: "10 bits/key → p ≈ 1%"
+            bs-f1t: "so ~99 of 100 absent keys"
+            bs-f2t: "never touch the disk"
+            bs-f3t: "and correctness is unaffected"
+            bs-f4t: "because the data is still consulted"
+            bs-v3: "wrong answers:"
+            bs-v4: "zero, by construction"
+          fill:
+            bs-f0: "#e3eedc"
+            bs-f1: "#e3eedc"
+            bs-f2: "#e3eedc"
+            bs-f3: "#e3eedc"
+            bs-f4: "#e3eedc"
+            bs-f0t: "#2f6b3f"
+            bs-f1t: "#2f6b3f"
+            bs-f2t: "#2f6b3f"
+            bs-f3t: "#2f6b3f"
+            bs-f4t: "#2f6b3f"
+            bs-s2: "#e8ece2"
+        - say: "With one limit worth knowing. A filter answers point lookups only. A range scan over `user:7000` to `user:8000` has no single key to test, so every level must be opened regardless."
+          text:
+            bs-qt: "scan(\"user:7000\"..\"user:8000\")"
+            bs-phase: "range scans get no benefit — there is no one key to hash"
+            bs-r0: "read"
+            bs-r1: "read"
+            bs-r2: "read"
+            bs-r3: "read"
+            bs-r4: "read"
+            bs-tt2: "5"
+            bs-v3: "scans still pay"
+            bs-v4: "full price"
+          fill:
+            bs-tt2: "#c53b3b"
+            bs-verd: "#f9e3df"
+            bs-v: "#c53b3b"
+            bs-v2: "#c53b3b"
+            bs-f0: "#fbfcf8"
+            bs-f1: "#fbfcf8"
+            bs-f2: "#fbfcf8"
+            bs-f3: "#fbfcf8"
+            bs-f4: "#fbfcf8"
+
+concepts:
+  - term: Bit array
+    short: The filter's entire storage — m bits, all zero at the start, each one only ever switched on.
+    see: [ Hash functions (k), Fill ratio, No false negatives ]
+    detail: |-
+      The whole data structure. There is no list of items, no pointers and no per-item allocation, which is why memory is fixed at construction and never grows regardless of what you add.
+
+      Two properties follow from "bits are only ever set". Order does not matter, so the same items added in any order give an identical filter — which makes filters comparable and mergeable. And information is strictly lost, so you can never recover what was added, resize the array, or take anything out.
+
+      Mergeability is more useful than it looks. Two filters built with the same `m`, the same `k` and the same hash functions can be unioned with a bitwise OR, giving exactly the filter you would have built from both sets. That is how per-shard or per-partition filters are rolled up without re-reading the data.
+
+      #### Size, in practice
+
+      | Items | Bits/item | Size | FPR |
+      | --- | --- | --- | --- |
+      | 1 M | 8 | 1.0 MB | ~2.5% |
+      | 1 M | 10 | 1.2 MB | ~1% |
+      | 1 M | 15 | 1.8 MB | ~0.1% |
+      | 100 M | 10 | 120 MB | ~1% |
+      | 1 B | 10 | 1.2 GB | ~1% |
+
+      #### How it relates
+
+      - **Hash functions (k)** decide how many bits each item touches.
+      - **Fill ratio** is the share of these bits that are on, and the thing that drives the error rate.
+  - term: Hash functions (k)
+    short: The k independent functions mapping an item to k positions. More of them is not automatically better.
+    see: [ Bit array, Optimal k, Double hashing ]
+    detail: |-
+      Each item is mapped to `k` positions by `k` functions that must behave independently and spread uniformly over `[0, m)`. Adding sets all `k`; testing checks all `k` and stops at the first zero.
+
+      `k` pulls in both directions. A larger `k` means more bits must coincide for a false positive, which lowers the error — but it also sets more bits per insert, filling the array faster, which raises it. The optimum is `k = (m/n)·ln 2`, which fills the array to exactly half.
+
+      In practice `k` is small. At the common 10 bits per item the optimum is 7, and most libraries round to between 4 and 8 because each extra hash is a memory access on an array too big for cache. RocksDB's blocked filter keeps all `k` probes inside one cache line for exactly this reason.
+
+      #### Optimal k by bits per item
+
+      | Bits/item | Optimal k | FPR |
+      | --- | --- | --- |
+      | 4 | 3 | ~14.7% |
+      | 8 | 6 | ~2.1% |
+      | 10 | 7 | ~0.8% |
+      | 16 | 11 | ~0.05% |
+      | 20 | 14 | ~0.006% |
+
+      #### How it relates
+
+      - **Optimal k** is the formula; **double hashing** is how you get `k` functions from two.
+      - Each extra probe is another random read into the **bit array**.
+  - term: No false negatives
+    short: If the filter says an item is absent, it is absent. This is a proof, not an estimate.
+    see: [ False positive, Bit array, Counting Bloom filter ]
+    detail: |-
+      The one guarantee, and the reason the structure is safe to put in front of correctness-critical paths. Adding an item sets its `k` bits and nothing ever clears them, so if a bit is zero at query time no item mapping to it was ever added. Finding a single zero ends the question.
+
+      This is what lets a Bloom filter be an *optimisation* rather than a *decision*. The filter is consulted only to skip work: if it says no, skip; if it says maybe, do the real lookup, which gives the real answer. A wrong "maybe" costs performance; it can never produce a wrong result.
+
+      The guarantee is fragile in exactly one way — anything that clears bits destroys it. Naive deletion, resizing by truncation, or merging filters with different `m`, `k` or hash seeds all turn a safe structure into one that can lie in the dangerous direction.
+
+      #### What each answer is worth
+
+      | Filter says | Truth | Cost |
+      | --- | --- | --- |
+      | not present | definitely absent | work skipped |
+      | probably present | usually present | the real lookup |
+      | probably present | actually absent | one wasted lookup |
+      | not present | present | impossible |
+
+      #### How it relates
+
+      - Its mirror image is the **false positive**, which is permitted and tunable.
+      - A **counting Bloom filter** buys deletion and gives this guarantee up on overflow.
+  - term: False positive
+    short: The filter reporting an item as probably present when other items happened to set all of its k bits.
+    see: [ False positive rate, Fill ratio, No false negatives ]
+    detail: |-
+      Not a bug and not a hash collision in the usual sense — the item's own bits are fine. A false positive happens when `k` *other* items, between them, have already set every position this item maps to. The filter has no record of who set what, so it cannot distinguish that from a real insert.
+
+      Two consequences for design. False positives rise as the filter fills, so a filter sized for a million items and fed ten million is not slightly worse, it is useless — past about 60% fill the rate climbs sharply. And they are deterministic per item: the same key gives the same wrong answer every time, so a false positive on a popular key is a permanent wasted lookup, not an occasional one.
+
+      That second point matters when the wasted work is expensive. If a "maybe" triggers a cross-region call rather than a local disk read, size for 0.1% rather than 1%.
+
+      #### Cost of a false positive, by use
+
+      | Use | What a wrong "yes" costs |
+      | --- | --- |
+      | LSM SSTable lookup | one random disk read |
+      | Cache-miss filter | one origin request |
+      | Crawler URL dedup | one page re-fetched |
+      | Malicious-URL check | one lookup against the real list |
+      | Billing deduplication | a dropped event — do not use a filter here |
+
+      #### How it relates
+
+      - **False positive rate** is the number you choose up front.
+      - It is permitted precisely because **no false negatives** is not.
+  - term: False positive rate
+    short: "p ≈ (1 − e^(−kn/m))^k — the error you pick before sizing, which then determines m and k."
+    see: [ Optimal k, Bit array, Fill ratio ]
+    detail: |-
+      The design starts here. Choose the acceptable `p` and the expected item count `n`, and the rest follows: `m = −n·ln p / (ln 2)²` bits, and `k = (m/n)·ln 2` hashes. Every library exposes exactly this constructor.
+
+      The useful intuition is that bits per item depends only on `p` and not at all on `n`. Going from 1% to 0.1% costs about 5 extra bits per item — roughly 50% more memory — whatever the scale. So tightening the error by 10× is cheap, and tightening it by 1000× is still affordable.
+
+      The number is only honest if `n` was right. Libraries compute `m` from the `n` you declare, and overshooting it silently degrades the rate rather than raising an error, which is the single most common way a Bloom filter goes wrong in production.
+
+      #### Bits per item for a target p
+
+      | Target p | Bits/item | k | 10 M items |
+      | --- | --- | --- | --- |
+      | 10% | 4.8 | 3 | 6 MB |
+      | 1% | 9.6 | 7 | 12 MB |
+      | 0.1% | 14.4 | 10 | 18 MB |
+      | 0.01% | 19.2 | 13 | 24 MB |
+      | 0.001% | 24.0 | 17 | 30 MB |
+
+      #### How it relates
+
+      - Achieving it requires **optimal k**, which is where the `ln 2` comes from.
+      - It holds only while the **fill ratio** matches the `n` you sized for.
+  - term: Fill ratio
+    short: The fraction of bits set. At the optimal k it is exactly 0.5, and watching it is how you catch an undersized filter.
+    see: [ False positive rate, Optimal k, Scalable Bloom filter ]
+    detail: |-
+      The health metric. Inserting `n` items with `k` hashes into `m` bits leaves a fraction `1 − e^(−kn/m)` of bits set, and at the optimal `k` that is 0.5 — a correctly sized filter is a coin flip per bit. The false-positive rate is then `0.5^k`.
+
+      Measuring it is the cheapest possible monitoring: a popcount over the array. Well above 0.5 means more items were added than the filter was sized for, and the error rate has already degraded past what the constructor promised. Well below 0.5 means memory is being wasted on a filter sized for traffic that never arrived.
+
+      This is the one number to export if you run filters in production, because the failure mode is otherwise completely silent — an overfilled filter returns "maybe" for everything and quietly stops saving any work at all.
+
+      #### Reading the fill ratio
+
+      | Fill | Meaning |
+      | --- | --- |
+      | < 0.3 | oversized; memory to reclaim |
+      | ~0.5 | correctly sized, at the design error |
+      | 0.7 | roughly 2× overfilled; error several times worse |
+      | > 0.9 | saturated; nearly every query returns "maybe" |
+
+      #### How it relates
+
+      - Holding it near 0.5 is exactly what **optimal k** optimises for.
+      - A **scalable Bloom filter** reacts to a rising fill by adding another filter.
+  - term: Optimal k
+    short: "k = (m/n)·ln 2 — the hash count that minimises the error for a given size, and fills the array to half."
+    see: [ Hash functions (k), False positive rate, Fill ratio ]
+    detail: |-
+      More hashes mean a false positive needs more coincidences, which helps; they also set more bits per item, which hurts. The two effects cross at `k = (m/n)·ln 2`, and the resulting error is `2^(−k)`.
+
+      The curve around the optimum is flat, which is a practical gift: being one or two off costs very little, so rounding to a convenient integer is free. At 10 bits per item the optimum is 6.93 and `k = 7` and `k = 6` differ by a fraction of a per cent.
+
+      Deliberately going below the optimum is a reasonable trade when probes are the bottleneck rather than memory. Each probe is a random access into an array far larger than L2, so `k = 4` with a slightly larger `m` can be faster overall than `k = 7` — which is the reasoning behind blocked Bloom filters.
+
+      #### k, rounded, by bits per item
+
+      | m/n | k (exact) | k (used) |
+      | --- | --- | --- |
+      | 6 | 4.16 | 4 |
+      | 8 | 5.55 | 6 |
+      | 10 | 6.93 | 7 |
+      | 12 | 8.32 | 8 |
+      | 16 | 11.09 | 11 |
+
+      #### How it relates
+
+      - It is the formula behind every **hash functions (k)** default you will see.
+      - It is defined as the `k` that minimises the **false positive rate** at a fixed `m`.
+  - term: Double hashing
+    short: "Deriving all k positions from two hashes — gᵢ = h₁ + i·h₂ — with no measurable loss of accuracy."
+    see: [ Hash functions (k), Optimal k, Blocked Bloom filter ]
+    detail: |-
+      Nobody computes seven independent hash functions. Kirsch and Mitzenmacher showed in 2006 that `gᵢ(x) = h₁(x) + i·h₂(x) mod m` behaves indistinguishably from `k` independent functions for this purpose, so one 128-bit hash split into two 64-bit halves gives you all the positions you need.
+
+      The saving is real — one MurmurHash3 or xxHash call per operation instead of `k` — and it is what every production implementation does, including RocksDB, Cassandra and Guava.
+
+      Two details. Make `m` a power of two so the modulo is a mask, and ensure `h₂` is odd, so that repeatedly adding it walks the whole array rather than cycling through a subset. Getting the second wrong produces a filter that works but has a quietly worse error rate.
+
+      ```csharp
+      var h = XxHash128.Hash(key);          // one hash, 128 bits
+      var (h1, h2) = (Lower64(h), Upper64(h) | 1);   // h2 must be odd
+      for (var i = 0; i < k; i++)
+          SetBit((h1 + (ulong)i * h2) & (m - 1));    // m is a power of two
+      ```
+
+      #### How it relates
+
+      - It makes **hash functions (k)** nearly free, so **optimal k** can be used without guilt.
+      - **Blocked Bloom filters** add cache locality on top of it.
+  - term: Counting Bloom filter
+    short: Replacing each bit with a small counter so items can be removed, at four to eight times the memory.
+    see: [ No false negatives, Bit array, Cuckoo filter ]
+    detail: |-
+      Deletion is impossible in a plain filter because clearing a bit may remove evidence of some other item, creating a false negative. A counting filter replaces each bit with a counter — typically 4 bits — incremented on add and decremented on remove.
+
+      The cost is the obvious one: four or eight times the memory for the same number of positions, which makes it two to four times larger than a Bloom filter at the same error rate. Given how carefully Bloom filters are sized, that is usually enough to disqualify them.
+
+      There is also a correctness trap. A 4-bit counter saturates at 15, and once a counter saturates it can no longer be decremented safely, so later deletes can remove evidence of items still present. Implementations either stop decrementing saturated counters — leaking space forever — or accept false negatives, which breaks the only guarantee worth having.
+
+      #### Counter width
+
+      | Width | Max count | Overflow risk | Size vs Bloom |
+      | --- | --- | --- | --- |
+      | 2 bits | 3 | high | 2× |
+      | 4 bits | 15 | low at k = 7 | 4× |
+      | 8 bits | 255 | negligible | 8× |
+
+      #### How it relates
+
+      - It trades away the simplicity of the **bit array** to allow removal.
+      - A **cuckoo filter** usually does this better, supporting deletion at Bloom-like size.
+  - term: Scalable Bloom filter
+    short: A chain of filters, each larger and stricter than the last, for when the item count is not known in advance.
+    see: [ Fill ratio, False positive rate, Bit array ]
+    detail: |-
+      A plain filter must know `n` at construction, which is awkward for a stream with no known end. A scalable filter starts with a small one and, when it reaches its target fill, freezes it and starts a new one — typically twice the size with a tighter target error.
+
+      A query tests every filter in the chain and reports present if any says so; an add goes only into the newest. Because the per-filter errors are geometrically shrinking, the chain's total error converges to a bound you set rather than growing without limit.
+
+      The cost is that a query now does `k` probes per filter rather than `k` in total, so a long chain makes lookups progressively slower. Treat chain length as a signal: more than three or four filters means the original `n` estimate was badly wrong and the thing should be rebuilt in one correctly sized pass.
+
+      #### A typical chain
+
+      | Filter | Capacity | Target p | Contribution |
+      | --- | --- | --- | --- |
+      | 0 | 10 K | 1% | 1% |
+      | 1 | 20 K | 0.5% | 0.5% |
+      | 2 | 40 K | 0.25% | 0.25% |
+      | Total | 70 K | — | bounded near 2% |
+
+      #### How it relates
+
+      - It reacts to a rising **fill ratio** rather than letting the **false positive rate** degrade.
+      - Each link is an ordinary **bit array** with its own `k`.
+  - term: Blocked Bloom filter
+    short: Confining all k probes of an item to one cache line, trading a slightly worse error rate for far fewer cache misses.
+    see: [ Double hashing, Hash functions (k), Optimal k ]
+    detail: |-
+      In a classic filter the `k` positions are spread over the whole array, so a query on a 45 MB filter is `k` independent cache misses. At `k = 7` that dominates the cost — the arithmetic is nothing and the memory stalls are everything.
+
+      A blocked filter divides the array into cache-line-sized blocks (512 bits on x86), uses one hash to pick a block, and places all `k` bits inside it. A query becomes one cache miss instead of seven, which in RocksDB's measurements is roughly a 3× speed-up on filter checks.
+
+      The error rate is slightly worse, because bits now cluster within a block rather than spreading evenly, and a block that fills early affects all items mapped to it. In practice the penalty is a few tenths of a per cent — easily recovered by spending one extra bit per key, which is a very good trade for 3× the throughput.
+
+      #### Blocked versus classic
+
+      | | Classic | Blocked |
+      | --- | --- | --- |
+      | Cache misses per query | up to k | 1 |
+      | Error at 10 bits/key | ~0.8% | ~1.0% |
+      | Relative speed | 1× | ~3× |
+      | Used by | Guava, older RocksDB | RocksDB `format_version` 5+, Impala |
+
+      #### How it relates
+
+      - It builds on **double hashing**: one hash picks the block, the pair fills it.
+      - It deliberately sits below **optimal k** in accuracy to win on memory locality.
+  - term: Cuckoo filter
+    short: A newer structure giving approximate membership plus deletion, usually in less space than a Bloom filter below 3% error.
+    see: [ Counting Bloom filter, False positive rate, Bit array ]
+    detail: |-
+      A cuckoo filter stores a short **fingerprint** of each item — typically 8 to 16 bits — in a cuckoo hash table with two candidate buckets per item. Lookups check two buckets; deletes remove one matching fingerprint, which is sound because the fingerprint identifies what was stored.
+
+      That gives it the property counting Bloom filters pay four times the memory for, at roughly Bloom size. Below about a 3% target error it is usually smaller than a Bloom filter at the same error, and lookups touch two cache lines rather than `k` scattered bits.
+
+      Two caveats. Inserts can fail once the table is close to full — around 95% load — because the eviction chain runs out, so a cuckoo filter can refuse to accept an item where a Bloom filter never does. And deleting an item that was never inserted may remove another item's identical fingerprint, which is how you manufacture a false negative. Delete only what you know you added.
+
+      #### Cuckoo versus Bloom
+
+      | | Bloom | Cuckoo |
+      | --- | --- | --- |
+      | Deletion | no | yes |
+      | Size at p = 1% | ~9.6 bits/item | ~9 bits/item |
+      | Size at p = 10% | ~4.8 bits/item | ~6 bits/item |
+      | Lookup | k random probes | 2 buckets |
+      | Insert can fail | never | near full |
+
+      #### How it relates
+
+      - It is the modern answer to what a **counting Bloom filter** was invented for.
+      - Below roughly 3% **false positive rate** it also wins on size, not just features.
+  - term: Union and intersection
+    short: Two filters with identical parameters can be ORed to union their sets. Intersection by AND does not mean what you want.
+    see: [ Bit array, False positive rate, Hash functions (k) ]
+    detail: |-
+      Because a filter is a deterministic function of its item set, two filters built with the same `m`, `k` and hash seeds can be combined with a bitwise OR, and the result is bit-for-bit the filter you would have built from the union. This is why per-shard filters roll up cleanly and why map-reduce jobs can build them in parallel.
+
+      Intersection is where people get caught. ANDing two filters gives a filter whose set is a *superset* of the true intersection, with an error rate that is no longer the one either filter was sized for and is not easy to bound. It is a legitimate structure; it is just not "the filter of the intersection", and treating it as one quietly produces a much worse error than you think.
+
+      Both operations require identical parameters. Merging filters with different sizes or seeds produces a structure with no meaning at all, and — worse — one that can return false negatives.
+
+      ```csharp
+      // union: exact, and the filter of the union
+      for (var i = 0; i < words.Length; i++)
+          merged[i] = a.Words[i] | b.Words[i];
+
+      // intersection: a superset, with an unbounded error — rarely what you want
+      ```
+
+      #### How it relates
+
+      - It works because the **bit array** records no order and no provenance.
+      - It holds only when both filters share **hash functions (k)** and size exactly.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: size it for the n you will actually have, not the n you have today. an overfilled filter fails silently.
+  groups:
+    - group: Sizing
+      items:
+        - code: |-
+            m = -n * ln(p) / (ln 2)^2       # bits
+            k = (m / n) * ln 2              # hash functions
+            p = (1 - e^(-k*n/m))^k          # resulting false-positive rate
+
+            # worked: n = 10,000,000 items, p = 0.01
+            #   m = 95,850,584 bits  = 11.4 MB   (9.6 bits per item)
+            #   k = 6.64             → 7 hashes
+          what: The three formulas. Bits per item depends only on the target error, never on how many items there are.
+        - lang: csharp
+          code: |-
+            public static (int Bits, int Hashes) Size(long n, double p)
+            {
+                var m = (long)Math.Ceiling(-n * Math.Log(p) / (Math.Log(2) * Math.Log(2)));
+                var k = (int)Math.Round(m / (double)n * Math.Log(2));
+                return ((int)m, Math.Max(1, k));
+            }
+
+            // 10 M items at 1% → (95_850_584 bits, 7 hashes) ≈ 11.4 MB
+          what: Put this in code rather than a spreadsheet, so the filter is sized from a config value you can change.
+        - lang: python
+          code: |-
+            import math
+
+            def size(n: int, p: float) -> tuple[int, int]:
+                m = math.ceil(-n * math.log(p) / (math.log(2) ** 2))
+                k = max(1, round(m / n * math.log(2)))
+                return m, k
+
+            size(10_000_000, 0.01)   # (95850584, 7)  ≈ 11.4 MB
+          what: The same arithmetic. Note that 0.1% instead of 1% costs only about 50% more memory.
+    - group: Building one
+      items:
+        - lang: csharp
+          code: |-
+            public sealed class BloomFilter(long n, double p)
+            {
+                private readonly (int Bits, int Hashes) _s = Size(n, p);
+                private readonly BitArray _bits = new(Size(n, p).Bits);
+
+                public void Add(ReadOnlySpan<byte> key)
+                {
+                    foreach (var i in Positions(key)) _bits[i] = true;
+                }
+
+                public bool MightContain(ReadOnlySpan<byte> key)
+                {
+                    foreach (var i in Positions(key))
+                        if (!_bits[i]) return false;    // a zero ends it: definitely absent
+                    return true;                        // all set: probably present
+                }
+
+                // Kirsch–Mitzenmacher: k positions from one 128-bit hash
+                private IEnumerable<int> Positions(ReadOnlySpan<byte> key)
+                {
+                    var hash = XxHash128.Hash(key);
+                    ulong h1 = BitConverter.ToUInt64(hash), h2 = BitConverter.ToUInt64(hash, 8) | 1;
+                    for (var i = 0; i < _s.Hashes; i++)
+                        yield return (int)((h1 + (ulong)i * h2) % (ulong)_s.Bits);
+                }
+            }
+          what: The complete structure in thirty lines. The early `return false` is what makes negative lookups fast as well as certain.
+        - lang: python
+          code: |-
+            from bitarray import bitarray
+            import mmh3
+
+            class BloomFilter:
+                def __init__(self, n: int, p: float = 0.01) -> None:
+                    self.m, self.k = size(n, p)
+                    self.bits = bitarray(self.m)
+                    self.bits.setall(0)
+
+                def _positions(self, key: bytes):
+                    h1, h2 = mmh3.hash64(key)          # one call, two 64-bit halves
+                    return ((h1 + i * (h2 | 1)) % self.m for i in range(self.k))
+
+                def add(self, key: bytes) -> None:
+                    for i in self._positions(key):
+                        self.bits[i] = 1
+
+                def __contains__(self, key: bytes) -> bool:
+                    return all(self.bits[i] for i in self._positions(key))
+          what: "`__contains__` makes `key in filter` read naturally — and `all()` short-circuits on the first zero, exactly as it should."
+    - group: Using the ones you already have
+      items:
+        - lang: csharp
+          code: |-
+            // Redis, via the Bloom module (RedisBloom, bundled in Redis 8)
+            var db = ConnectionMultiplexer.Connect("localhost").GetDatabase();
+
+            await db.ExecuteAsync("BF.RESERVE", "seen:urls", 0.001, 50_000_000);
+            await db.ExecuteAsync("BF.ADD", "seen:urls", "https://example.com/a");
+            var seen = (bool)await db.ExecuteAsync("BF.EXISTS", "seen:urls", url);
+
+            // BF.MADD / BF.MEXISTS take many keys in one round trip
+          what: A shared filter in Redis, for deduplication across many processes. `BF.RESERVE` takes error rate and capacity, in that order.
+        - lang: python
+          code: |-
+            import redis
+            r = redis.Redis()
+
+            r.bf().create("seen:urls", 0.001, 50_000_000)   # p first, then n
+            r.bf().madd("seen:urls", *batch_of_urls)        # one round trip
+            hits = r.bf().mexists("seen:urls", *candidates) # [0, 1, 0, …]
+
+            # r.bf().info("seen:urls") → capacity, size, filters, items inserted
+          what: "`info()` reports items inserted against capacity — the fill check that catches an undersized filter before it degrades."
+        - lang: csharp
+          code: |-
+            // Cassandra: per-SSTable filters, tuned per table
+            // ALTER TABLE events WITH bloom_filter_fp_chance = 0.01;
+            //   0.01  default for SizeTieredCompaction
+            //   0.1   default for LeveledCompaction (fewer tables to check)
+            //   1.0   disables the filter entirely
+
+            // RocksDB / LevelDB
+            options.OptimizeFiltersForHits = true;    // skip the filter on the bottom level
+            options.BlockBasedTableOptions.FilterPolicy = BloomFilterPolicy(10, false);
+          what: In a storage engine the filter already exists; the only decision is bits per key. Ten is the near-universal default.
+        - lang: python
+          code: |-
+            # The classic cache-miss filter: do not ask the origin for keys
+            # that were never written. One Redis round trip saves one DB query.
+            async def get(key: str) -> bytes | None:
+                if not await bloom.exists("known:keys", key):
+                    return None                      # certain: never written
+                if (hit := await cache.get(key)) is not None:
+                    return hit
+                return await db.fetch(key)           # may still be a false positive
+          what: The shape that pays for itself. Scraped or enumerated keys never reach the database at all.
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - Memory depends on item count and target error only, never on key size — 10 bits per item at 1%.
+      - A negative answer is a proof, so it can be trusted without consulting the real data.
+      - Add and query are O(k) with k around 7, and constant regardless of how full the filter is.
+      - The error rate is chosen up front by formula, not discovered empirically.
+      - Filters with matching parameters union with a bitwise OR, so they build in parallel and roll up per shard.
+      - Already implemented in RocksDB, Cassandra, HBase, Redis, Guava and the standard library of most ecosystems.
+  bad:
+    heading: Cons
+    items:
+      - No deletion. Removing an item would create false negatives, so filters are rebuilt rather than edited.
+      - No resizing. The size is fixed at construction from an `n` you have to predict correctly.
+      - Overfilling degrades the error rate silently — no exception, no warning, just more wrong "maybe"s.
+      - You cannot enumerate, count or recover anything that was added; the filter only answers yes-or-no.
+      - The classic layout costs up to `k` cache misses per query, which dominates at filter sizes beyond cache.
+      - Point lookups only. Range queries and prefix matches get nothing from it.
+
+useCases:
+  - title: Skipping disk reads in an LSM store
+    body: RocksDB, Cassandra and HBase attach a filter to every SSTable. A point lookup checks each filter in memory and opens only the files that might hold the key, which turns a five-level read for an absent key from five random I/Os into none.
+  - title: Guarding a database behind a cache
+    body: Scrapers and enumeration attacks request keys that were never written, and every one of them is a cache miss that reaches the database. A filter over the set of keys that exist answers those with certainty in memory, and the database only sees requests for things that plausibly exist.
+  - title: Crawler URL deduplication
+    body: A crawler must avoid re-fetching pages it has already seen, and the seen set runs to billions of URLs. A 10-bit-per-URL filter holds a billion of them in 1.2 GB, and the 1% of pages fetched twice is cheaper than the terabyte of exact storage would be.
+  - title: Unsafe-URL and breached-password checks
+    body: Shipping the full list to every client is impossible, but shipping a filter is not. The client checks locally, and only a "maybe" — the real hits plus a small false-positive share — becomes a network call to the authoritative service, which keeps most lookups private as well as fast.
+  - title: Avoiding duplicate work in a stream
+    body: "A pipeline that must not process the same event twice keeps a filter of recently seen event ids. A \"not present\" is certain, so processing proceeds; a \"maybe\" triggers an exact check against the store, which is the only time the expensive lookup happens."
+
+when:
+  note: a filter is a shortcut past expensive work, never the thing that decides the answer.
+  good:
+    heading: Use it when…
+    items:
+      - A negative answer lets you skip something expensive — a disk read, a network call, a query.
+      - The exact set is too large to keep in memory, or too large to ship to the client.
+      - A false positive costs only wasted work, never a wrong result.
+      - The item count is roughly known in advance, so the filter can be sized properly.
+      - Items are added but never removed, or the whole filter can be rebuilt periodically.
+      - Queries are point lookups — a single key, hashable, exactly as it will be queried later.
+  bad:
+    heading: Avoid it when…
+    items:
+      - A wrong "yes" causes a wrong outcome — billing, deduplication of payments, access control. Use **an exact set**.
+      - Items must be removed individually. Use **a cuckoo filter**, or rebuild on a schedule.
+      - You need counts rather than membership. Use **a Count-Min sketch**.
+      - You need the number of distinct items. Use **HyperLogLog**.
+      - You need to list, scan or iterate what is inside. Use **a real set or an index**.
+      - The set is small enough to fit in memory exactly. Use **a `HashSet`**; it is simpler and gives exact answers.
+
+gotchas:
+  items:
+    - mistake: Sizing for today's item count
+      why: "`m` and `k` are fixed at construction from the `n` you declared. Feed a filter sized for 1 million items 10 million of them and the error rate climbs from 1% towards 100% — with no exception and no log line."
+      fix: size for peak expected volume with headroom, export the fill ratio as a metric, and alert when it passes 0.6. Rebuild on a schedule for growing sets.
+    - mistake: Trying to delete
+      why: Clearing an item's bits may clear bits another item depends on, producing a false negative — the one answer the structure guarantees cannot happen, and which every caller is relying on.
+      fix: rebuild the filter, or use a cuckoo filter if deletion is genuinely required. A counting Bloom filter also works, at four times the memory.
+    - mistake: Using it for a decision instead of a shortcut
+      why: "\"Probably present\" is an opinion. Treating it as fact means roughly 1% of items are claimed to be in a set they were never added to — which in a deduplication or billing path means silently dropped data."
+      fix: always follow a positive with the authoritative lookup. Only the negative answer may be acted on directly.
+    - mistake: A non-uniform or unstable hash function
+      why: A hash that clusters sets fewer distinct bits than the formula assumes, so the real error exceeds the computed one. A hash that is randomised per process — .NET's `GetHashCode`, Python's `hash()` — makes a persisted or shared filter meaningless.
+      fix: use MurmurHash3 or xxHash explicitly, and treat the choice as part of the on-disk format. Changing it invalidates every stored filter.
+    - mistake: Merging filters that were built differently
+      why: Union by OR is only valid when `m`, `k`, the hash function and the seeds all match. Merging mismatched filters produces a structure that is not a filter of anything and can return false negatives.
+      fix: store the parameters alongside the bits and refuse to merge unless they are identical. A version byte in the header is enough.
+    - mistake: Expecting it to help range scans
+      why: The filter answers questions about one exact key. A scan over a key range has no single value to hash, so every file or partition must be examined regardless of how good the filters are.
+      fix: use a sorted index, zone maps or min/max statistics per file for ranges. Keep the filter for point lookups only.
+    - mistake: Ignoring cache behaviour
+      why: A classic filter scatters `k` probes over an array far larger than L2, so each query is up to `k` cache misses. Past a few tens of megabytes the memory stalls, not the arithmetic, are the cost.
+      fix: use a blocked Bloom filter so all probes land in one cache line, or lower `k` and raise `m` slightly. RocksDB measures roughly 3× on this alone.
+    - mistake: Assuming false positives are random per query
+      why: The error is deterministic per key — a key that falsely tests positive does so every single time. If that key is popular, the "1% false positive rate" is a permanent wasted lookup on your hottest path.
+      fix: measure the wasted-lookup rate against real traffic rather than trusting the nominal rate, and size tighter when a wrong "yes" is expensive.
+
+alternatives:
+  columns: [ Structure, Answers, Space (1% error), Deletes, "Key difference vs Bloom filter" ]
+  rows:
+    - self: true
+      cells:
+        - "**Bloom filter**"
+        - is x in the set?
+        - ~9.6 bits/item
+        - "No"
+        - "—"
+    - cells:
+        - "**`HashSet` / `set`**"
+        - is x in the set? exactly
+        - the items themselves
+        - "Yes"
+        - Exact, enumerable, and 10–100× the memory
+    - cells:
+        - "**Cuckoo filter**"
+        - is x in the set?
+        - ~9 bits/item
+        - "Yes"
+        - Supports deletion at similar size; inserts can fail when nearly full
+    - cells:
+        - "**Counting Bloom filter**"
+        - is x in the set?
+        - ~38 bits/item
+        - "Yes"
+        - Deletion by counters, at four times the memory
+    - cells:
+        - "**Quotient filter**"
+        - is x in the set?
+        - ~11 bits/item
+        - "Yes"
+        - Cache-friendly, mergeable and resizable; more complex to implement
+    - cells:
+        - "**HyperLogLog**"
+        - how many distinct?
+        - 12 KB total
+        - n/a
+        - Counts cardinality; cannot answer membership at all
+    - cells:
+        - "**Count-Min sketch**"
+        - how many times?
+        - a fixed grid
+        - n/a
+        - Estimates frequency; overcounts rather than giving yes or no
+    - cells:
+        - "**Perfect hash + fingerprints**"
+        - is x in the set?
+        - ~8 bits/item
+        - "No"
+        - Smaller and faster for a frozen set, but must be rebuilt entirely to change
+  notes:
+    - "**Pick a `HashSet`** whenever the set fits in memory. Exactness is worth more than the bytes below a few million items."
+    - "**Pick a cuckoo filter** when you need deletion, or when the target error is below about 3%."
+    - "**Pick a quotient filter** when the filter must grow or merge over its lifetime."
+    - "**Pick HyperLogLog** for \"how many distinct\" and **a Count-Min sketch** for \"how often\" — a Bloom filter answers neither."
+    - "**Pick a perfect hash** for a static set shipped to clients, where build cost is paid once and size matters most."
+
+resources:
+  - url: https://dl.acm.org/doi/10.1145/362686.362692
+    title: "Burton Bloom — Space/Time Trade-offs in Hash Coding with Allowable Errors (1970)"
+    why: four pages, and still the clearest statement of the trade. The whole idea arrived complete.
+  - url: https://hur.st/bloomfilter/
+    title: Bloom filter calculator
+    why: put in any two of n, p, m and k and get the others. The fastest way to sanity-check a size.
+  - url: https://www.eecs.harvard.edu/~michaelm/postscripts/rsa2008.pdf
+    title: Kirsch & Mitzenmacher — Less Hashing, Same Performance
+    why: the proof that two hashes are enough to simulate k, which is why every implementation does it.
+  - url: https://www.cs.cmu.edu/~dga/papers/cuckoo-conext2014.pdf
+    title: "Cuckoo Filter: Practically Better Than Bloom"
+    why: the modern alternative, with honest measurements of where it wins and where it does not.
+  - url: https://github.com/facebook/rocksdb/wiki/RocksDB-Bloom-Filter
+    title: RocksDB — Bloom filter
+    why: how a production engine actually configures one, including blocked filters and bits-per-key defaults.
+  - url: https://redis.io/docs/latest/develop/data-types/probabilistic/bloom-filter/
+    title: Redis — Bloom filter
+    why: a shared filter you can use today, with the sizing arguments exposed directly in the commands.

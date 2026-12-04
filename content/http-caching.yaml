@@ -1,0 +1,994 @@
+title: HTTP caching
+slug: http-caching
+tagline: The fastest request is the one the browser never sends. The second fastest is 304 Not Modified.
+asof: Dec 2026 · RFC 9111 (HTTP Caching); directives as implemented by Chrome, nginx, Cloudflare and Fastly
+description: "HTTP caching cheatsheet: Cache-Control directives, freshness versus revalidation, ETag and If-None-Match, Last-Modified, Vary and the cache key, Age in shared caches, immutable assets, stale-while-revalidate, and the directives that do not do what their names suggest."
+aliases:
+  - HTTP caching
+  - Cache-Control
+  - ETag
+  - If-None-Match
+  - 304 Not Modified
+  - conditional request
+  - revalidation
+  - max-age
+  - s-maxage
+  - Vary header
+  - browser cache
+  - CDN caching
+keywords:
+  - http caching
+  - cache-control
+  - etag
+  - cdn
+  - revalidation
+  - browser cache
+  - performance
+  - http headers
+  - vary
+  - conditional request
+related: [ caching-strategies, reverse-proxy, graphql, azure-api-management, load-balancing ]
+category: "APIs & integration"
+
+overview:
+  - "HTTP has a caching protocol built into it, and it works in every browser, every proxy and every CDN without you writing any code. It is controlled entirely by response headers, which means the cheapest performance work available on most systems is a correct `Cache-Control` line on a handful of routes."
+  - "It operates in two distinct phases, and conflating them is the root of most confusion. **Freshness** is the cache deciding it may answer without asking anyone — no request leaves the device, so the response costs nothing and the origin never learns it happened. **Revalidation** is what happens after freshness expires: the cache still holds the body, asks the origin whether it has changed, and usually gets back `304 Not Modified` — a few hundred bytes instead of the full payload."
+  - "The second phase is why \"stale\" is not a synonym for \"useless\". A stale cached entry is exactly what makes a 304 cheap, and it is what `stale-while-revalidate` serves while a fresh copy is fetched in the background. A cache that discards entries on expiry has thrown away the thing that makes the next request fast."
+footnote: "This page is the wire protocol: the headers, the status codes and the hops. For *where* to put a cache and how to keep it coherent with your data — cache-aside, write-through, invalidation strategies, stampedes — see Caching strategies and Stale-while-revalidate."
+
+architecture:
+  svg: http-caching/architecture.svg
+  alt: A request passing through a browser cache, a shared CDN cache and the origin, with the headers that control each hop and the two phases of freshness and revalidation
+  caption: Fresh means "do not ask". Stale means "ask, but keep what you have" — which is why a 304 is nearly free.
+
+howItWorks:
+  - md: The first animation follows one URL through all four outcomes a cache can produce. The second is about shared caches, where the same directives behave differently and the mistakes are much more expensive.
+  - note: "`no-cache` does not mean \"do not cache\". it means \"cache it, but ask before every use\". the one you want is `no-store`."
+  - anim:
+      id: anim-flow
+      title: 1 · One URL, four requests, four different costs
+      svg: http-caching/anim-flow.svg
+      alt: One URL fetched four times — a cold miss, a fresh hit with no request, a conditional request returning 304, and a changed resource returning 200
+      steps:
+        - say: "Nothing is cached anywhere. The browser has no entry, the CDN has no entry, and this request is going all the way to the origin."
+          hl: [ hf-br ]
+          text:
+            hf-v: "nothing is cached anywhere yet — this request will reach the origin"
+        - say: "The request travels browser → CDN → origin. Three hops, and every byte of a 200 KB image is about to come back over all of them."
+          unhl: [ hf-br ]
+          show: [ hf-msg ]
+          move:
+            hf-msg: [ 590, 0 ]
+          text:
+            hf-msgt: "GET /assets/logo.png"
+            hf-hop: "browser (miss) → CDN (miss) → origin"
+            hf-h1: "GET /assets/logo.png HTTP/1.1"
+            hf-h2: "Host: example.com"
+            hf-v: "a full round trip and a full body — the cost every later request is trying to avoid"
+          fill:
+            hf-or: "#f6e05e"
+        - say: "The origin answers 200 with the body and, crucially, the rules: cacheable by anyone for 300 seconds, plus an `ETag` identifying this exact version."
+          move:
+            hf-msg: [ 0, 0 ]
+          text:
+            hf-msgt: "200 OK · 200 KB"
+            hf-hop: "origin → CDN → browser, and both store a copy"
+            hf-h1: "HTTP/1.1 200 OK"
+            hf-h2: "Cache-Control: public, max-age=300"
+            hf-h3: "ETag: \"a1b2c3\"    Content-Length: 204800"
+            hf-brt: "logo.png cached"
+            hf-brt2: "fresh for 300 s"
+            hf-brt3: "ETag \"a1b2c3\""
+            hf-cdt: "logo.png cached"
+            hf-cdt2: "fresh for 300 s"
+            hf-cdt3: "Age: 0"
+            hf-ort3: "requests served: 1"
+            hf-v: "`public` lets the CDN store it; `max-age` says for how long; `ETag` is how it will be checked later"
+          fill:
+            hf-br: "#e3eedc"
+            hf-cdn: "#e3eedc"
+            hf-or: "#fbf3c4"
+        - say: "Sixty seconds later, the same page loads again. The browser's copy is 60 seconds old against a 300-second lifetime, so it is **fresh** — and no request is made at all."
+          hide: [ hf-msg ]
+          hl: [ hf-br ]
+          text:
+            hf-clock: "t = 60 s"
+            hf-phase: "request 2 — the browser answers it without involving anyone"
+            hf-brt2: "age 60 s · fresh for 240 s more"
+            hf-hop: "no network request · no CDN · no origin"
+            hf-h1: "(nothing is sent)"
+            hf-h2: "Chrome devtools shows: 200 OK (from disk cache)"
+            hf-h3: " "
+            hf-v: "0 bytes, 0 ms, and the origin has no idea this request happened"
+          fill:
+            hf-verd: "#e3eedc"
+            hf-v: "#2f6b3f"
+        - say: "This is the only phase that is genuinely free, and it is the one `max-age` controls. Everything else on this page is damage limitation for when it expires."
+          text:
+            hf-phase: "freshness is the whole game — a fresh hit costs nothing at all"
+            hf-h1: "fresh    → serve from cache, send nothing"
+            hf-h2: "stale    → keep the body, ask whether it changed"
+            hf-h3: "no entry → fetch everything"
+            hf-v: "pick max-age by how long a stale answer is acceptable, not by how often the thing changes"
+        - say: "At six minutes the entry is **stale**. The browser does not throw it away — it asks the origin whether `\"a1b2c3\"` is still current, sending the ETag rather than the body."
+          unhl: [ hf-br ]
+          show: [ hf-msg ]
+          move:
+            hf-msg: [ 590, 0 ]
+          text:
+            hf-clock: "t = 360 s"
+            hf-phase: "request 3 — stale, so a conditional request goes out"
+            hf-msgt: "GET + If-None-Match"
+            hf-brt2: "age 360 s · STALE"
+            hf-cdt2: "age 360 s · STALE"
+            hf-hop: "browser → CDN → origin, carrying the ETag"
+            hf-h1: "GET /assets/logo.png HTTP/1.1"
+            hf-h2: "If-None-Match: \"a1b2c3\""
+            hf-h3: "(~200 bytes of request, no body in either direction yet)"
+            hf-v: "stale means \"ask\", not \"discard\" — the body is still here, which is what makes this cheap"
+          fill:
+            hf-br: "#fbf3c4"
+            hf-cdn: "#fbf3c4"
+            hf-verd: "#e8ece2"
+            hf-v: "#23362e"
+        - say: "The file has not changed, so the origin replies `304 Not Modified` with headers and no body. The cached copy is reused and its freshness clock restarts for another 300 seconds."
+          move:
+            hf-msg: [ 0, 0 ]
+          text:
+            hf-msgt: "304 Not Modified"
+            hf-hop: "origin → browser · ~200 bytes instead of 200 KB"
+            hf-h1: "HTTP/1.1 304 Not Modified"
+            hf-h2: "Cache-Control: public, max-age=300"
+            hf-h3: "ETag: \"a1b2c3\"    (no body)"
+            hf-brt2: "revalidated · fresh for 300 s"
+            hf-cdt2: "revalidated · Age: 0"
+            hf-ort3: "requests served: 2 · bytes sent: 200 KB"
+            hf-v: "a thousandfold saving on bytes, though you still pay the round trip"
+          fill:
+            hf-br: "#e3eedc"
+            hf-cdn: "#e3eedc"
+            hf-verd: "#e3eedc"
+            hf-v: "#2f6b3f"
+        - say: "Now the logo is replaced. The next conditional request carries the old ETag, the origin's is now `\"d4e5f6\"`, they do not match, and the full body comes back with a 200."
+          show: [ hf-msg ]
+          move:
+            hf-msg: [ 590, 0 ]
+          text:
+            hf-clock: "t = 700 s"
+            hf-phase: "request 4 — the resource has actually changed"
+            hf-msgt: "GET + If-None-Match"
+            hf-ort: "ETag \"d4e5f6\""
+            hf-h1: "If-None-Match: \"a1b2c3\"      ← the client's version"
+            hf-h2: "current ETag: \"d4e5f6\"       ← no match"
+            hf-h3: "HTTP/1.1 200 OK · 204800 bytes · ETag: \"d4e5f6\""
+            hf-brt3: "ETag \"d4e5f6\""
+            hf-ort3: "requests served: 3 · bytes sent: 400 KB"
+            hf-v: "the conditional request costs nothing extra when it fails — it is the same 200 you would have had"
+          fill:
+            hf-br: "#f6e05e"
+            hf-cdn: "#f6e05e"
+            hf-verd: "#e8ece2"
+            hf-v: "#23362e"
+        - say: "Which leaves the round trip as the remaining cost. For versioned assets, remove it entirely: put a content hash in the filename, set a year of `max-age` and add `immutable`, so the file is never checked again."
+          hide: [ hf-msg ]
+          text:
+            hf-clock: "t = ∞"
+            hf-phase: "the pattern for assets you control the URL of"
+            hf-h1: "GET /assets/logo.8f3a2c1.png"
+            hf-h2: "Cache-Control: public, max-age=31536000, immutable"
+            hf-h3: "a new build means a new filename, so there is nothing to invalidate"
+            hf-brt2: "fresh for a year · never revalidated"
+            hf-ort3: "requests served: 3 — and no more, ever"
+            hf-v: "fingerprint the URL and the cache problem disappears: new content is simply a different resource"
+          fill:
+            hf-br: "#e3eedc"
+            hf-cdn: "#e3eedc"
+            hf-verd: "#e3eedc"
+            hf-v: "#2f6b3f"
+  - anim:
+      id: anim-shared
+      title: 2 · Shared caches, and the one-word bug
+      svg: http-caching/anim-shared.svg
+      alt: Three users requesting one URL through a shared CDN cache, showing a private response leaking between users and the directives that prevent it
+      steps:
+        - say: "A shared cache sits in front of everybody. Its cache key is the method and the URL — it does not include the `Authorization` header, the cookie, or anything else about who is asking."
+          hl: [ hs-cdn ]
+          text:
+            hs-v: "a shared cache keys on the request line, not on who sent it"
+        - say: "Alice requests `/api/profile`. The CDN has nothing, so it goes to the origin, which returns Alice's own profile — correctly, because it read her `Authorization` header."
+          unhl: [ hs-cdn ]
+          hl: [ hs-u1 ]
+          text:
+            hs-u1t: "alice → GET /api/profile"
+            hs-h1: "GET /api/profile    Authorization: Bearer alice…"
+            hs-h2: "HTTP/1.1 200 OK    Cache-Control: max-age=60"
+            hs-h3: "{\"name\": \"Alice\", \"email\": \"alice@example.com\"}"
+            hs-ort5: "origin requests: 1"
+            hs-v: "the origin did exactly the right thing — it answered the caller it was given"
+        - say: "The CDN stores it. `max-age=60` without `private` means any cache may keep it, so the entry now sits under the key `GET /api/profile` with Alice's data inside."
+          unhl: [ hs-u1 ]
+          text:
+            hs-entt: "GET /api/profile → 200"
+            hs-entt2: "{\"name\": \"Alice\", …}  fresh 60 s"
+            hs-h1: "stored: key = GET /api/profile"
+            hs-h2: "no `private`, so a shared cache is permitted to store it"
+            hs-h3: "no `Vary`, so nothing about the request beyond the URL is part of the key"
+            hs-v: "two missing words, and a per-user response is now a shared one"
+          fill:
+            hs-ent: "#fbf3c4"
+        - say: "Bob requests the same URL. The key matches, the entry is fresh, and the CDN answers from cache — never contacting the origin, never seeing Bob's token."
+          hl: [ hs-u2 ]
+          text:
+            hs-u2t: "bob → GET /api/profile"
+            hs-h1: "GET /api/profile    Authorization: Bearer bob…"
+            hs-h2: "HTTP/1.1 200 OK (from CDN, Age: 12)"
+            hs-h3: "{\"name\": \"Alice\", \"email\": \"alice@example.com\"}   ← Alice's data"
+            hs-ort5: "origin requests: 1 — Bob's never arrived"
+            hs-v: "Bob is served Alice's profile, and no log anywhere records an error"
+          fill:
+            hs-ent: "#f9e3df"
+            hs-entt2: "#c53b3b"
+            hs-u2: "#f9e3df"
+            hs-verd: "#f9e3df"
+            hs-v: "#c53b3b"
+        - say: "The first fix is one word. `private` tells shared caches they may not store it, while the user's own browser still can — which is usually exactly what you want."
+          unhl: [ hs-u2 ]
+          text:
+            hs-u2t: "bob → GET /api/profile"
+            hs-entt: "— not stored —"
+            hs-entt2: "`private` forbids it"
+            hs-h1: "Cache-Control: private, max-age=60"
+            hs-h2: "browser cache: yes · CDN and any other shared cache: no"
+            hs-h3: "each user caches their own copy locally, and nobody shares anything"
+            hs-ort5: "origin requests: 2"
+            hs-v: "`private` is about who may store it, not about encryption or secrecy in transit"
+          fill:
+            hs-ent: "#eef1e8"
+            hs-entt2: "#5f6f66"
+            hs-u2: "#e8ece2"
+            hs-verd: "#e3eedc"
+            hs-v: "#2f6b3f"
+        - say: "The alternative is `Vary: Authorization`, which puts the header into the cache key. Correct, but every user now has their own entry, so a shared cache stops being shared."
+          text:
+            hs-key: "cache key: GET /api/profile + Authorization"
+            hs-entt: "3 entries: alice, bob, carol"
+            hs-entt2: "hit rate across users ≈ 0"
+            hs-h1: "Vary: Authorization"
+            hs-h2: "correct — but the key is now as unique as the user, so nothing is reused"
+            hs-h3: "`Vary: Cookie` is worse still: any cookie change makes a new entry"
+            hs-v: "Vary makes sharing safe by making it pointless — prefer `private` for per-user data"
+          fill:
+            hs-ent: "#fbf3c4"
+        - say: "Where the response genuinely is shared, `s-maxage` lets you address the two tiers separately — browsers revalidate every time, while the CDN serves the same copy for ten minutes."
+          unhl: [ hs-u2 ]
+          text:
+            hs-key: "cache key: GET /api/prices"
+            hs-entt: "GET /api/prices → 200"
+            hs-entt2: "shared by everyone, correctly"
+            hs-h1: "Cache-Control: public, max-age=0, s-maxage=600, stale-while-revalidate=60"
+            hs-h2: "browser: always revalidate · CDN: fresh for 600 s, overriding max-age"
+            hs-h3: "one origin request per ten minutes, however many users there are"
+            hs-ort5: "origin requests: 1 per 600 s"
+            hs-v: "`s-maxage` overrides `max-age` for shared caches, and is ignored by browsers"
+          fill:
+            hs-ent: "#e3eedc"
+            hs-verd: "#e3eedc"
+            hs-v: "#2f6b3f"
+        - say: "Two headers complete the picture. `Age` says how long the shared cache has held the copy, and `stale-while-revalidate` lets it serve that copy instantly while refreshing behind the scenes."
+          text:
+            hs-entt2: "Age: 480 · 120 s of freshness left"
+            hs-h1: "Age: 480                 ← remaining freshness = s-maxage − Age"
+            hs-h2: "stale-while-revalidate=60 ← serve stale now, refresh in the background"
+            hs-h3: "stale-if-error=86400      ← serve stale for a day if the origin is down"
+            hs-ort5: "origin requests: 1 per 600 s"
+            hs-foot: "`stale-if-error` turns the CDN into a free availability layer — see Stale-while-revalidate and Graceful degradation"
+            hs-v: "a correct Cache-Control line is the cheapest performance and availability work available"
+
+concepts:
+  - term: Freshness lifetime
+    short: How long a cache may reuse a response without asking anyone. While an entry is fresh, no request is made at all.
+    see: [ max-age, Age, Heuristic freshness ]
+    detail: |-
+      The first and only genuinely free phase. A cache compares the entry's age against its freshness lifetime; if the age is smaller the entry is fresh and is served immediately, with no network activity and no origin involvement.
+
+      The lifetime comes from the first of these that is present: `s-maxage` (shared caches only), `max-age`, `Expires` minus `Date`, or a heuristic the cache invents. The remaining freshness in a shared cache is `lifetime − Age`, which is why a CDN-cached response can expire in a browser almost immediately after arriving.
+
+      Choose it by how long a stale answer is *tolerable*, not by how often the resource changes. A price list that changes every few seconds can still carry `max-age=60` if a minute-old price is acceptable — and that single decision removes 98% of the origin traffic.
+
+      #### Typical lifetimes
+
+      | Resource | Cache-Control |
+      | --- | --- |
+      | Fingerprinted JS/CSS | `public, max-age=31536000, immutable` |
+      | Images on a stable URL | `public, max-age=86400` |
+      | HTML for an app shell | `no-cache` (revalidate every time) |
+      | Public API, slow-moving | `public, max-age=60, s-maxage=600` |
+      | Per-user API | `private, max-age=0, must-revalidate` |
+      | Anything with a token in it | `no-store` |
+
+      #### How it relates
+
+      - **max-age** is how it is normally set; **Age** is what has been used up.
+      - With neither, caches fall back to **heuristic freshness**, which you do not control.
+  - term: max-age
+    short: Seconds a response stays fresh, counted from when it was generated — not from when the client received it.
+    see: [ s-maxage, Age, Freshness lifetime ]
+    detail: |-
+      The main dial. `Cache-Control: max-age=300` means any cache may reuse this response for 300 seconds from the moment the origin produced it. The clock starts at the origin, so a response that spent 120 seconds in a CDN arrives at the browser with 180 seconds of life left.
+
+      Note the asymmetry between request and response. In a response it is permission; in a request — `Cache-Control: max-age=0` — it is a demand from the client that caches revalidate, which is what a browser reload sends.
+
+      `max-age=0` is not the same as `no-store`. It means the entry is immediately stale, so it is kept and revalidated on every use, which is usually what people mean when they reach for `no-cache`.
+
+      #### Equivalent spellings
+
+      | Intent | Header |
+      | --- | --- |
+      | Fresh for 5 minutes | `max-age=300` |
+      | Always check first | `no-cache` or `max-age=0, must-revalidate` |
+      | Never store at all | `no-store` |
+      | One year, never check | `max-age=31536000, immutable` |
+
+      #### How it relates
+
+      - **s-maxage** overrides it in shared caches only.
+      - **Age** is subtracted from it to get the remaining freshness.
+  - term: s-maxage
+    short: A max-age that applies only to shared caches. The way to let a CDN cache hard while browsers revalidate.
+    see: [ max-age, public and private, Age ]
+    detail: |-
+      Shared caches — CDNs, reverse proxies, corporate forward proxies — use `s-maxage` in preference to `max-age` when both are present. Private browser caches ignore it entirely.
+
+      That makes the pair a useful tool. `max-age=0, s-maxage=600` means every browser revalidates on every use, while the CDN answers for ten minutes without contacting the origin. Users always get a current answer, and the origin sees one request per ten minutes regardless of how many users there are.
+
+      It also makes the invalidation story practical. You can purge a CDN entry; you cannot purge a browser cache. Keeping long lifetimes at the shared tier and short ones at the private tier means every long-lived entry is one you can revoke.
+
+      #### The split
+
+      | Directive | Browser | CDN |
+      | --- | --- | --- |
+      | `max-age=300` | 300 s | 300 s |
+      | `max-age=0, s-maxage=600` | revalidate | 600 s |
+      | `private, max-age=300` | 300 s | must not store |
+      | `s-maxage=600` only | heuristic | 600 s |
+
+      #### How it relates
+
+      - It is **max-age** for the tier that **public and private** also distinguishes.
+      - The CDN reports elapsed time via **Age**.
+  - term: public and private
+    short: Who may store the response. `private` means the user's own cache only — never a CDN or proxy.
+    see: [ s-maxage, Vary, no-store ]
+    detail: |-
+      `private` is a storage rule, not a confidentiality guarantee. It tells shared caches they must not keep a copy, because the response is specific to one user; the browser may still cache it, which is usually what you want for a profile page or a dashboard.
+
+      `public` is rarely needed, because a response is cacheable by default when it has a freshness lifetime and no `private` or `no-store`. Its real use is to override the defaults — making an authenticated response cacheable by a shared cache, which you should do only deliberately and only when the body really is identical for every caller.
+
+      Getting this wrong is the single most damaging HTTP caching bug. A per-user response without `private` can be stored by a CDN under a key that does not include the user, and then served to everyone else.
+
+      #### Decision table
+
+      | Response | Directive |
+      | --- | --- |
+      | Same for everyone | `public, max-age=…` |
+      | Specific to one user | `private, max-age=…` |
+      | Contains a token or secret | `no-store` |
+      | Authenticated but genuinely shared | `public, s-maxage=…` — deliberately |
+
+      #### How it relates
+
+      - **Vary** is the alternative when the response varies by header rather than by user.
+      - For anything that must not be written to disk at all, use **no-store**.
+  - term: no-cache vs no-store
+    short: "`no-cache` means store it and revalidate before every use. `no-store` means do not keep it at all. The names are the wrong way round."
+    see: [ must-revalidate, max-age, public and private ]
+    detail: |-
+      The most reliably misunderstood pair in the specification. `no-cache` permits storage and requires revalidation before each reuse — so the body stays in the cache and a 304 keeps it cheap. `no-store` forbids writing the response anywhere, so every request is a full fetch.
+
+      Use `no-cache` for anything that changes unpredictably but is not secret: the HTML shell of a single-page app, a feed, an API response you want current. You get correctness with the bandwidth saving of 304s.
+
+      Use `no-store` only for genuinely sensitive bodies — a one-time token, a bank statement on a shared machine. It costs the full payload on every request, and people reach for it when they meant `no-cache`.
+
+      ```http
+      Cache-Control: no-cache
+      ETag: "v7"
+      → stored; every use sends If-None-Match; usually a 304
+
+      Cache-Control: no-store
+      → never written to memory or disk; every request is a full 200
+      ```
+
+      #### How it relates
+
+      - "`no-cache` is equivalent to **max-age**`=0` plus **must-revalidate**."
+      - Reach for **public and private** before reaching for `no-store`.
+  - term: must-revalidate
+    short: Forbids serving a stale response, even when the origin is unreachable. Turns a cache from a safety net into a strict proxy.
+    see: [ no-cache vs no-store, stale-while-revalidate, Freshness lifetime ]
+    detail: |-
+      Caches are normally permitted to serve a stale entry when they cannot reach the origin — a small, usually welcome act of resilience. `must-revalidate` removes that permission: once stale, the entry may not be served without a successful revalidation, and a failed one must produce a `504`.
+
+      Use it where a stale answer is actually harmful: account balances, stock levels, permission checks. Do not sprinkle it on everything, because you are deliberately choosing an error over slightly old data, and for most content that is the wrong trade.
+
+      `proxy-revalidate` is the same rule for shared caches only, leaving browsers free to serve stale. And `stale-if-error` is the opposite instruction — explicitly permitting stale responses during an outage.
+
+      #### Behaviour when the origin is down
+
+      | Directive | Stale entry |
+      | --- | --- |
+      | (default) | may be served |
+      | `must-revalidate` | must not be served → 504 |
+      | `stale-if-error=86400` | served for up to a day |
+      | `proxy-revalidate` | shared caches must not; browsers may |
+
+      #### How it relates
+
+      - It is the strict half of **no-cache vs no-store**.
+      - It is the direct opposite of **stale-while-revalidate** and `stale-if-error`.
+  - term: ETag
+    short: An opaque version identifier for a response body. The client sends it back to ask "has this changed?".
+    see: [ Conditional request, Last-Modified, Vary ]
+    detail: |-
+      A string the origin attaches to a response that identifies that exact version. It is opaque — clients compare it for equality and never interpret it — so anything stable works: a content hash, a row version, a build id.
+
+      **Strong** ETags (`"a1b2c3"`) promise byte-for-byte identity and are required for range requests and for `If-Match` on writes. **Weak** ETags (`W/"a1b2c3"`) promise only semantic equivalence, which is the honest choice when the body may be recompressed or reserialised in ways that do not change its meaning.
+
+      A hash of the body is the safe default. Deriving the ETag from a `last_modified` column is cheaper but loses the one real advantage: you can compute the hash and return 304 without rendering the full response.
+
+      ```csharp
+      var etag = $"\"{Convert.ToHexString(SHA256.HashData(body))[..16]}\"";
+      // weak, when compression or serialisation may differ:
+      var weak = $"W/{etag}";
+      ```
+
+      #### How it relates
+
+      - It is the token a **conditional request** carries.
+      - **Last-Modified** is the older, coarser alternative, and the two are often sent together.
+  - term: Conditional request
+    short: A request carrying `If-None-Match` or `If-Modified-Since`, inviting the origin to answer `304 Not Modified` instead of resending the body.
+    see: [ ETag, Last-Modified, Freshness lifetime ]
+    detail: |-
+      What a cache does when its entry is stale but still held. It replays the request with the validator attached; the origin compares it, and either returns `304` with headers only or a fresh `200` with the body.
+
+      A 304 must carry the headers that would have changed — `Cache-Control`, `ETag`, `Vary` — because they refresh the stored entry. A 304 with no `Cache-Control` leaves the cache reusing the previous one, which is a common source of lifetimes that mysteriously never change.
+
+      The saving is bandwidth, not latency: you still pay a full round trip. That is why fingerprinted URLs with `immutable` matter — they remove the round trip entirely, which is the part a fast network cannot fix.
+
+      ```http
+      GET /assets/logo.png HTTP/1.1
+      If-None-Match: "a1b2c3"
+
+      HTTP/1.1 304 Not Modified
+      ETag: "a1b2c3"
+      Cache-Control: public, max-age=300
+      ```
+
+      #### How it relates
+
+      - It carries an **ETag** or a **Last-Modified** date as its validator.
+      - A successful one restarts the **freshness lifetime**.
+  - term: Last-Modified
+    short: A timestamp validator, checked with `If-Modified-Since`. Weaker than an ETag, one-second resolution, and often correct anyway.
+    see: [ ETag, Conditional request, Heuristic freshness ]
+    detail: |-
+      The older validator. The origin sends `Last-Modified: Wed, 03 Dec 2026 10:15:00 GMT`; the cache later sends `If-Modified-Since` with that date, and the origin answers 304 if nothing has changed since.
+
+      Two weaknesses. Resolution is one second, so two changes within the same second are indistinguishable — a real risk for frequently edited resources. And it assumes a meaningful modification time, which a generated response often does not have.
+
+      Send both where you can: `ETag` is used in preference by every modern client, and `Last-Modified` additionally feeds heuristic freshness when no explicit lifetime is given. If only one is possible, send the ETag.
+
+      #### Validator comparison
+
+      | | ETag | Last-Modified |
+      | --- | --- | --- |
+      | Precision | exact | one second |
+      | Request header | `If-None-Match` | `If-Modified-Since` |
+      | Needs a timestamp | no | yes |
+      | Feeds heuristic freshness | no | yes |
+      | Client preference | first | fallback |
+
+      #### How it relates
+
+      - It is the fallback validator in a **conditional request**.
+      - It is the input to **heuristic freshness** when no lifetime is set.
+  - term: Vary
+    short: Names the request headers that are part of the cache key. Get it wrong in either direction and you serve the wrong body or cache nothing.
+    see: [ Cache key, public and private, s-maxage ]
+    detail: |-
+      When a response depends on a request header, that header must appear in `Vary` or a cache will serve one variant to a request that needed another. `Vary: Accept-Encoding` is almost always required, because a gzip body served to a client that did not ask for gzip is unreadable.
+
+      The cost is multiplicative. Every distinct value of every named header creates a separate entry, so `Vary: Accept-Language` across 40 locales means 40 copies and roughly a fortieth of the hit rate. `Vary: User-Agent` is effectively `Vary: *` — thousands of values, near-zero reuse.
+
+      `Vary: Cookie` is the common trap: any cookie change, including an analytics id, produces a new cache key. For per-user responses use `private` instead; it expresses the intent without destroying the shared cache.
+
+      #### Common values
+
+      | Header | Cost | Verdict |
+      | --- | --- | --- |
+      | `Accept-Encoding` | 2–3 variants | almost always correct |
+      | `Accept-Language` | one per locale | fine with few locales |
+      | `Authorization` | one per user | prefer `private` |
+      | `Cookie` | unbounded | almost always wrong |
+      | `User-Agent` | thousands | never |
+
+      #### How it relates
+
+      - It is the only standard way to extend the **cache key**.
+      - For per-user responses, **public and private** is the better tool.
+  - term: Cache key
+    short: What a cache looks an entry up by — method plus URI, plus whatever `Vary` adds. Nothing else, unless the CDN is configured otherwise.
+    see: [ Vary, Immutable and fingerprinting, Purging ]
+    detail: |-
+      By default the key is the request method and the full URI, including the query string. Nothing about the headers, the cookies or the caller is included unless `Vary` says so — which is why an authenticated response without `private` is dangerous.
+
+      Query-string handling is where CDNs diverge from the spec most. Fastly, Cloudflare and CloudFront all offer key normalisation: sorting parameters, ignoring tracking parameters such as `utm_source`, or including only an allow-list. Without it, `?utm_source=twitter` creates a separate entry for every campaign.
+
+      Treating the URL as the version identifier is the strongest pattern available. A content hash in the path makes "has this changed?" unaskable, because a change produces a different URL and therefore a different key.
+
+      #### What is in the key
+
+      | Component | In the key? |
+      | --- | --- |
+      | Method and URI | yes |
+      | Query string | yes, in full, unless normalised |
+      | Headers in `Vary` | yes |
+      | `Authorization`, cookies | **no**, unless in `Vary` |
+      | Request body | no (so `POST` is rarely cached) |
+
+      #### How it relates
+
+      - **Vary** is the only standard way to extend it.
+      - **Immutable and fingerprinting** makes the key carry the version.
+  - term: Age
+    short: Seconds since a shared cache fetched the response. Remaining freshness is the lifetime minus this.
+    see: [ s-maxage, Freshness lifetime, max-age ]
+    detail: |-
+      Added by shared caches and incremented as the response sits. A browser receiving `Cache-Control: max-age=300` with `Age: 280` has twenty seconds of freshness, not three hundred — the clock started at the origin.
+
+      It is also the best available debugging signal. `Age: 0` means the CDN just fetched from the origin, a large `Age` means a long-lived hit, and no `Age` header at all means no shared cache was involved. A `curl -I` against a CDN URL twice, watching `Age`, settles most "is this actually cached?" arguments.
+
+      Chained caches sum their ages, so a response through two tiers reports total elapsed time rather than time in the last one.
+
+      ```bash
+      curl -sI https://example.com/assets/app.css | grep -i '^age\|^cache-control\|^x-cache'
+      # Age: 482
+      # Cache-Control: public, max-age=31536000, immutable
+      # X-Cache: HIT
+      ```
+
+      #### How it relates
+
+      - It is subtracted from **max-age** or **s-maxage** to give remaining **freshness lifetime**.
+  - term: Heuristic freshness
+    short: What a cache invents when you send no lifetime at all — typically 10% of the time since Last-Modified.
+    see: [ Freshness lifetime, Last-Modified, no-cache vs no-store ]
+    detail: |-
+      A response with no `Cache-Control` and no `Expires` is not automatically uncacheable. RFC 9111 permits caches to guess, and the common heuristic is 10% of the elapsed time since `Last-Modified`, often capped at a day.
+
+      So a file last modified a year ago may be cached for over a month by a browser you cannot reach, purely because nobody set a header. This is the mechanism behind "I deployed a fix and some users still see the old version".
+
+      The rule is simple: every response should carry an explicit `Cache-Control`. If you do not want it cached, say so; if you do, say for how long. Leaving it out delegates the decision to each cache's guess.
+
+      #### What you get by omission
+
+      | Response | Likely behaviour |
+      | --- | --- |
+      | No headers, has `Last-Modified` | cached for ~10% of its age |
+      | No headers, no validators | usually not cached, but not guaranteed |
+      | `Expires` in the past | treated as immediately stale |
+      | `Expires: 0` | immediately stale |
+
+      #### How it relates
+
+      - It replaces an explicit **freshness lifetime** when you supply none.
+      - It is computed from **Last-Modified**, which is another reason to send one.
+  - term: Immutable and fingerprinting
+    short: Putting a content hash in the URL and declaring the response immutable, so it is never revalidated at all.
+    see: [ Cache key, max-age, Purging ]
+    detail: |-
+      The strongest pattern in HTTP caching, and the one every build tool implements. Name the file `app.8f3a2c1.js`, serve it with `max-age=31536000, immutable`, and the browser will never check it again for a year. A new build produces a different hash, a different URL and therefore a different cache entry — there is nothing to invalidate.
+
+      `immutable` closes the last gap. Without it, a browser reload sends a conditional request even for a far-future `max-age`, so users who reload pay a round trip per asset. With it, compliant browsers skip that revalidation entirely.
+
+      The pairing matters: the HTML that references the fingerprinted assets must *not* be cached hard, since it is what points at the new names. `no-cache` on the HTML and a year on everything it references is the standard arrangement.
+
+      #### The standard split
+
+      | File | Cache-Control |
+      | --- | --- |
+      | `index.html` | `no-cache` |
+      | `app.8f3a2c1.js` | `public, max-age=31536000, immutable` |
+      | `logo.4d2e8b0.svg` | `public, max-age=31536000, immutable` |
+      | `/api/*` | `private, no-cache` or short `max-age` |
+
+      #### How it relates
+
+      - It works by making the **cache key** carry the version.
+      - It removes the need for **purging**, because nothing is ever overwritten.
+  - term: stale-while-revalidate
+    short: Permission to serve a stale response immediately while fetching a fresh one in the background. Latency of a hit, freshness close to a miss.
+    see: [ must-revalidate, Freshness lifetime, Age ]
+    detail: |-
+      `Cache-Control: max-age=60, stale-while-revalidate=300` means fresh for 60 seconds, and for the next 300 the cache may answer instantly from the stale copy while refreshing asynchronously. No user waits for the origin.
+
+      It is the cheapest way to remove the latency cliff at expiry, and it also smooths load: without it, every client holding an entry revalidates at the same moment the lifetime ends.
+
+      Its sibling `stale-if-error=86400` permits serving stale content for a day when the origin returns 5xx or is unreachable, which turns a CDN into an availability layer for free. Both are widely supported by CDNs; browser support for `stale-while-revalidate` is good but not universal, so treat it as an optimisation at the shared tier.
+
+      #### Directive combinations
+
+      | Header | Behaviour |
+      | --- | --- |
+      | `max-age=60` | 60 s fresh, then a blocking revalidation |
+      | `max-age=60, stale-while-revalidate=300` | 60 s fresh, 300 s instant-but-stale |
+      | `max-age=60, stale-if-error=86400` | stale served for a day if the origin fails |
+      | `max-age=60, must-revalidate` | stale never served, even during an outage |
+
+      #### How it relates
+
+      - It is the opposite instruction to **must-revalidate**.
+      - It extends the usable life of an entry beyond its **freshness lifetime**.
+  - term: Purging
+    short: Removing an entry from a shared cache before it expires. Possible at the CDN, impossible in the browser.
+    see: [ Immutable and fingerprinting, s-maxage, Cache key ]
+    detail: |-
+      Every CDN offers purge by URL, by tag or by everything. Tag-based purging — Fastly's surrogate keys, Cloudflare's cache tags — is the useful one: attach `Surrogate-Key: product-42 category-shoes` to responses and later purge everything touching product 42 in one call.
+
+      The hard boundary is the browser. Once a response is in a user's cache with a long `max-age`, you cannot reach it. The only recovery is to change the URL, which is why long lifetimes belong on fingerprinted assets and short ones on everything else.
+
+      That asymmetry is the argument for `max-age=0, s-maxage=86400`: a day of hard caching at a tier you control, with no uncontrollable copies left anywhere.
+
+      ```bash
+      # Fastly: purge by surrogate key
+      curl -X POST -H "Fastly-Key: $KEY" \
+        https://api.fastly.com/service/$SID/purge/product-42
+
+      # Cloudflare: by URL
+      curl -X POST -H "Authorization: Bearer $TOKEN" \
+        "https://api.cloudflare.com/client/v4/zones/$ZONE/purge_cache" \
+        --json '{"files":["https://example.com/api/products/42"]}'
+      ```
+
+      #### How it relates
+
+      - **Immutable and fingerprinting** removes the need for it entirely.
+      - Keeping long lifetimes behind **s-maxage** keeps every long-lived copy purgeable.
+  - term: Expires and Pragma
+    short: The HTTP/1.0 predecessors. `Cache-Control` overrides both, and `Pragma` in a response does nothing at all.
+    see: [ max-age, Heuristic freshness, Freshness lifetime ]
+    detail: |-
+      `Expires: Wed, 03 Dec 2026 10:20:00 GMT` gives an absolute expiry date and is overridden by `max-age` whenever both are present. It is worse in two ways: it depends on the client's clock being correct, and a date in the past is the only way to express "already stale".
+
+      `Pragma: no-cache` is defined for *requests* only. The copy of it that appears in countless response-header snippets has no effect in any cache written this century, and it is still pasted into new code every day.
+
+      Send `Cache-Control` and nothing else. Add `Expires` only if you have evidence of an HTTP/1.0 proxy in your path, which in practice you do not.
+
+      #### Legacy headers
+
+      | Header | Status |
+      | --- | --- |
+      | `Cache-Control` | the only one that matters |
+      | `Expires` | overridden by `max-age`; clock-dependent |
+      | `Pragma: no-cache` (response) | no effect anywhere |
+      | `Pragma: no-cache` (request) | legacy equivalent of `Cache-Control: no-cache` |
+
+      #### How it relates
+
+      - **max-age** supersedes it, and wins when both are sent.
+      - Omitting both hands the decision to **heuristic freshness**.
+
+commands:
+  heading: Essential headers & code patterns
+  tocLabel: Patterns
+  note: set Cache-Control on every response. omitting it does not mean "do not cache" — it means "you decide".
+  groups:
+    - group: The headers you actually need
+      items:
+        - code: |-
+            # fingerprinted asset — never checked again
+            Cache-Control: public, max-age=31536000, immutable
+
+            # HTML shell — always checked, but a 304 keeps it cheap
+            Cache-Control: no-cache
+            ETag: "build-8f3a2c1"
+
+            # public API, hard at the CDN and soft in the browser
+            Cache-Control: public, max-age=0, s-maxage=600, stale-while-revalidate=60
+            Vary: Accept-Encoding
+
+            # per-user response — browser may cache, CDN must not
+            Cache-Control: private, max-age=60
+
+            # genuinely sensitive — never written to disk
+            Cache-Control: no-store
+          what: Five lines that cover nearly every route in a typical application. Pick one per route and move on.
+        - code: |-
+            # what each piece does
+            max-age=300              # fresh 300 s, every cache
+            s-maxage=600             # fresh 600 s, SHARED caches only (overrides max-age)
+            public                   # a shared cache may store it
+            private                  # only the user's own cache may
+            no-cache                 # store it, but revalidate before EVERY use
+            no-store                 # do not write it anywhere
+            must-revalidate          # never serve stale, even if the origin is down
+            immutable                # do not revalidate even on reload
+            stale-while-revalidate=60  # serve stale instantly, refresh in the background
+            stale-if-error=86400     # serve stale for a day if the origin is failing
+          what: The whole vocabulary. `no-cache` and `no-store` are the two that are routinely swapped.
+    - group: Serving conditional requests
+      items:
+        - lang: csharp
+          code: |-
+            app.MapGet("/api/products/{id:int}", async (int id, HttpContext ctx, Db db) =>
+            {
+                var product = await db.Products.FindAsync(id);
+                if (product is null) return Results.NotFound();
+
+                var etag = $"\"{product.RowVersion}\"";
+
+                // the client already has this version: 304, no body rendered
+                if (ctx.Request.Headers.IfNoneMatch == etag)
+                    return Results.StatusCode(StatusCodes.Status304NotModified);
+
+                ctx.Response.Headers.ETag = etag;
+                ctx.Response.Headers.CacheControl = "public, max-age=60, s-maxage=600";
+                ctx.Response.Headers.Vary = "Accept-Encoding";
+                return Results.Ok(product);
+            });
+          what: Check `If-None-Match` before serialising. Computing the ETag from a row version lets you answer 304 without rendering anything.
+        - lang: python
+          code: |-
+            from fastapi import FastAPI, Request, Response
+
+            @app.get("/api/products/{pid}")
+            async def product(pid: int, request: Request, response: Response):
+                p = await db.get_product(pid)
+                etag = f'"{p.row_version}"'
+
+                if request.headers.get("if-none-match") == etag:
+                    return Response(status_code=304, headers={
+                        "ETag": etag,
+                        "Cache-Control": "public, max-age=60, s-maxage=600",
+                    })
+
+                response.headers["ETag"] = etag
+                response.headers["Cache-Control"] = "public, max-age=60, s-maxage=600"
+                response.headers["Vary"] = "Accept-Encoding"
+                return p
+          what: A 304 must repeat `Cache-Control` and `ETag`. Omitting them leaves the cache reusing whatever it stored last time.
+        - lang: csharp
+          code: |-
+            // conditional WRITES: the same validators, used for optimistic concurrency
+            app.MapPut("/api/products/{id:int}", async (int id, HttpContext ctx, …) =>
+            {
+                var current = $"\"{product.RowVersion}\"";
+
+                // 428 if the client did not even try to be careful
+                if (!ctx.Request.Headers.TryGetValue("If-Match", out var sent))
+                    return Results.StatusCode(StatusCodes.Status428PreconditionRequired);
+
+                // 412 if someone else wrote first
+                if (sent != current)
+                    return Results.StatusCode(StatusCodes.Status412PreconditionFailed);
+
+                …
+            });
+          what: "`If-Match` turns the ETag into optimistic locking over HTTP — the same header solving a different problem, and far too rarely used."
+    - group: Configuring the edge
+      items:
+        - code: |-
+            # nginx: fingerprinted assets vs HTML
+            location ~* \.[0-9a-f]{8}\.(js|css|png|svg|woff2)$ {
+                add_header Cache-Control "public, max-age=31536000, immutable";
+            }
+            location = /index.html {
+                add_header Cache-Control "no-cache";
+            }
+
+            # a shared cache in nginx itself
+            proxy_cache_path /var/cache/nginx keys_zone=api:100m max_size=10g;
+            location /api/ {
+                proxy_cache api;
+                proxy_cache_key "$scheme$request_method$host$uri$is_args$args";
+                proxy_cache_use_stale updating error timeout;   # stale-while-revalidate
+                proxy_cache_lock on;                            # collapse concurrent misses
+                add_header X-Cache-Status $upstream_cache_status;
+            }
+          what: "`proxy_cache_lock` is request coalescing at the edge: concurrent misses for one key become one origin request. Turn it on."
+        - code: |-
+            # proving what is actually happening — twice, and compare
+            curl -sI https://example.com/assets/app.css \
+              | grep -iE '^(age|cache-control|etag|vary|x-cache)'
+
+            # does revalidation work?
+            curl -sI -H 'If-None-Match: "a1b2c3"' https://example.com/assets/app.css | head -1
+            # HTTP/2 304
+
+            # what does the CDN think the key is?
+            curl -sI 'https://example.com/p?id=1&utm_source=x' | grep -i age
+            curl -sI 'https://example.com/p?utm_source=y&id=1' | grep -i age
+            # two Age: 0 responses means the query string is not normalised
+          what: Two `curl -I` calls settle most caching arguments. `Age` rising on the second is proof of a shared-cache hit.
+    - group: Client-side
+      items:
+        - lang: csharp
+          code: |-
+            // HttpClient does NOT cache by default — SocketsHttpHandler has no cache.
+            // On .NET you either use a caching handler or do it yourself:
+            var handler = new SocketsHttpHandler { /* no HTTP cache */ };
+
+            // minimal conditional-GET client
+            if (_etags.TryGetValue(url, out var etag))
+                req.Headers.IfNoneMatch.Add(new EntityTagHeaderValue(etag));
+
+            var res = await _http.SendAsync(req);
+            if (res.StatusCode == HttpStatusCode.NotModified)
+                return _bodies[url];                       // reuse what we have
+
+            _etags[url] = res.Headers.ETag!.Tag;
+            return _bodies[url] = await res.Content.ReadAsStringAsync();
+          what: The usual surprise — server-to-server calls get no HTTP caching unless you add it, however correct the response headers are.
+        - lang: javascript
+          code: |-
+            // the browser's fetch cache modes, which override the response headers
+            fetch(url);                              // "default" — normal HTTP caching
+            fetch(url, { cache: "no-store" });       // bypass, store nothing
+            fetch(url, { cache: "reload" });         // ignore the cache, update it
+            fetch(url, { cache: "no-cache" });       // always revalidate
+            fetch(url, { cache: "force-cache" });    // use stale rather than revalidate
+            fetch(url, { cache: "only-if-cached" }); // fail if not cached (same-origin)
+          what: Useful when you need to force a refresh on one call without changing a header that affects every other client.
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - Already implemented in every browser, proxy and CDN — the only work is setting headers correctly.
+      - A fresh hit costs nothing at all: no request, no latency, no origin load.
+      - A 304 cuts bandwidth by two or three orders of magnitude while keeping the answer current.
+      - Caching happens at every hop, so one header relieves browsers, proxies and the CDN together.
+      - "`stale-if-error` gives free availability — the CDN keeps serving while the origin is down."
+      - Fingerprinted URLs with `immutable` eliminate revalidation entirely, with nothing to invalidate.
+  bad:
+    heading: Cons
+    items:
+      - Browser caches cannot be purged. A long `max-age` on the wrong URL is unrecoverable.
+      - "`no-cache` and `no-store` mean the opposite of what their names suggest, and are routinely swapped."
+      - A per-user response missing `private` can be served to the wrong user by any shared cache.
+      - "`Vary` multiplies entries, so a careless value reduces the hit rate to roughly zero."
+      - Query strings are part of the key by default, so tracking parameters fragment the cache.
+      - Omitting `Cache-Control` does not disable caching; it delegates the decision to heuristics.
+
+useCases:
+  - title: Static assets from a build pipeline
+    body: Webpack, Vite and friends emit `app.8f3a2c1.js`. Serve those with a year of `max-age` plus `immutable` and the HTML that references them with `no-cache`. Returning users fetch only the HTML and whichever chunks actually changed, and no invalidation step exists at all.
+  - title: A public read API behind a CDN
+    body: "`max-age=0, s-maxage=600, stale-while-revalidate=60` on a product catalogue means browsers always revalidate while the CDN absorbs everything, serving a stale copy instantly during a refresh. The origin sees one request per route per ten minutes regardless of traffic."
+  - title: Per-user dashboards
+    body: "`private, max-age=30` lets a user's own browser avoid re-fetching on every navigation while guaranteeing no shared cache stores it. Pair with an `ETag` so the 30-second revalidation is usually a 304 rather than a full render."
+  - title: Surviving an origin outage
+    body: "`stale-if-error=86400` tells the CDN to keep serving the last good response for a day if the origin returns 5xx. Read traffic continues uninterrupted during a database failure, and a one-line header does what a custom fallback would have taken a sprint to build."
+  - title: Polling APIs that rarely change
+    body: A client polls a status endpoint every ten seconds. With an `ETag`, nearly every poll is a 304 of a few hundred bytes instead of a full JSON body — the same freshness at a fraction of the bandwidth, and with no change to the client.
+
+when:
+  note: long max-age only on URLs you can change. everything else goes behind s-maxage, which you can purge.
+  good:
+    heading: Cache it when…
+    items:
+      - The response is identical for many callers, or at least for many requests from one caller.
+      - A slightly stale answer is acceptable for a bounded period you can name.
+      - The URL identifies the version — a content hash, a build id, a dated path.
+      - The body is large relative to the headers, so a 304 is a real saving.
+      - Read traffic dominates and the origin is the bottleneck.
+      - You want outage resilience for reads and can accept stale data during one.
+  bad:
+    heading: Do not cache it when…
+    items:
+      - The body contains credentials, tokens or payment details. Use **`no-store`**.
+      - It is specific to one user and could reach a shared cache. Use **`private`**.
+      - It is a `POST`, `PUT` or `DELETE`. Caching those needs **explicit invalidation**, not headers.
+      - Correctness requires the current value every time. Use **`no-cache`** with an `ETag`.
+      - The content varies on something you cannot express in `Vary`. Use **a distinct URL per variant**.
+      - You need server-side invalidation on demand. Use **`s-maxage` plus purging** — browsers cannot be reached.
+
+gotchas:
+  items:
+    - mistake: Using `no-cache` to mean "do not cache"
+      why: "`no-cache` stores the response and revalidates before each use. The directive that prevents storage is `no-store`. The names were a mistake in 1997 and are now permanent."
+      fix: "`no-store` for secrets, `no-cache` for \"always check\". If you want it cached but always verified, `no-cache` with an `ETag` is exactly right."
+    - mistake: A per-user response without `private`
+      why: A shared cache keys on method and URL. Without `private` or a `Vary` covering the identity header, the first user's response is stored and served to everyone else — and nothing logs an error.
+      fix: "`private` on every authenticated response, as a default in middleware rather than per route. Audit for `Cache-Control` headers that omit it on any path that reads a token."
+    - mistake: Long `max-age` on a URL you cannot change
+      why: Browser caches cannot be purged. `max-age=31536000` on `/app.js` means returning users keep the old file for a year, and the only remedy is to change the URL — which is the thing you failed to do.
+      fix: long lifetimes only on fingerprinted URLs. Everything else gets `max-age=0, s-maxage=…`, so the long-lived copy lives somewhere you can purge.
+    - mistake: "`Vary: Cookie` or `Vary: User-Agent`"
+      why: Every distinct header value creates a separate entry. Cookies change constantly and user agents number in the thousands, so the cache fills with single-use entries and the hit rate collapses while the bill does not.
+      fix: use `private` for per-user responses. Keep `Vary` to `Accept-Encoding` and, where genuinely needed, `Accept-Language`.
+    - mistake: "Forgetting `Vary: Accept-Encoding`"
+      why: A cache may store the gzip-compressed body and serve it to a client that did not advertise gzip, which receives bytes it cannot decode. It usually works, because most clients accept gzip — until one does not.
+      fix: "send `Vary: Accept-Encoding` on any response that may be compressed. Most servers add it automatically; verify rather than assume."
+    - mistake: Returning 304 without the headers
+      why: A 304 refreshes the stored entry's metadata. Omitting `Cache-Control` and `ETag` leaves the cache reusing the previous values, so a lifetime you changed on the origin never takes effect for anyone holding a copy.
+      fix: send `Cache-Control`, `ETag` and `Vary` on every 304. Most frameworks do this if you use their built-in conditional-request helper rather than hand-rolling the check.
+    - mistake: Tracking parameters fragmenting the cache
+      why: The query string is part of the key, so `?utm_source=twitter` and `?utm_source=email` are different resources. A campaign can take the hit rate on a popular page to near zero overnight.
+      fix: configure query-string normalisation at the CDN — an allow-list of parameters that actually affect the response, with everything else stripped from the key.
+    - mistake: Assuming server-to-server HTTP clients cache
+      why: Browsers implement the whole protocol; `HttpClient`, `requests` and most SDKs implement none of it. Perfect response headers change nothing for an internal service calling another one.
+      fix: add a caching handler, or store the ETag and send `If-None-Match` yourself. Measure first — many teams set headers for months without a single client honouring them.
+
+alternatives:
+  columns: [ Approach, Where it lives, Invalidation, "Works for", "Key difference vs HTTP caching" ]
+  rows:
+    - self: true
+      cells:
+        - "**HTTP caching**"
+        - browser, proxy, CDN
+        - expiry; purge at the CDN only
+        - "`GET` responses"
+        - "—"
+    - cells:
+        - "**Application cache (cache-aside)**"
+        - your process or Redis
+        - explicit, on write
+        - any value
+        - You control eviction precisely, and pay for the infrastructure
+    - cells:
+        - "**CDN with origin rules**"
+        - the edge
+        - purge by URL or tag
+        - any response
+        - Configured at the edge rather than by the origin's headers
+    - cells:
+        - "**Service worker**"
+        - the browser
+        - your code decides
+        - any request
+        - Full programmatic control, including offline; needs JavaScript and a registration
+    - cells:
+        - "**ETag without caching**"
+        - nowhere
+        - n/a
+        - polling clients
+        - Saves bandwidth only; every request still reaches the origin
+    - cells:
+        - "**Push or websocket invalidation**"
+        - the client
+        - server-initiated
+        - live data
+        - The server tells clients when to refetch, rather than clients guessing
+    - cells:
+        - "**Database query cache**"
+        - the database
+        - automatic on write
+        - repeated queries
+        - Solves a different bottleneck; the request still crosses the network
+  notes:
+    - "**Pick HTTP caching first** for any `GET`. It is free, it works at every hop, and nothing else has that reach."
+    - "**Pick an application cache** when the expensive thing is computing the value rather than transferring it."
+    - "**Pick CDN rules** when you cannot change the origin's headers, or need key normalisation and tag-based purging."
+    - "**Pick a service worker** for offline support or a caching policy too complex to express in headers."
+    - "**Pick ETags alone** for polling clients where freshness is required but the body rarely changes."
+
+resources:
+  - url: https://www.rfc-editor.org/rfc/rfc9111.html
+    title: RFC 9111 — HTTP Caching
+    why: the current specification, and considerably more readable than its reputation. Sections 4 and 5 cover everything on this page.
+  - url: https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching
+    title: MDN — HTTP caching
+    why: the practical reference, with a directive-by-directive table and the recipes for common resource types.
+  - url: https://csswizardry.com/2019/03/cache-control-for-civilians/
+    title: Cache-Control for Civilians
+    why: the clearest explanation of which directives you actually need, with the combinations that make sense and the ones that do not.
+  - url: https://web.dev/articles/stale-while-revalidate
+    title: "web.dev — stale-while-revalidate"
+    why: what the directive does, where it is supported, and how it interacts with the rest of `Cache-Control`.
+  - url: https://developers.cloudflare.com/cache/concepts/cache-control/
+    title: Cloudflare — Cache-Control directives
+    why: how a real CDN interprets each directive, including the places it deviates from the specification.
+  - url: https://redbot.org/
+    title: REDbot
+    why: paste a URL and it reports exactly how caches will treat the response, including the mistakes on this page.

@@ -1,0 +1,855 @@
+title: Consistent hashing
+slug: consistent-hashing
+tagline: Plain modulo hashing is fine until the day you add a node. Then it is an outage.
+asof: Dec 2026 · Karger et al. 1997; vnodes, rendezvous, jump hash and bounded loads
+description: "Consistent hashing cheatsheet: the hash ring, the clockwise ownership rule, why only K/N keys move when a node joins or leaves, virtual nodes, rendezvous and jump hashing, and bounded loads."
+aliases:
+  - Consistent hashing
+  - consistent hash
+  - hash ring
+  - ring hash
+  - virtual nodes
+  - vnodes
+  - rendezvous hashing
+  - highest random weight
+  - jump consistent hash
+  - bounded loads
+  - Maglev hashing
+keywords:
+  - consistent hashing
+  - hash ring
+  - virtual nodes
+  - partitioning
+  - sharding
+  - rebalancing
+  - load balancing
+  - distributed cache
+  - rendezvous hashing
+  - data placement
+related: [ hot-partitions, caching-strategies, load-balancing, redis, wide-column-database ]
+category: "Data & databases"
+
+overview:
+  - "Any system that spreads data over several machines needs an answer to one question: given a key, which machine holds it? The obvious answer is `hash(key) % N`. It distributes keys beautifully and it is one line of code. It also has a property that only shows up the first time you resize the cluster — changing `N` changes the divisor, so almost every key suddenly belongs somewhere else."
+  - "At four nodes going to five, roughly 80% of keys get a new owner at once. For a cache that means an 80% miss rate and every one of those misses landing on the database in the same second. For a datastore it means moving 80% of the data across the network before the cluster is usable again. The scheme is correct and completely impractical."
+  - "**Consistent hashing** fixes the resize, not the distribution. Hash the keys *and the node names* into the same circular space, and let each key belong to the first node clockwise from it. Now a node owns an arc rather than a residue class, so adding or removing one disturbs only the keys in that arc — about `K/N` of them. Everyone else keeps the owner they had. It is the placement rule behind Amazon Dynamo, Cassandra, Riak, memcached client libraries, CDN cache tiers and the `ring_hash` load balancers in Envoy and nginx."
+footnote: "Consistent hashing solves *rebalancing*, not *skew*. Keys still land wherever their hash puts them, so one extremely popular key is still one point on the ring and still one node's problem. That is a different page — see Hot partitions."
+
+architecture:
+  svg: consistent-hashing/architecture.svg
+  alt: A hash ring with four nodes placed by hashing their names, four keys placed by hashing theirs, and each key owned by the first node clockwise from it
+  caption: Hash the nodes into the same space as the keys, and ownership becomes a property of the ring rather than of the node count.
+
+howItWorks:
+  - md: The first animation is the mechanism and the property that makes it worth the trouble. The second is the part every implementation gets wrong first — one token per node does not give you an even split.
+  - note: it is a ring so that the last node has a successor. that is the only reason.
+  - anim:
+      id: anim-ring
+      title: 1 · One node leaves, and almost nothing moves
+      svg: consistent-hashing/anim-ring.svg
+      alt: The hash ring cut open into a line, keys walking right to the first node token, one node failing and only its keys moving, compared with modulo hashing
+      steps:
+        - say: "Start with the ring cut open and laid flat, which is easier to read and exactly the same thing. The space is every 32-bit value, and the right-hand end joins back to the left."
+          hl: [ cr-bar ]
+          text:
+            cr-v: "four cache nodes, one hash space, no central directory of who owns what"
+        - say: "The nodes are placed by hashing their own names — `hash(\"cache-a\")`, `hash(\"cache-b\")` and so on. Nobody assigns these positions; they fall out of the names, which means every client computes the same ring without talking to anyone."
+          unhl: [ cr-bar ]
+          hl: [ cr-na, cr-nb, cr-nc, cr-nd ]
+          text:
+            cr-phase: "node positions come from hashing the node names, so every client derives the same ring independently"
+            cr-v: "the ring is a pure function of the membership list"
+        - say: "Now five keys, hashed with the same function into the same space. Nothing has decided where they live yet — they are just points."
+          unhl: [ cr-na, cr-nb, cr-nc, cr-nd ]
+          show: [ cr-k1, cr-k2, cr-k3, cr-k4, cr-k5 ]
+          text:
+            cr-phase: "keys hashed into the same space with the same function"
+            cr-v: "keys and nodes live in one space — that is the entire idea"
+        - say: "The ownership rule is one sentence: walk clockwise from the key and the first node token you meet owns it. `user:42` lands just before A, `cart:7` before B, `order:88` and `sess:91` before C."
+          move:
+            cr-k1: [ 6, 112 ]
+            cr-k2: [ 82, 112 ]
+            cr-k3: [ 80, 112 ]
+            cr-k4: [ 96, 112 ]
+          hl: [ cr-na, cr-nb, cr-nc ]
+          text:
+            cr-phase: "a key belongs to the first node clockwise from it"
+            cr-v: "lookup is a binary search over the sorted token list — no lookup table, no coordinator"
+        - say: "`img:3` hashes past the last token, so it has no node to its right. It wraps round to the first one. This is the only reason the space is a circle instead of a line."
+          unhl: [ cr-na, cr-nb, cr-nc ]
+          show: [ cr-wrap, cr-wrapt ]
+          move:
+            cr-k5: [ -502, 112 ]
+          text:
+            cr-v: "the wrap is what makes the last node's arc finite"
+        - say: "Node C dies. Its arc has no owner, so the keys in it — and only those — move clockwise to the next token, D. `user:42`, `cart:7` and `img:3` do not move at all, because nothing about their arcs changed."
+          hide: [ cr-wrap, cr-wrapt ]
+          hl: [ cr-nc ]
+          move:
+            cr-k3: [ 230, 112 ]
+            cr-k4: [ 246, 112 ]
+          fill:
+            cr-nc: "#c53b3b"
+            cr-nct: "#c53b3b"
+          text:
+            cr-nct: "C ✕"
+            cr-phase: "node C fails · only the keys inside C's arc are affected"
+            cr-v: "2 of 5 keys moved here; at 100 nodes it would be about 1% of them"
+        - say: "That is the property, and it is worth stating as arithmetic. With `K` keys over `N` nodes, losing one node remaps about `K/N` keys. At a hundred nodes, losing one invalidates 1% of the cache rather than all of it."
+          unhl: [ cr-nc ]
+          show: [ cr-mod, cr-modt, cr-modt2 ]
+          text:
+            cr-modt: "consistent hashing: ~K/N keys remapped  ·  4 → 3 nodes moves ~25%  ·  100 → 99 nodes moves ~1%"
+            cr-modt2: "hash(key) % N: ~K(1 − 1/N) keys remapped  ·  4 → 3 nodes moves ~75%  ·  100 → 99 nodes moves ~99%"
+            cr-v: "same distribution, utterly different behaviour when membership changes"
+        - say: "Adding a node is the mirror image. Bring up E between B and C, and it takes a slice out of its successor's arc — `order:88` moves to E — while every other key keeps the owner it had."
+          show: [ cr-ne, cr-net ]
+          hl: [ cr-ne ]
+          move:
+            cr-k3: [ 34, 112 ]
+            cr-k4: [ 204, 112 ]
+          fill:
+            cr-nc: "#a9b5a6"
+          text:
+            cr-nct: "C (gone)"
+            cr-phase: "node E joins · it steals one arc from one successor, and disturbs nobody else"
+            cr-v: "scale out without a cache flush and without a cluster-wide data shuffle"
+  - anim:
+      id: anim-vnodes
+      title: 2 · Why one token per node is not enough
+      svg: consistent-hashing/anim-vnodes.svg
+      alt: Four nodes with one token each carrying very unequal shares of the ring, then with 150 virtual nodes each carrying nearly equal shares
+      steps:
+        - say: "Four node names hashed onto the ring. The arcs between the tokens are whatever the hash function produced — and a hash function has no reason to produce four equal arcs."
+          show: [ cv-fa, cv-fb, cv-fc, cv-fd ]
+          move:
+            cv-fa: [ 0, 94 ]
+            cv-fb: [ 0, 26 ]
+            cv-fc: [ 0, 79 ]
+            cv-fd: [ 0, 41 ]
+          text:
+            cv-ta: "11%"
+            cv-tb: "39%"
+            cv-tc: "17%"
+            cv-td: "33%"
+            cv-v: "B is doing three and a half times A's work, and nothing is broken"
+          fill:
+            cv-ta: "#c53b3b"
+            cv-tb: "#c53b3b"
+            cv-tc: "#c53b3b"
+            cv-td: "#c53b3b"
+        - say: "This is not bad luck. Cutting a circle at N random points gives arcs that follow an exponential distribution, so the longest arc is typically several times the shortest, and the ratio does not improve as N grows."
+          text:
+            cv-phase: "N random cut points → exponentially distributed arc lengths, not equal ones"
+            cv-v: "the busiest node tends towards about ln(N) times the mean — a real imbalance, at every N"
+        - say: "The fix is to stop giving each node one position. Hash each node's name many times with a counter — `cache-a#0`, `cache-a#1`, up to `cache-a#149` — and place a token for every one of them."
+          text:
+            cv-tokens: "150 tokens per node · 600 tokens on the ring"
+            cv-phase: "virtual nodes: one physical node, many positions"
+            cv-v: "each node now owns 150 small arcs scattered round the ring instead of one large one"
+        - say: "Averaging 150 random arcs instead of trusting one is the whole benefit. The spread falls roughly as 1 over the square root of the number of tokens, so the shares converge."
+          move:
+            cv-fa: [ 0, 62 ]
+            cv-fb: [ 0, 58 ]
+            cv-fc: [ 0, 60 ]
+            cv-fd: [ 0, 60 ]
+          text:
+            cv-ta: "24%"
+            cv-tb: "26%"
+            cv-tc: "25%"
+            cv-td: "25%"
+            cv-v: "150 vnodes per node brings the spread to a few per cent — the usual production setting"
+          fill:
+            cv-ta: "#2f6b3f"
+            cv-tb: "#2f6b3f"
+            cv-tc: "#2f6b3f"
+            cv-td: "#2f6b3f"
+        - say: "It also lets you weight nodes. A machine with twice the RAM gets twice the tokens and takes twice the share — no special case in the lookup, just a different count."
+          text:
+            cv-phase: "token count is the weight: 300 tokens for a node twice the size"
+            cv-v: "heterogeneous hardware becomes a number in the config rather than a code path"
+        - say: "The price is real but small. The ring now holds `vnodes × nodes` entries, so lookups binary-search a longer sorted array and every client caches it. A hundred nodes at 150 tokens is 15,000 entries — kilobytes, and a handful of comparisons."
+          text:
+            cv-tokens: "cost: vnodes × nodes entries, replicated to every client"
+            cv-phase: "100 nodes × 150 tokens = 15,000 ring entries ≈ 14 binary-search steps"
+            cv-v: "more memory and a longer search, in exchange for an even split"
+        - say: "Virtual nodes fix departures too. With one token each, everything C held would land on D alone — doubling one node at the worst possible moment. With 150 scattered tokens, C's load is divided among all the survivors."
+          hl: [ cv-nc ]
+          move:
+            cv-fa: [ 0, 41 ]
+            cv-fb: [ 0, 38 ]
+            cv-fc: [ 0, 120 ]
+            cv-fd: [ 0, 41 ]
+          text:
+            cv-nc: "node C ✕"
+            cv-phase: "node C leaves · its 150 arcs each have a different successor"
+            cv-ta: "33%"
+            cv-tb: "34%"
+            cv-tc: "—"
+            cv-td: "33%"
+            cv-v: "C's share is spread over every survivor instead of dumped on its single successor"
+          fill:
+            cv-fc: "#eef1e8"
+        - say: "What vnodes do not fix: one hot key is one point on the ring, and splitting a node into 150 positions does not split a point. For that you need caching, coalescing or write sharding."
+          unhl: [ cv-nc ]
+          text:
+            cv-phase: "a single hot key is still one point — vnodes cannot divide it"
+            cv-v: "even placement is not even traffic — see Hot partitions"
+          fill:
+            cv-v: "#c53b3b"
+            cv-verd: "#f9e3df"
+
+concepts:
+  - term: Hash ring
+    short: The circular key space, usually 0 to 2³²−1, into which both keys and node identifiers are hashed.
+    see: [ Token, Clockwise successor, Modulo hashing ]
+    detail: |-
+      The ring is a conceptual circle over the output range of a hash function, with the maximum value adjacent to zero. Nothing is stored in it. It exists so that "which node owns this key?" can be answered by arithmetic on two hashes instead of by a lookup table that has to be kept in sync.
+
+      In practice the ring is a sorted array of `(tokenHash, nodeId)` pairs held in memory by every client. A lookup is a binary search for the first entry greater than the key's hash, wrapping to index 0 if there is none. That is O(log T) in the number of tokens, with no network call.
+
+      The crucial consequence is that the ring is a *pure function of the membership list*. Two clients that agree on which nodes exist derive an identical ring without coordinating, which is why consistent hashing works in a client-side library with no server component at all.
+
+      #### Typical ring parameters
+
+      | Setting | Typical value |
+      | --- | --- |
+      | Hash space | 32-bit (2³²) or 64-bit |
+      | Hash function | MurmurHash3, xxHash, or MD5 truncated |
+      | Tokens per node | 100–256 |
+      | Ring entries at 100 nodes | 10,000–25,600 |
+      | Lookup cost | binary search, ~14 comparisons |
+
+      #### How it relates
+
+      - A **token** is one position on the ring; a node owns the arc ending at each of its tokens.
+      - **Modulo hashing** answers the same question without a ring, and pays for it on every resize.
+  - term: Token
+    short: One position on the ring, produced by hashing a node identifier. A node owns the arc that ends at each of its tokens.
+    see: [ Hash ring, Virtual nodes, Clockwise successor ]
+    detail: |-
+      A token is just a number: `hash("cache-a#7")`. The node that published it owns everything from the previous token (exclusive) up to its own (inclusive). Because tokens come from hashing a name, nobody has to allocate them, and a node that restarts with the same name reclaims exactly the same arcs.
+
+      Two schemes exist for choosing them. **Random tokens** derive them from the name and a counter, which needs no coordination but gives uneven arcs unless there are many per node. **Assigned tokens** place them deliberately at even intervals — Cassandra's `initial_token`, or its `allocate_tokens_for_keyspace` algorithm — which gives a near-perfect split at the cost of a coordinator deciding the layout.
+
+      The number of tokens per node is the single most important tuning knob on this page. Too few and the split is lumpy; too many and every client carries a bigger ring and every membership change is a bigger recomputation.
+
+      #### Tokens per node, by system
+
+      | System | Default |
+      | --- | --- |
+      | Cassandra (modern, `allocate_tokens`) | 16 |
+      | Cassandra (older, random) | 256 |
+      | Riak | 64 partitions, fixed |
+      | Envoy `ring_hash` | 1,024 minimum ring size |
+      | Typical memcached client | 160 |
+
+      #### How it relates
+
+      - Many tokens per node is exactly what **virtual nodes** means.
+      - The **clockwise successor** rule is what turns a token into an ownership claim.
+  - term: Clockwise successor
+    short: The ownership rule — a key belongs to the first node token encountered walking clockwise from the key's hash.
+    see: [ Hash ring, Token, Replication factor ]
+    detail: |-
+      One sentence defines the entire placement scheme: `owner(key) = first token ≥ hash(key)`, wrapping to the first token in the ring when there is none. Everything else — rebalancing behaviour, replication, failover — is a consequence of it.
+
+      The direction is arbitrary but must be agreed. Every client and every node walks the same way, or two of them will disagree about who holds a key, which in a cache is a silent miss and in a datastore is a split brain.
+
+      The rule is also what makes failure handling trivial. When a node is unreachable you do not need a new algorithm; you continue walking clockwise to the next distinct physical node, which is by construction the replica that already holds a copy under any sane replication scheme.
+
+      ```csharp
+      // the whole lookup, given a sorted token array
+      int i = Array.BinarySearch(_tokens, hash);
+      if (i < 0) i = ~i;                 // first token greater than hash
+      if (i == _tokens.Length) i = 0;    // wrap: the ring closes here
+      return _owners[i];
+      ```
+
+      #### How it relates
+
+      - Walking further clockwise past the owner gives the **replication factor**'s extra copies.
+      - The wrap at the end is the only thing that makes the **hash ring** a ring.
+  - term: Modulo hashing
+    short: "`hash(key) % N` — the scheme consistent hashing replaces. Perfect distribution, catastrophic resize."
+    see: [ Hash ring, Rebalancing cost, Jump consistent hash ]
+    detail: |-
+      Modulo hashing is not a bad algorithm; it is a bad *resize* algorithm. Key placement is uniform, the lookup is a single instruction, and there is no ring to distribute. The problem is that the node identity of a key depends on `N`, so changing `N` changes nearly every answer at once.
+
+      The fraction of keys that keep their owner when going from `N` to `N+1` nodes is exactly `1/(N+1)` — the proportion that happened to hash into the right residue class anyway. Everything else moves.
+
+      For a cache this is a flush disguised as a config change: the miss rate jumps to near 100% and the full read load arrives at the origin in one burst, which is how a routine scale-up becomes an incident. For a datastore it is a full reshuffle of the dataset over the network before the cluster can serve again.
+
+      #### Keys that move when adding one node
+
+      | Nodes | Modulo hashing | Consistent hashing |
+      | --- | --- | --- |
+      | 2 → 3 | ~67% | ~33% |
+      | 4 → 5 | ~80% | ~20% |
+      | 10 → 11 | ~91% | ~9% |
+      | 100 → 101 | ~99% | ~1% |
+
+      #### How it relates
+
+      - **Rebalancing cost** is the number this table is about.
+      - **Jump consistent hash** keeps modulo's simplicity while fixing the resize, if you can accept numbered buckets.
+  - term: Rebalancing cost
+    short: The share of keys that change owner when membership changes — about K/N for consistent hashing, about K for modulo.
+    see: [ Modulo hashing, Virtual nodes, Hash ring ]
+    detail: |-
+      The quantity the whole scheme is designed around. Adding or removing one node disturbs exactly the arcs adjacent to that node's tokens, which in expectation is `K/N` keys, independent of how many keys there are.
+
+      It is worth separating two costs that this number conflates. In a **cache**, remapped keys simply miss and are refetched, so the cost is a transient load spike on the origin, proportional to `K/N`. In a **datastore**, remapped keys must physically move before the new owner can serve them, so the cost is bytes on the network and a window during which the cluster is rebalancing.
+
+      This is also why you should never let a scale-out and a traffic peak coincide. Even 1% of a large cache missing at once can be more origin load than the origin has ever seen.
+
+      #### What K/N means in practice
+
+      | Cluster | Keys moved by losing one node |
+      | --- | --- |
+      | 4 nodes, 1 M keys | ~250,000 |
+      | 20 nodes, 1 M keys | ~50,000 |
+      | 100 nodes, 1 M keys | ~10,000 |
+      | 100 nodes, modulo hashing | ~990,000 |
+
+      #### How it relates
+
+      - **Virtual nodes** do not change `K/N`, but they change who absorbs it — all survivors rather than one.
+      - Pair a rebalance with request coalescing so the refetch spike does not become a cache stampede.
+  - term: Virtual nodes
+    short: Giving each physical node many ring tokens instead of one, so the arcs average out and loads converge.
+    see: [ Token, Rebalancing cost, Weighted nodes ]
+    detail: |-
+      Also called vnodes or replicas (an unfortunate name — nothing is replicated). Each physical node publishes `V` tokens by hashing `name#0 … name#V−1`, so it owns `V` small scattered arcs rather than one large contiguous one.
+
+      The mathematics is just averaging. The share owned by a node is a sum of `V` independent arc lengths, so its relative standard deviation falls as roughly `1/√V`. At `V = 1` the spread is wild; at `V = 100` it is a few per cent; past `V ≈ 250` you are paying memory for very little further gain.
+
+      Two benefits beyond the even split. Departures spread across every survivor instead of landing entirely on one successor — which matters most during a failure, when the last thing you want is to double one node's load. And token count becomes a weight, so a larger machine simply publishes more tokens.
+
+      #### Choosing V
+
+      | V | Load spread (approx.) | When |
+      | --- | --- | --- |
+      | 1 | ±50% or worse | never, outside teaching examples |
+      | 20 | ±20% | small, stable clusters |
+      | 100–160 | ±8% | the common default |
+      | 256 | ±5% | large clusters, memory is cheap |
+      | 1,000+ | marginal gain | ring recomputation starts to hurt |
+
+      #### How it relates
+
+      - Each vnode is still just a **token**; there is no second mechanism.
+      - **Weighted nodes** fall straight out of giving some nodes more of them.
+  - term: Weighted nodes
+    short: Giving a node a token count proportional to its capacity, so heterogeneous hardware takes a proportionate share.
+    see: [ Virtual nodes, Bounded loads, Token ]
+    detail: |-
+      Clusters are rarely uniform — instance types change, old machines linger, one rack has more memory. Without weighting, consistent hashing gives every node the same expected share regardless of what it can actually handle, so the smallest node sets the ceiling for everyone.
+
+      Weighting needs no new mechanism. A node with twice the capacity publishes twice the tokens and statistically owns twice the arc. The lookup path is unchanged, the ring is unchanged, and the weight is a single number in the membership record.
+
+      The caveat is granularity. With 100 tokens as the baseline, weights are effectively quantised to 1%, which is usually plenty. With 8 tokens as the baseline — as in modern Cassandra — a weight of 1.5 is not expressible, and you need the assigned-token path instead.
+
+      #### Example weighting
+
+      | Node | Capacity | Tokens | Expected share |
+      | --- | --- | --- | --- |
+      | cache-a | 16 GB | 150 | 20% |
+      | cache-b | 16 GB | 150 | 20% |
+      | cache-c | 32 GB | 300 | 40% |
+      | cache-d | 16 GB | 150 | 20% |
+
+      #### How it relates
+
+      - It is **virtual nodes** used as a dial rather than as a smoothing device.
+      - **Bounded loads** enforce a ceiling at runtime, which is the complementary tool.
+  - term: Replication factor
+    short: Storing each key on the next R distinct physical nodes clockwise, so a node loss does not lose data.
+    see: [ Clockwise successor, Preference list, Virtual nodes ]
+    detail: |-
+      Consistent hashing gives one owner per key, which is enough for a cache and not enough for a datastore. Replication extends the same rule: keep walking clockwise and place copies on the next `R − 1` *distinct physical* nodes after the owner.
+
+      The word "distinct" carries weight. With virtual nodes, the next few tokens clockwise frequently belong to the same physical node, and a naive implementation happily writes all three replicas to one machine — which looks correct in every test until that machine dies. Production implementations also skip nodes in the same rack or availability zone, so the replica set spans failure domains.
+
+      Because the rule is positional, failover needs no new logic: if the owner is unreachable, the next replica in the list is already the next node clockwise, and it already has the data.
+
+      #### Common settings
+
+      | System | Typical RF | Notes |
+      | --- | --- | --- |
+      | Cassandra | 3 | per keyspace, often one per AZ |
+      | Riak | 3 | `n_val`, with R and W quorums |
+      | DynamoDB | 3 | fixed, across AZs |
+      | Memcached ring | 1 | caches usually do not replicate |
+
+      #### How it relates
+
+      - The ordered list of those `R` nodes is the **preference list**.
+      - Without the "distinct physical node" rule, **virtual nodes** silently collapse your replication.
+  - term: Preference list
+    short: The ordered list of nodes responsible for a key — the owner followed by the successors used for replicas and failover.
+    see: [ Replication factor, Clockwise successor, Hash ring ]
+    detail: |-
+      Dynamo's name for the list produced by walking clockwise from a key and collecting distinct physical nodes until you have enough. It is computed on demand from the ring, never stored, and both coordinators and clients derive the same one.
+
+      Its usefulness is that it turns several different problems into the same list. Writes go to the first `W` members that answer; reads collect from the first `R`; a sloppy quorum under failure takes the next healthy members *beyond* `R`, and those nodes hold a hinted handoff to pass back when the real owner returns.
+
+      Keeping the list longer than `R` is what lets a cluster absorb failures without blocking, and what makes "who should I retry against?" a question with an obvious answer.
+
+      ```csharp
+      // preference list: owner first, then distinct physical successors
+      var list = new List<string>();
+      for (int i = 0; list.Count < replicas; i++)
+      {
+          var node = _owners[(start + i) % _owners.Length];
+          if (!list.Contains(node)) list.Add(node);
+      }
+      ```
+
+      #### How it relates
+
+      - Its length is the **replication factor**, plus spares for failure.
+      - It is just the **clockwise successor** rule applied repeatedly.
+  - term: Rendezvous hashing
+    short: Highest Random Weight — score every node for the key and pick the highest. No ring, same stability.
+    see: [ Hash ring, Jump consistent hash, Bounded loads ]
+    detail: |-
+      Published a year before consistent hashing and repeatedly rediscovered since. For a key, compute `hash(key, node)` for every node and choose the node with the highest value. Removing a node changes the winner only for keys whose winner it was, which is the same `K/N` guarantee, achieved without a ring, without tokens and without a tuning parameter.
+
+      The distribution is also better. There are no arcs to be unlucky with, so the split is even by construction — no `V` to choose, no vnode memory, no ring to recompute or ship to clients.
+
+      The trade-off is lookup cost: O(N) hashes per key instead of O(log T). At tens of nodes that is faster than a binary search over a large ring; at thousands it is not. It also gives you the full ranking for free, so the top `R` scores *are* the preference list.
+
+      #### Rendezvous versus the ring
+
+      | | Rendezvous | Ring + vnodes |
+      | --- | --- | --- |
+      | Lookup | O(N) | O(log T) |
+      | Distribution | even by construction | needs ~150 vnodes |
+      | Memory | node list only | token array |
+      | Weighting | log-based weight formula | token count |
+      | Good up to | ~1,000 nodes | any size |
+
+      #### How it relates
+
+      - It solves the same problem as the **hash ring** with different costs, and is usually the better choice for small clusters.
+      - Like **jump consistent hash**, it needs no token bookkeeping at all.
+  - term: Jump consistent hash
+    short: A five-line function mapping a key to one of N numbered buckets, with minimal movement and no memory at all.
+    see: [ Modulo hashing, Rendezvous hashing, Hash ring ]
+    detail: |-
+      Google's 2014 algorithm. It consumes a 64-bit key hash and a bucket count and returns a bucket in `[0, N)`, using a loop that jumps forward through the bucket counts at which the answer would change. No ring, no tokens, no allocation, and a near-perfect split — roughly a nanosecond per lookup.
+
+      The restriction is severe and decides whether you can use it: buckets are *numbered*, not named, and only the highest-numbered one can be removed. Shrinking from 10 to 9 buckets moves exactly the keys in bucket 9. Removing bucket 3 while keeping 9 is not expressible.
+
+      That makes it excellent for things you grow and shrink at the end — shard counts, in-memory partitions, worker slots — and unusable for a cluster where an arbitrary machine can die and the rest must carry on.
+
+      ```python
+      def jump_hash(key: int, buckets: int) -> int:
+          b, j = -1, 0
+          while j < buckets:
+              b = j
+              key = (key * 2862933555777941757 + 1) & 0xFFFFFFFFFFFFFFFF
+              j = int((b + 1) * ((1 << 31) / float((key >> 33) + 1)))
+          return b
+      ```
+
+      #### How it relates
+
+      - It is **modulo hashing** with the resize problem removed, keeping the "bucket is a number" model.
+      - **Rendezvous hashing** gives up the speed to let arbitrary named nodes come and go.
+  - term: Bounded loads
+    short: Capping each node at c × the mean and spilling overflow to the next node clockwise, so no node can be overwhelmed.
+    see: [ Virtual nodes, Weighted nodes, Clockwise successor ]
+    detail: |-
+      Consistent hashing with bounded loads, from Google in 2016 and used by HAProxy, Vimeo's live system and Envoy. It attacks the problem vnodes cannot: *request* skew rather than *key* skew. Vnodes even out how many keys a node owns, and say nothing about how often those keys are asked for.
+
+      The rule adds one check to the lookup. Each node has a capacity of `c × (totalRequests / nodes)` with `c` slightly above 1 — typically 1.25. If the key's owner is already at capacity, walk clockwise to the next node with room. Locality is nearly preserved, because the overflow only happens when the owner is genuinely hot.
+
+      The cost is that lookups now depend on current load, so clients need a shared or well-estimated view of it. It is a natural fit for a load balancer that is already counting in-flight requests per upstream, and awkward for a client-side cache library that counts nothing.
+
+      #### Choosing c
+
+      | c | Effect |
+      | --- | --- |
+      | 1.0 | perfectly even, locality mostly destroyed |
+      | 1.25 | the usual setting — good locality, a hard ceiling |
+      | 1.5 | more locality, more tolerated imbalance |
+      | ∞ | plain consistent hashing |
+
+      #### How it relates
+
+      - It bounds at runtime what **weighted nodes** and **virtual nodes** can only arrange statistically.
+      - One genuinely hot key still overflows every step — see Hot partitions.
+  - term: Hash function choice
+    short: The ring needs a fast, well-distributed, non-cryptographic hash — and the same one everywhere.
+    see: [ Hash ring, Token, Maglev hashing ]
+    detail: |-
+      Two requirements, both unforgiving. The function must spread inputs evenly over the full output range, because clustered outputs produce lumpy arcs that no number of vnodes will fix. And it must be byte-for-byte identical in every client, in every language, forever — a ring is only consistent if everyone computes the same one.
+
+      This rules out language built-ins. .NET's `string.GetHashCode` is randomised per process by design, and Python's `hash()` is salted unless `PYTHONHASHSEED` is fixed. Using either means two processes disagree about every key, which presents as a cache that never hits.
+
+      Use MurmurHash3 or xxHash for speed, or MD5 truncated to 32 bits where you must match an existing implementation such as libketama. Cryptographic strength is irrelevant here and costs throughput — unless keys are attacker-controlled and you are worried about deliberate collisions, in which case use a keyed hash like SipHash.
+
+      #### Common choices
+
+      | Hash | Speed | Used by |
+      | --- | --- | --- |
+      | MurmurHash3 | very fast | Cassandra, Envoy, many clients |
+      | xxHash64 | fastest | newer systems |
+      | MD5 (truncated) | slow | libketama, memcached clients |
+      | SipHash | fast, keyed | adversarial keys |
+      | Built-in `GetHashCode` / `hash()` | — | never: randomised per process |
+
+      #### How it relates
+
+      - Its output range defines the **hash ring**.
+      - **Maglev hashing** sidesteps the arc problem entirely with a lookup table.
+  - term: Maglev hashing
+    short: Google's load-balancer scheme — build a fixed lookup table that is near-perfectly even and mostly stable across changes.
+    see: [ Hash ring, Bounded loads, Hash function choice ]
+    detail: |-
+      Maglev precomputes a table of `M` slots (a prime, typically 65,537 or 655,373) and fills it by letting each backend claim slots in its own pseudo-random permutation order, round-robin, until the table is full. A lookup is `table[hash(key) % M]` — one array index, no search.
+
+      Its two properties are what a software load balancer needs. The split is almost exactly even, substantially better than a vnode ring. And when a backend is removed the table is rebuilt with only about `1/N` of the entries changing, which keeps most connections pinned to the backend they were already on.
+
+      It trades flexibility for that. The table must be rebuilt in full on any membership change — O(M) work — and `M` sets the finest weighting granularity you can express. For a load balancer rebuilding a 65,537-entry table occasionally, that is nothing; for a datastore that must move data on every change, the ring model fits better.
+
+      #### Maglev versus the ring
+
+      | | Maglev | Ring + vnodes |
+      | --- | --- | --- |
+      | Lookup | O(1) table index | O(log T) binary search |
+      | Evenness | near-perfect | ±5–8% |
+      | Membership change | rebuild whole table | insert/remove tokens |
+      | Memory | M slots (~64 K) | tokens × nodes |
+      | Best for | L4 load balancing | data placement |
+
+      #### How it relates
+
+      - It replaces the **hash ring** with a table while keeping the disruption guarantee.
+      - Like **bounded loads**, it comes from load balancing rather than from storage.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Patterns
+  note: never use the language's built-in string hash. it is randomised per process, and your ring will be too.
+  groups:
+    - group: A ring, in full
+      items:
+        - lang: csharp
+          code: |-
+            using System.Security.Cryptography;
+
+            public sealed class HashRing
+            {
+                private readonly uint[] _tokens;      // sorted
+                private readonly string[] _owners;    // parallel array
+
+                public HashRing(IEnumerable<string> nodes, int vnodes = 150)
+                {
+                    var ring = new SortedDictionary<uint, string>();
+                    foreach (var node in nodes)
+                        for (var i = 0; i < vnodes; i++)
+                            ring[Hash($"{node}#{i}")] = node;   // vnode tokens
+
+                    _tokens = [.. ring.Keys];
+                    _owners = [.. ring.Values];
+                }
+
+                public string OwnerOf(string key)
+                {
+                    var h = Hash(key);
+                    var i = Array.BinarySearch(_tokens, h);
+                    if (i < 0) i = ~i;                 // first token > h
+                    if (i == _tokens.Length) i = 0;    // wrap round the ring
+                    return _owners[i];
+                }
+
+                // stable across processes and releases — unlike GetHashCode
+                private static uint Hash(string s) =>
+                    BitConverter.ToUInt32(MD5.HashData(Encoding.UTF8.GetBytes(s)), 0);
+            }
+          what: The complete algorithm. Everything else on this page is a variation on these twenty lines.
+        - lang: python
+          code: |-
+            import bisect, hashlib
+
+            class HashRing:
+                def __init__(self, nodes: list[str], vnodes: int = 150) -> None:
+                    ring = {}
+                    for node in nodes:
+                        for i in range(vnodes):
+                            ring[self._hash(f"{node}#{i}")] = node
+
+                    self._tokens = sorted(ring)
+                    self._owners = [ring[t] for t in self._tokens]
+
+                def owner_of(self, key: str) -> str:
+                    i = bisect.bisect_right(self._tokens, self._hash(key))
+                    return self._owners[i % len(self._tokens)]   # % wraps the ring
+
+                @staticmethod
+                def _hash(s: str) -> int:
+                    # NOT hash() — that is salted per process
+                    return int.from_bytes(hashlib.md5(s.encode()).digest()[:4], "big")
+          what: The same ring in Python. `bisect_right` plus a modulo is the whole lookup, wrap included.
+    - group: Replication and failover
+      items:
+        - lang: csharp
+          code: |-
+            // the preference list: owner, then distinct physical successors
+            public IReadOnlyList<string> PreferenceList(string key, int replicas)
+            {
+                var start = IndexOf(Hash(key));
+                var list = new List<string>(replicas);
+
+                for (var i = 0; i < _owners.Length && list.Count < replicas; i++)
+                {
+                    var node = _owners[(start + i) % _owners.Length];
+                    if (!list.Contains(node))   // skip other vnodes of the same box
+                        list.Add(node);
+                }
+                return list;
+            }
+          what: "The `Contains` check is the bug everyone ships first: without it, all three replicas can land on one machine."
+        - lang: python
+          code: |-
+            def preference_list(self, key: str, replicas: int = 3) -> list[str]:
+                start = bisect.bisect_right(self._tokens, self._hash(key))
+                out: list[str] = []
+                for i in range(len(self._owners)):
+                    node = self._owners[(start + i) % len(self._owners)]
+                    if node not in out:           # distinct PHYSICAL nodes only
+                        out.append(node)
+                    if len(out) == replicas:
+                        break
+                return out
+          what: Reads, writes and failover all take their targets from this one list, in order.
+    - group: Rendezvous and jump
+      items:
+        - lang: csharp
+          code: |-
+            // Rendezvous (HRW): no ring, no tokens, even by construction
+            public string OwnerOf(string key) =>
+                _nodes.MaxBy(n => Hash($"{key}:{n}"))!;
+
+            // weighted variant: -weight / ln(normalised hash)
+            public string WeightedOwnerOf(string key) =>
+                _nodes.MaxBy(n =>
+                {
+                    var h = Hash($"{key}:{n.Name}") / (double)uint.MaxValue;
+                    return -n.Weight / Math.Log(h);
+                })!.Name;
+          what: One line for the unweighted case. Below roughly a thousand nodes this beats a ring on both evenness and code size.
+        - lang: python
+          code: |-
+            # Jump consistent hash: 5 lines, no memory, near-perfect split.
+            # Constraint: buckets are NUMBERED, and only the last may be removed.
+            def jump_hash(key: int, buckets: int) -> int:
+                b, j = -1, 0
+                while j < buckets:
+                    b = j
+                    key = (key * 2862933555777941757 + 1) & 0xFFFFFFFFFFFFFFFF
+                    j = int((b + 1) * ((1 << 31) / float((key >> 33) + 1)))
+                return b
+          what: Use it for shard counts you grow and shrink at the end. Never for named machines that can fail in any order.
+    - group: Where it is already configured
+      items:
+        - lang: yaml
+          code: |-
+            # Envoy: ring hash with explicit vnode count
+            load_assignment: { cluster_name: sessions }
+            lb_policy: RING_HASH
+            ring_hash_lb_config:
+              minimum_ring_size: 1024        # vnodes = ring size / hosts
+              maximum_ring_size: 8388608
+              hash_function: XX_HASH
+
+            # or Maglev, which is O(1) and more evenly spread
+            lb_policy: MAGLEV
+            maglev_lb_config: { table_size: 65537 }
+          what: Session affinity in a service mesh is consistent hashing under another name. `minimum_ring_size` is the vnode dial.
+        - code: |-
+            # nginx: hash the key, consistently
+            upstream cache_tier {
+                hash $request_uri consistent;   # drop `consistent` and you get plain modulo
+                server cache-a:11211;
+                server cache-b:11211;
+                server cache-c:11211;
+            }
+
+            # Cassandra: tokens per node, chosen rather than random
+            num_tokens: 16
+            allocate_tokens_for_keyspace: my_keyspace
+          what: The single word `consistent` in nginx is the difference between a 20% and a 99% cache flush when you add a backend.
+        - lang: sql
+          code: |-
+            -- Cassandra: see the ring and the ownership it produces
+            -- $ nodetool ring        tokens and their owners
+            -- $ nodetool status      per-node ownership percentage
+            --
+            -- "Owns" far from 100/N means the tokens are badly placed,
+            -- not that the data is skewed.
+            SELECT token(user_id), user_id FROM users LIMIT 5;
+          what: "`nodetool status` is the production version of the second animation: it prints each node's share of the ring."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - Adding or removing a node moves about `K/N` keys instead of nearly all of them.
+      - No coordinator and no lookup table — every client derives the same ring from the membership list.
+      - Lookup is a binary search in memory, with no network hop on the hot path.
+      - Replication and failover fall out of the same rule, by walking further clockwise.
+      - Node weighting is just a token count, so heterogeneous hardware needs no special case.
+      - Works identically in a client library, a proxy and a datastore, which is why it is everywhere.
+  bad:
+    heading: Cons
+    items:
+      - Needs virtual nodes to distribute evenly, and the token count is a parameter you must choose.
+      - Does nothing about a hot key — one key is one point on the ring, however many vnodes exist.
+      - Every client must use the identical hash function and vnode count, forever, or the ring forks.
+      - Clients must agree on membership; a stale node list silently routes keys to the wrong place.
+      - Range queries are impossible, because adjacent keys are deliberately scattered.
+      - The ring array grows with `vnodes × nodes` and is recomputed on every membership change.
+
+useCases:
+  - title: A distributed cache tier
+    body: Twenty memcached or Redis nodes behind an application. The client library hashes the key onto a ring with 160 vnodes per server, so adding a twenty-first node invalidates about 5% of entries instead of 95%, and the origin absorbs the refetch without noticing.
+  - title: Session affinity in a service mesh
+    body: Requests carrying a session cookie must reach the instance holding that session's in-memory state. Envoy's `RING_HASH` policy hashes the cookie onto a ring over the healthy endpoints, so a deploy that replaces one pod moves only that pod's sessions rather than reshuffling everyone.
+  - title: Data placement in a wide-column store
+    body: Cassandra hashes the partition key with Murmur3 onto a token ring and replicates to the next distinct nodes in the next racks. Growing the cluster streams only the arcs the new node claims, and the cluster keeps serving throughout.
+  - title: A CDN cache hierarchy
+    body: Edge nodes choose which mid-tier cache to ask for an object by hashing its URL onto a ring. Every edge picks the same mid-tier for the same object, so each object is fetched from origin once rather than once per edge — and a mid-tier going down costs only its own share of the hit rate.
+  - title: Sharded background workers
+    body: "Twelve workers pull jobs partitioned by customer id, and ordering per customer must hold. The ring assigns customers to workers without a coordinator, and when a worker is replaced during a deploy only its customers pause — the other eleven never notice."
+
+when:
+  note: if your node count will never change, you do not need this. if it will, you needed it yesterday.
+  good:
+    heading: Use it when…
+    items:
+      - Nodes join and leave — autoscaling, rolling deploys, spot instances, ordinary hardware failure.
+      - A remap is expensive: a cache that would flush, or a dataset that would have to move.
+      - Clients must route without asking a coordinator on every request.
+      - You need the same placement decision from several independent processes.
+      - Replicas should follow from placement rather than from a separate assignment table.
+      - Nodes differ in capacity and you want the share to follow the hardware.
+  bad:
+    heading: Avoid it when…
+    items:
+      - The node count is fixed and known. Use **`hash(key) % N`**; it is simpler and just as even.
+      - Buckets are numbered and only ever added or removed at the end. Use **jump consistent hash**.
+      - You have fewer than a thousand named nodes and want evenness for free. Use **rendezvous hashing**.
+      - You need ordered scans or range queries. Use **range partitioning**; hashing destroys adjacency.
+      - A central placement service is acceptable and you want full control. Use **an explicit shard map**.
+      - The real problem is one dominant key. Use **caching, coalescing or write sharding** — see Hot partitions.
+
+gotchas:
+  items:
+    - mistake: One token per node
+      why: Hashing N names onto a circle gives exponentially distributed arcs, so the busiest node routinely owns three or four times the share of the quietest. The code is correct and the cluster is lopsided.
+      fix: use 100–160 virtual nodes per physical node. It is a constructor argument, and it is the difference between ±50% and ±8%.
+    - mistake: Using the language's built-in string hash
+      why: "`string.GetHashCode` in .NET is randomised per process, and Python's `hash()` is salted unless the seed is pinned. Two processes derive different rings, so writes and reads never agree — presenting as a cache with a 0% hit rate rather than as an error."
+      fix: use an explicit stable hash — MurmurHash3, xxHash or truncated MD5 — and treat it as part of your wire protocol. Changing it later is a full cache flush.
+    - mistake: Replicas on the same physical machine
+      why: With virtual nodes, the next tokens clockwise often belong to the same node. Walking the ring without de-duplicating physical nodes writes all three replicas to one box, and the redundancy is imaginary until it is tested.
+      fix: skip tokens whose owner is already in the preference list, and skip nodes in a failure domain you already have. Assert that the list holds `R` distinct hosts.
+    - mistake: Clients disagreeing about membership
+      why: The ring is a function of the node list, so a client with a stale list computes a different ring and sends keys to nodes that do not own them. Nothing errors; the data is simply somewhere else.
+      fix: distribute membership through one source of truth with a version number, and refuse to serve on a ring whose version is far behind.
+    - mistake: Changing the vnode count on a live cluster
+      why: Token positions depend on `name#index`, so moving from 150 to 160 vnodes re-hashes every token and remaps a large share of keys — the exact event consistent hashing exists to avoid.
+      fix: pick the vnode count before launch and leave it. If it must change, treat it as a migration with dual reads, not as a config tweak.
+    - mistake: Expecting it to fix a hot key
+      why: Consistent hashing distributes *keys* evenly. A single key that takes 40% of the traffic is one point on the ring, and no amount of vnodes divides a point.
+      fix: cache and coalesce hot reads, shard hot writes, and consider bounded loads so one popular key cannot saturate its owner. See Hot partitions.
+    - mistake: Scaling out during peak traffic
+      why: Even a 5% remap means 5% of a large cache missing simultaneously, and the origin sees all of it in one burst. The scale-up intended to relieve load adds a spike instead.
+      fix: add nodes during a trough, one at a time, and pair the change with request coalescing so concurrent misses for the same key collapse into one fetch.
+    - mistake: Assuming Redis Cluster does this
+      why: Redis Cluster uses 16,384 fixed hash slots explicitly assigned to nodes, not a hash ring. Resharding moves slots deliberately, and advice about vnodes and tokens does not apply.
+      fix: read the slot model on its own terms. The ring advice here applies to client-side sharding over standalone Redis instances, not to Cluster mode.
+
+alternatives:
+  columns: [ Scheme, Best for, Lookup cost, Evenness, "Key difference vs consistent hashing" ]
+  rows:
+    - self: true
+      cells:
+        - "**Consistent hashing (ring + vnodes)**"
+        - named nodes that come and go
+        - "O(log T)"
+        - "±5–8% with 150 vnodes"
+        - "—"
+    - cells:
+        - "**`hash(key) % N`**"
+        - a fixed node count
+        - "O(1)"
+        - perfect
+        - Simpler and just as even, until N changes and ~all keys move
+    - cells:
+        - "**Rendezvous (HRW)**"
+        - up to ~1,000 named nodes
+        - "O(N)"
+        - even by construction
+        - No tokens, no tuning; cost grows with node count rather than token count
+    - cells:
+        - "**Jump consistent hash**"
+        - numbered buckets grown at the end
+        - "O(ln N)"
+        - near-perfect
+        - No memory at all, but only the highest bucket can be removed
+    - cells:
+        - "**Maglev hashing**"
+        - L4 and L7 load balancing
+        - "O(1)"
+        - near-perfect
+        - A precomputed table; rebuilt in full on every membership change
+    - cells:
+        - "**Range partitioning**"
+        - ordered scans, time series
+        - "O(log N)"
+        - depends on the data
+        - Keeps adjacency, so range queries work — and hot ranges are normal
+    - cells:
+        - "**Explicit shard map**"
+        - full control, few shards
+        - "O(1) lookup"
+        - exactly what you set
+        - A directory you must store, version and distribute, but you can place anything anywhere
+    - cells:
+        - "**Consistent hashing with bounded loads**"
+        - load balancing with skew
+        - "O(log T) + load check"
+        - hard ceiling per node
+        - Adds a runtime capacity check, so no node exceeds c × the mean
+  notes:
+    - "**Pick `% N`** when the node count is genuinely fixed — a compile-time partition count, a static set of files."
+    - "**Pick rendezvous hashing** for small named clusters; it is shorter, more even and has no vnode parameter to get wrong."
+    - "**Pick jump consistent hash** when buckets are numbers you grow and shrink at the end, such as a shard count."
+    - "**Pick Maglev** in a load balancer, where an O(1) lookup and a near-perfect split beat incremental ring updates."
+    - "**Pick range partitioning** the moment you need ordered scans; no hash scheme will give them back."
+    - "**Pick bounded loads** on top of the ring when traffic per key is skewed and you need a ceiling rather than an average."
+
+resources:
+  - url: https://www.akamai.com/site/en/documents/research-paper/consistent-hashing-and-random-trees-distributed-caching-protocols-for-relieving-hot-spots-on-the-world-wide-web.pdf
+    title: "Karger et al. — Consistent Hashing and Random Trees (1997)"
+    why: the original paper, written to spread web cache load. Short, readable, and the source of the ring.
+  - url: https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf
+    title: "Dynamo: Amazon's Highly Available Key-value Store"
+    why: where virtual nodes, preference lists and the practical engineering of the ring were first written down together.
+  - url: https://arxiv.org/abs/1406.2294
+    title: A Fast, Minimal Memory, Consistent Hash Algorithm
+    why: the jump consistent hash paper — five lines of code, explained properly, including why buckets must be numbered.
+  - url: https://research.google/pubs/pub44824/
+    title: Consistent Hashing with Bounded Loads
+    why: the capacity-cap variant, with the reasoning for choosing c and the guarantee it buys.
+  - url: https://www.usenix.org/system/files/conference/nsdi16/nsdi16-paper-eisenbud.pdf
+    title: "Maglev: A Fast and Reliable Software Network Load Balancer"
+    why: the table-based alternative, from the people who needed O(1) lookups at line rate.
+  - url: https://www.toptal.com/big-data/consistent-hashing
+    title: "Toptal — Consistent Hashing"
+    why: a clear walk-through with diagrams if the ring has not clicked yet.

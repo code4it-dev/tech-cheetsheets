@@ -1,0 +1,1045 @@
+title: Transaction isolation levels
+slug: transaction-isolation-levels
+tagline: The I in ACID is a dial, it is not set to the top, and nobody told the application developer.
+asof: Dec 2026 · SQL:2023 levels; defaults and behaviour from PostgreSQL 18, MySQL 9, SQL Server 2025 and Oracle 23ai
+description: "Transaction isolation levels cheatsheet: dirty reads, non-repeatable reads, phantoms, lost updates and write skew; what each SQL level actually prevents; snapshot isolation and MVCC; serializable snapshot isolation; and the engine defaults that differ from the standard."
+aliases:
+  - Transaction isolation levels
+  - isolation level
+  - isolation levels
+  - READ COMMITTED
+  - REPEATABLE READ
+  - SERIALIZABLE
+  - snapshot isolation
+  - MVCC
+  - write skew
+  - phantom read
+  - dirty read
+  - lost update
+keywords:
+  - isolation levels
+  - transactions
+  - acid
+  - mvcc
+  - snapshot isolation
+  - serializable
+  - concurrency
+  - database
+  - locking
+  - write skew
+related: [ optimistic-locking, database-performance, eventual-consistency, idempotency, saga-pattern ]
+category: "Data & databases"
+
+overview:
+  - "ACID promises that concurrent transactions behave as if they ran one after another. That promise is expensive, so every database ships with it partially switched off and lets you choose how much of it you want. The choice is the **isolation level**, and almost nobody sets it deliberately."
+  - "The SQL standard defines four levels by the anomalies each forbids — dirty read, non-repeatable read, phantom read — which is a strange way to specify anything, because it says what must not happen rather than what must. Vendors then implemented the same names with different guarantees. PostgreSQL's `REPEATABLE READ` is snapshot isolation and stops phantoms; MySQL's is snapshot isolation plus gap locks and stops them differently; Oracle's `SERIALIZABLE` is snapshot isolation and does not stop write skew at all."
+  - "The two anomalies that cause real production bugs — **lost update** and **write skew** — are not in the standard's table. Write skew in particular passes every level up to and including snapshot isolation: two transactions each read a consistent state, each make a decision that is valid given what they read, and the combination violates a constraint neither could see being broken. Double-booked rooms, two on-call doctors going off shift at once and overdrawn accounts are all the same bug."
+footnote: "Isolation is about concurrency within one database. Consistency across several databases or services is a different problem with different tools — see Saga pattern and Eventual consistency. Nothing on this page helps when the two writes are in different systems."
+
+architecture:
+  svg: transaction-isolation-levels/architecture.svg
+  alt: The four SQL isolation levels as a ladder against the anomalies each prevents, with snapshot isolation beside the ladder and write skew marked as the one it misses
+  caption: The standard's ladder, plus the level that is not on it and the anomaly that is not in the table.
+
+howItWorks:
+  - md: The first animation runs the same interleaving of two transactions at each level, so you can see exactly which anomaly disappears and which one takes its place. The second shows what the engine is actually doing underneath — multi-version storage and a visibility rule, not locks.
+  - note: your default is almost certainly READ COMMITTED. check it before you argue about anything else on this page.
+  - anim:
+      id: anim-anomalies
+      title: 1 · The same interleaving, four levels, four outcomes
+      svg: transaction-isolation-levels/anim-anomalies.svg
+      alt: Two concurrent transactions on a timeline producing a dirty read, a non-repeatable read, a phantom and write skew as the isolation level is raised
+      steps:
+        - say: "Two accounts, both at 100. T1 is going to read `alice` twice; T2 is going to transfer 50 from alice to bob in between. Everything that follows is one interleaving at four different settings."
+          text:
+            ti-v: "accounts: alice = 100, bob = 100 — and two transactions about to interleave"
+            ti-s2: "alice = 100, bob = 100"
+        - say: "At `READ UNCOMMITTED`, T1 can see rows T2 has written but not committed. It reads 50, T2 then rolls back, and T1 acted on a balance that never existed in any committed state."
+          hl: [ ti-a3 ]
+          text:
+            ti-lvlt: "READ UNCOMMITTED"
+            ti-anomt: "anomaly on show: DIRTY READ"
+            ti-a1t: "BEGIN"
+            ti-a3t: "SELECT alice → 50"
+            ti-b1t: "BEGIN"
+            ti-b2t: "UPDATE alice = 50"
+            ti-b3t: "ROLLBACK"
+            ti-s2: "committed: alice = 100 (T2's write was never committed)"
+            ti-s3: "T1 read 50 — a value no committed state ever held"
+            ti-v: "T1 made a decision on data that was withdrawn"
+            ti-foot: "PostgreSQL does not implement this level at all; asking for it gives you READ COMMITTED"
+          fill:
+            ti-a3: "#f9e3df"
+            ti-verd: "#f9e3df"
+            ti-v: "#c53b3b"
+        - say: "Raise it to `READ COMMITTED` — the default in PostgreSQL, SQL Server and Oracle. Each statement sees a fresh snapshot of committed data only, so the dirty read is gone."
+          unhl: [ ti-a3 ]
+          text:
+            ti-lvlt: "READ COMMITTED"
+            ti-anomt: "anomaly on show: none yet — the dirty read is prevented"
+            ti-a3t: "SELECT alice → 100"
+            ti-b3t: "ROLLBACK"
+            ti-s2: "committed: alice = 100"
+            ti-s3: "T1 sees only committed data, so T2's rollback is invisible to it"
+            ti-v: "uncommitted data is never visible to anyone else, at any level above this one"
+          fill:
+            ti-a3: "#e3eedc"
+            ti-verd: "#e3eedc"
+            ti-v: "#2f6b3f"
+        - say: "But \"fresh snapshot per statement\" cuts both ways. Run the same interleaving with T2 committing, and T1's two reads of the same row return different values inside one transaction."
+          hl: [ ti-a2, ti-a4 ]
+          text:
+            ti-anomt: "anomaly on show: NON-REPEATABLE READ"
+            ti-a2t: "SELECT alice → 100"
+            ti-a4t: "SELECT alice → 50"
+            ti-b2t: "UPDATE alice = 50"
+            ti-b3t: "COMMIT"
+            ti-s2: "committed: alice = 50, bob = 150"
+            ti-s3: "T1 read 100, then 50 — both correct, and inconsistent with each other"
+            ti-v: "a report that sums two queries at this level can report a total that never existed"
+          fill:
+            ti-a2: "#fbf3c4"
+            ti-a4: "#f9e3df"
+            ti-verd: "#f9e3df"
+            ti-v: "#c53b3b"
+        - say: "`REPEATABLE READ` fixes it by taking one snapshot for the whole transaction. T1's second read returns 100 again — not because the row is locked, but because T1 is still looking at the version that was current when it began."
+          unhl: [ ti-a2, ti-a4 ]
+          text:
+            ti-lvlt: "REPEATABLE READ"
+            ti-anomt: "anomaly on show: none — one snapshot for the whole transaction"
+            ti-a4t: "SELECT alice → 100"
+            ti-s2: "committed: alice = 50 — T2's change is real and T1 cannot see it"
+            ti-s3: "T1 reads a consistent point in time, which is now in the past"
+            ti-v: "consistent reads, at the cost of reading stale data for as long as you stay open"
+          fill:
+            ti-a4: "#e3eedc"
+            ti-verd: "#e3eedc"
+            ti-v: "#2f6b3f"
+        - say: "In the standard, that still allows phantoms: T1 counts rows matching a predicate, T2 inserts a new matching row, and T1's second count differs. Snapshot-based engines happen to prevent this; a lock-based `REPEATABLE READ` does not."
+          hl: [ ti-a2, ti-a4 ]
+          text:
+            ti-anomt: "anomaly on show: PHANTOM READ (in the standard)"
+            ti-a2t: "COUNT(*) WHERE bal>0 → 2"
+            ti-a4t: "COUNT(*) WHERE bal>0 → 3"
+            ti-b2t: "INSERT carol = 80"
+            ti-b3t: "COMMIT"
+            ti-s2: "committed: alice, bob, carol"
+            ti-s3: "row-level snapshots protect rows you read, not rows that did not exist yet"
+            ti-foot: "PostgreSQL and MySQL both prevent this at REPEATABLE READ — by snapshots and by gap locks respectively"
+            ti-v: "the one place where \"REPEATABLE READ\" means genuinely different things per engine"
+          fill:
+            ti-a2: "#fbf3c4"
+            ti-a4: "#f9e3df"
+            ti-verd: "#f9e3df"
+            ti-v: "#c53b3b"
+        - say: "`SERIALIZABLE` removes all three. The guarantee is that the result is equivalent to *some* serial order — so the engine either blocks or, under SSI, aborts one transaction at commit and asks you to retry."
+          unhl: [ ti-a2, ti-a4 ]
+          text:
+            ti-lvlt: "SERIALIZABLE"
+            ti-anomt: "anomaly on show: none — the result matches some serial order"
+            ti-a4t: "COUNT(*) → 2"
+            ti-b3t: "COMMIT"
+            ti-b4t: "or: ERROR 40001"
+            ti-s2: "T1 and T2 cannot both commit if their interleaving has no serial equivalent"
+            ti-s3: "the loser gets a serialization failure and retries — which it must be written to do"
+            ti-v: "correctness by construction, paid for with retries rather than with locks"
+          fill:
+            ti-a4: "#e3eedc"
+            ti-b4: "#fbf3c4"
+            ti-verd: "#e3eedc"
+            ti-v: "#2f6b3f"
+        - say: "Now the anomaly the standard's table does not mention. Two doctors are on call; each transaction checks that *another* doctor is on call, sees the other one, and goes off shift. Both reads were correct. Both writes commit."
+          hl: [ ti-a3, ti-b3 ]
+          text:
+            ti-lvlt: "SNAPSHOT ISOLATION"
+            ti-anomt: "anomaly on show: WRITE SKEW — not in the standard, not prevented here"
+            ti-a1t: "BEGIN"
+            ti-a2t: "COUNT on_call → 2"
+            ti-a3t: "UPDATE alice off"
+            ti-a4t: "COMMIT"
+            ti-a5t: " "
+            ti-b1t: "BEGIN"
+            ti-b2t: "COUNT on_call → 2"
+            ti-b3t: "UPDATE bob off"
+            ti-b4t: "COMMIT"
+            ti-s1: "constraint: at least one doctor must be on call"
+            ti-s2: "both transactions read 2, both decided it was safe, both wrote different rows"
+            ti-s3: "no write-write conflict, so snapshot isolation sees nothing to prevent"
+            ti-foot: "they wrote DIFFERENT rows, which is exactly why first-updater-wins does not fire"
+            ti-v: "on_call = 0 — a state no serial order could ever have produced"
+          fill:
+            ti-a3: "#f9e3df"
+            ti-b3: "#f9e3df"
+            ti-verd: "#f9e3df"
+            ti-v: "#c53b3b"
+        - say: "Three fixes, and the right one depends on the shape. Make the constraint a real constraint, materialise the conflict so the writes collide, or use true `SERIALIZABLE` and retry — which is the only general answer."
+          unhl: [ ti-a3, ti-b3 ]
+          text:
+            ti-lvlt: "SERIALIZABLE (SSI)"
+            ti-anomt: "fixes: a real constraint · a materialised conflict · SSI with retry"
+            ti-b4t: "ERROR 40001 → retry"
+            ti-s1: "1. a database constraint or a unique index, where the rule can be expressed"
+            ti-s2: "2. SELECT … FOR UPDATE on a shared row, so the two transactions do collide"
+            ti-s3: "3. SERIALIZABLE, where SSI spots the read-write dependency cycle and aborts one"
+            ti-foot: "whatever you choose, the retry loop is not optional at SERIALIZABLE — plan for 40001"
+            ti-v: "write skew is the bug that survives every level people actually run in production"
+          fill:
+            ti-b4: "#e3eedc"
+            ti-verd: "#e3eedc"
+            ti-v: "#2f6b3f"
+  - anim:
+      id: anim-mvcc
+      title: 2 · What the engine is actually doing
+      svg: transaction-isolation-levels/anim-mvcc.svg
+      alt: Row versions with xmin and xmax, two transactions holding different snapshots, and a write-write conflict detected at commit
+      steps:
+        - say: "One row, one version. `xmin` records the transaction that created it and `xmax` the one that deleted it — infinity meaning still live. Every row in PostgreSQL carries both."
+          hl: [ tm-v1 ]
+          text:
+            tm-v: "readers never block writers and writers never block readers — because nothing is overwritten"
+        - say: "T1 begins and takes a **snapshot**: the set of transactions that had committed at that instant. Everything it reads for the rest of the transaction is judged against this one fact."
+          unhl: [ tm-v1 ]
+          hl: [ tm-t1 ]
+          text:
+            tm-t1a: "snapshot: xid < 801 committed"
+            tm-t1b: "sees: balance = 100"
+            tm-t1c: "the snapshot is taken once, at the first statement"
+        - say: "T2 begins and updates the balance to 50. It does not touch the existing row — it writes a *new* version with `xmin = 802`, and stamps the old one with `xmax = 802`."
+          unhl: [ tm-t1 ]
+          hl: [ tm-t2 ]
+          show: [ tm-v2 ]
+          text:
+            tm-v1t: "xmin=700  xmax=802  balance = 100"
+            tm-v1s: "still visible to anyone whose snapshot predates 802"
+            tm-v2t: "xmin=802  xmax=∞   balance = 50"
+            tm-v2s: "new version, not yet committed"
+            tm-t2a: "snapshot: xid < 802 committed"
+            tm-t2b: "sees: balance = 50 (its own write)"
+            tm-t2c: "a transaction always sees its own uncommitted changes"
+            tm-v: "an UPDATE is an INSERT plus a tombstone — the old row stays where it is"
+        - say: "T1 reads again. Version 2 has `xmin = 802`, which was not committed when T1's snapshot was taken, so it is invisible. T1 sees 100 — no lock was taken and nothing waited."
+          unhl: [ tm-t2 ]
+          hl: [ tm-t1 ]
+          text:
+            tm-t1b: "sees: balance = 100 (version 1 — 802 is not in its snapshot)"
+            tm-t1c: "no lock, no wait: the visibility rule did all the work"
+            tm-v: "this is why a long-running report does not block the writes happening around it"
+          fill:
+            tm-v1: "#e3eedc"
+        - say: "T2 commits. The committed state is now 50, and T1 — at `REPEATABLE READ` — still reads 100, because its snapshot is older. At `READ COMMITTED` it would take a new snapshot per statement and see 50."
+          unhl: [ tm-t1 ]
+          text:
+            tm-v2s: "committed — this is now the current version"
+            tm-t2c: "COMMIT at xid 802"
+            tm-t1b: "sees: balance = 100 — still, and for as long as it stays open"
+            tm-t1c: "READ COMMITTED would re-snapshot per statement and see 50"
+            tm-v: "the only difference between the two levels is how often the snapshot is refreshed"
+          fill:
+            tm-v2: "#e3eedc"
+        - say: "Now T1 tries to update the same row. The version it can see is no longer the newest, so this is a write-write conflict — and at `REPEATABLE READ` the engine aborts T1 rather than losing an update."
+          hl: [ tm-t1 ]
+          show: [ tm-v3 ]
+          text:
+            tm-v3t: "xmin=801  xmax=∞   balance = 80   ✕ rejected"
+            tm-v3s: "T1's write would be based on a version it can no longer update"
+            tm-t1c: "ERROR 40001: could not serialize access due to concurrent update"
+            tm-v: "first updater wins — the second gets an error, never a silent overwrite"
+          fill:
+            tm-t1: "#f9e3df"
+            tm-verd: "#f9e3df"
+            tm-v: "#c53b3b"
+        - say: "That check only catches two transactions writing the *same row*. Write skew writes different rows, so nothing here fires — which is precisely why snapshot isolation misses it."
+          text:
+            tm-t1c: "this check compares row versions, nothing more"
+            tm-t2c: "two writes to DIFFERENT rows never meet here"
+            tm-r1: "what first-updater-wins cannot see"
+            tm-r2: "a transaction that read something another transaction then changed,"
+            tm-r3: "when the two wrote to different rows — that is write skew"
+            tm-v: "the conflict detector is per row, and write skew is a conflict between reads and writes"
+        - say: "`SERIALIZABLE` under SSI adds the missing half. It tracks which rows and predicates each transaction *read*, looks for a dangerous read-write dependency pattern, and aborts one party at commit."
+          unhl: [ tm-t1 ]
+          text:
+            tm-t1n: "T1 (xid 801) · SERIALIZABLE"
+            tm-t2n: "T2 (xid 802) · SERIALIZABLE"
+            tm-t1c: "reads tracked with SIREAD predicate locks"
+            tm-t2c: "ERROR 40001 on commit if a dependency cycle is found"
+            tm-r1: "SSI: optimistic, not blocking"
+            tm-r2: "reads are tracked, never blocked; conflicts are detected at commit"
+            tm-r3: "cost: ~1–10% throughput, plus a retry loop you must write"
+            tm-v: "full serializability without read locks — and without a retry loop it is not full anything"
+          fill:
+            tm-t1: "#fbfcf8"
+            tm-verd: "#e3eedc"
+            tm-v: "#2f6b3f"
+        - say: "Finally, the versions pile up. Dead versions are reclaimed by vacuum in PostgreSQL or by purge in InnoDB, and a transaction left open for hours holds back that cleanup for the whole database."
+          text:
+            tm-v1s: "dead: no live snapshot can see it"
+            tm-v3s: " "
+            tm-vac: "VACUUM / purge reclaims only versions older than the OLDEST open snapshot"
+            tm-r1: "the cost of MVCC"
+            tm-r2: "one idle-in-transaction connection pins every version created since it began"
+            tm-r3: "table bloat, slower scans, and eventually a wraparound emergency"
+            tm-v: "never leave a transaction open across a user interaction or a network call"
+          fill:
+            tm-v1: "#eef1e8"
+            tm-v3: "#eef1e8"
+            tm-verd: "#f9e3df"
+            tm-v: "#c53b3b"
+
+concepts:
+  - term: Isolation
+    short: The I in ACID — the degree to which concurrent transactions are prevented from seeing each other's intermediate states.
+    see: [ Serializability, Read committed, Snapshot isolation ]
+    detail: |-
+      The only ACID property that is a dial rather than a promise. Atomicity, consistency and durability are either delivered or not; isolation is sold in grades, and the default grade is never the strongest one.
+
+      The reason is cost. Full isolation means the outcome must match *some* serial execution, which historically required locking everything a transaction read until it finished — catastrophic for throughput on a system with any read-write mix. Every level below serializable is a specific relaxation that buys concurrency by permitting a specific class of wrong answer.
+
+      The practical consequence is that application code written as if transactions were serial is running under rules that do not guarantee it. Most of the time the interleavings that would expose the gap do not occur; under load, they do.
+
+      #### The four standard levels
+
+      | Level | Prevents |
+      | --- | --- |
+      | READ UNCOMMITTED | nothing |
+      | READ COMMITTED | dirty reads |
+      | REPEATABLE READ | + non-repeatable reads |
+      | SERIALIZABLE | + phantoms, and everything else |
+
+      #### How it relates
+
+      - **Serializability** is the top of the dial and the only level with a simple mental model.
+      - **Read committed** is where almost every system actually runs.
+  - term: Dirty read
+    short: Reading a row another transaction has written but not committed, which it may then roll back.
+    see: [ Read uncommitted, Read committed, Isolation ]
+    detail: |-
+      The anomaly everyone can name and nobody encounters, because only `READ UNCOMMITTED` permits it and essentially nobody runs there. PostgreSQL does not implement the level at all — requesting it silently gives `READ COMMITTED`.
+
+      The damage is that the value read may never have existed in any committed state. A report that sums balances mid-transfer can show money in neither account, or in both, and no later query will reproduce it.
+
+      It is worth knowing mainly as the baseline the other levels are defined against, and because `WITH (NOLOCK)` in SQL Server is exactly this level applied per query — still common in reporting code, and still capable of returning rows twice or skipping them entirely during a page split.
+
+      #### Where it is still reachable
+
+      | Engine | READ UNCOMMITTED |
+      | --- | --- |
+      | PostgreSQL | not implemented; behaves as READ COMMITTED |
+      | MySQL / InnoDB | implemented |
+      | SQL Server | implemented; also `WITH (NOLOCK)` |
+      | Oracle | not supported |
+
+      #### How it relates
+
+      - It is the only anomaly **read uncommitted** permits that **read committed** does not.
+  - term: Non-repeatable read
+    short: Reading the same row twice in one transaction and getting different values, because another transaction committed a change in between.
+    see: [ Read committed, Repeatable read, Snapshot isolation ]
+    detail: |-
+      Permitted at `READ COMMITTED`, which is the default nearly everywhere. Each *statement* gets a fresh view of committed data, so two statements in one transaction can legitimately disagree.
+
+      This matters more than it sounds, because multi-statement logic is everywhere: read a balance, decide, then write; sum a table in one query and count it in another; validate in one statement and act in the next. Each read is correct on its own, and the transaction as a whole acted on a state that never existed.
+
+      The fix is either to raise the level, or to make the decision and the write a single statement — `UPDATE … WHERE balance >= 50` does atomically what read-then-write does not.
+
+      ```sql
+      -- at READ COMMITTED these can differ
+      SELECT balance FROM accounts WHERE id = 1;   -- 100
+      -- … another transaction commits …
+      SELECT balance FROM accounts WHERE id = 1;   -- 50
+
+      -- one statement has no gap to exploit
+      UPDATE accounts SET balance = balance - 50
+      WHERE id = 1 AND balance >= 50;
+      ```
+
+      #### How it relates
+
+      - It is exactly what **repeatable read** is named after preventing.
+      - **Snapshot isolation** prevents it by taking one snapshot per transaction.
+  - term: Phantom read
+    short: Re-running a query with a predicate and finding rows that were not there before, because another transaction inserted matching rows.
+    see: [ Repeatable read, Serializability, Predicate lock ]
+    detail: |-
+      The anomaly that distinguishes `REPEATABLE READ` from `SERIALIZABLE` in the standard, and the one where vendor behaviour diverges most.
+
+      A row-level mechanism cannot prevent it, because there is no row to lock — the problem is a row that does not exist yet. Preventing it requires locking the *predicate*: the range of keys that could match, whether or not anything is there.
+
+      In practice the standard's table is misleading. PostgreSQL's snapshot-based `REPEATABLE READ` prevents phantoms for reads, since a new row's `xmin` is outside the snapshot. MySQL's InnoDB prevents them with next-key locks over index gaps. So on both of the two most common engines, the level that officially permits phantoms does not produce them for ordinary reads.
+
+      #### Phantoms at REPEATABLE READ
+
+      | Engine | Phantoms? | Mechanism |
+      | --- | --- | --- |
+      | SQL standard | yes | — |
+      | PostgreSQL | no | snapshot isolation |
+      | MySQL / InnoDB | no | next-key (gap) locks |
+      | SQL Server | yes | row and range locks only |
+      | Oracle | no | SERIALIZABLE is snapshot isolation |
+
+      #### How it relates
+
+      - Preventing it in a lock-based engine requires a **predicate lock**.
+      - It is one of the three anomalies the standard uses to define **serializability**.
+  - term: Lost update
+    short: Two transactions read a value, both compute a new one from it, and the second write silently erases the first.
+    see: [ Write skew, Snapshot isolation, Optimistic locking ]
+    detail: |-
+      Not in the standard's table, and far more common in production than anything that is. The read-modify-write cycle — load a row into the application, change a field, save it — is the default shape of an ORM-driven update, and it loses writes at `READ COMMITTED` every time two users touch the same record.
+
+      Snapshot-isolation engines catch the subset where both transactions write the *same row*, via first-updater-wins: the second gets a serialization error rather than overwriting. At `READ COMMITTED` they do not, because the second transaction simply re-reads and proceeds.
+
+      Four reliable fixes. Do the arithmetic in SQL so there is no gap. Take `SELECT … FOR UPDATE` before deciding. Use a version column and check it in the `WHERE` clause. Or run `SERIALIZABLE` and retry.
+
+      #### What catches it
+
+      | Approach | Catches it? |
+      | --- | --- |
+      | READ COMMITTED, read-modify-write | no |
+      | `UPDATE … SET x = x - 1` | yes — atomic |
+      | `SELECT … FOR UPDATE` | yes — serialised |
+      | Version column (optimistic locking) | yes — detected |
+      | REPEATABLE READ / snapshot | yes, same row only |
+      | SERIALIZABLE | yes |
+
+      #### How it relates
+
+      - It is **write skew**'s simpler cousin, differing only in whether the two writes hit the same row.
+      - **Optimistic locking** is the application-level answer when you cannot raise the level.
+  - term: Write skew
+    short: Two transactions read an overlapping set, each decide a write is safe, write different rows, and jointly break an invariant.
+    see: [ Snapshot isolation, Serializability, Materialising conflicts ]
+    detail: |-
+      The anomaly worth remembering, because it survives every level people actually run — including snapshot isolation, including Oracle's `SERIALIZABLE`.
+
+      The pattern is always the same. Both transactions read a set of rows, both evaluate a condition over that set, both find it satisfied, and each writes a *different* row. No write-write conflict exists, so first-updater-wins never fires, and the combined result violates a constraint that neither transaction could see being broken.
+
+      Once you have the shape you see it everywhere: two doctors both going off call, two bookings for one room at overlapping times, two withdrawals that are individually within a combined overdraft limit, two usernames claimed at once where uniqueness is checked in application code.
+
+      #### Classic instances
+
+      | Invariant | How it breaks |
+      | --- | --- |
+      | At least one doctor on call | both check "2 on call", both go off |
+      | One booking per room per slot | both check "free", both insert |
+      | Sum of accounts ≥ 0 | both withdraw against the same balance |
+      | Username unique | both check "not taken", both insert |
+
+      #### How it relates
+
+      - **Snapshot isolation** permits it by design; only true **serializability** rules it out.
+      - **Materialising conflicts** is the fix when you cannot raise the level.
+  - term: Read uncommitted
+    short: The lowest level — a transaction may see another's uncommitted writes. Almost never a correct choice.
+    see: [ Dirty read, Read committed, Isolation ]
+    detail: |-
+      Permits dirty reads and everything above them. The theory is that skipping read locks buys throughput; in an MVCC engine there were no read locks to skip, so it buys nothing at all, which is why PostgreSQL does not bother implementing it.
+
+      SQL Server is where it still appears, usually as `WITH (NOLOCK)` sprinkled over reporting queries to stop them blocking. Besides dirty reads, that hint can return a row twice or miss it entirely if a page splits mid-scan — an error mode most people using it have never heard of.
+
+      If reporting queries are blocking writes on SQL Server, the answer is `READ_COMMITTED_SNAPSHOT`, which gives MVCC-style non-blocking reads without the anomalies.
+
+      #### Instead of NOLOCK
+
+      | Problem | Better answer |
+      | --- | --- |
+      | Reports blocking writers | `ALTER DATABASE … SET READ_COMMITTED_SNAPSHOT ON` |
+      | Long analytical scans | a read replica |
+      | Approximate counts | `sys.dm_db_partition_stats` |
+
+      #### How it relates
+
+      - It is the only level that permits a **dirty read**.
+      - **Read committed** is strictly better and costs nothing extra on any MVCC engine.
+  - term: Read committed
+    short: Each statement sees a fresh snapshot of committed data. The default almost everywhere, and the level most applications are unknowingly written against.
+    see: [ Non-repeatable read, Lost update, Repeatable read ]
+    detail: |-
+      Dirty reads are gone; everything else is permitted. The snapshot is taken per *statement*, so a single `SELECT` is internally consistent while two statements in one transaction need not agree.
+
+      It is the default in PostgreSQL, Oracle and SQL Server, and it is a reasonable one: cheap, deadlock-resistant, and sufficient for the very common case where a transaction is one statement. The gap opens with multi-statement read-then-write logic, which is the shape most application code takes.
+
+      Within a single `UPDATE` there is an extra subtlety. If the target row changed after the statement began, PostgreSQL re-reads the new version and re-evaluates the `WHERE` clause against it rather than failing — so `UPDATE … SET x = x - 1` is safe, while a value read in an earlier statement is not.
+
+      #### Defaults by engine
+
+      | Engine | Default level |
+      | --- | --- |
+      | PostgreSQL | READ COMMITTED |
+      | Oracle | READ COMMITTED |
+      | SQL Server | READ COMMITTED (locking, unless RCSI is on) |
+      | MySQL / InnoDB | REPEATABLE READ |
+      | CockroachDB | SERIALIZABLE |
+
+      #### How it relates
+
+      - It permits **non-repeatable reads** and, crucially, **lost updates**.
+      - **Repeatable read** differs only in taking one snapshot per transaction.
+  - term: Repeatable read
+    short: One snapshot for the whole transaction, so every read returns the same data. In most engines this is snapshot isolation.
+    see: [ Snapshot isolation, Non-repeatable read, Phantom read ]
+    detail: |-
+      The transaction takes a snapshot at its first statement and reads from it throughout. Non-repeatable reads are impossible; what happens to phantoms depends entirely on the engine.
+
+      On PostgreSQL and MySQL this level is snapshot isolation under the standard's name, so phantoms do not occur either — but write skew does, and that is the trade. It also adds a failure mode: a write to a row changed since the snapshot raises a serialization error, so any transaction that writes at this level needs a retry loop.
+
+      MySQL's version differs in an awkward detail. Plain `SELECT` reads the snapshot, but `SELECT … FOR UPDATE` and `UPDATE` read the *latest committed* version instead, so a transaction can see two different values for the same row depending on how it asks.
+
+      #### What you actually get
+
+      | Engine | Phantoms | Write skew | Writes can fail |
+      | --- | --- | --- | --- |
+      | PostgreSQL | no | yes | yes (40001) |
+      | MySQL / InnoDB | no (gap locks) | yes | rarely; locks instead |
+      | SQL Server | yes | yes | no; blocks |
+      | Oracle (as SERIALIZABLE) | no | yes | yes (ORA-08177) |
+
+      #### How it relates
+
+      - On MVCC engines it *is* **snapshot isolation**, with the standard's label attached.
+      - It prevents **non-repeatable reads** by definition; **phantom reads** vary by engine.
+  - term: Snapshot isolation
+    short: Every read comes from one consistent point in time, and conflicting writes to the same row are rejected at commit. Not in the SQL standard.
+    see: [ MVCC, Write skew, Repeatable read ]
+    detail: |-
+      The level most MVCC databases actually implement, under the name `REPEATABLE READ` (PostgreSQL, MySQL) or `SERIALIZABLE` (Oracle). A transaction reads as if it had the database to itself at its start instant, and writes succeed only if no one else modified the same rows in the meantime — *first updater wins*.
+
+      Its appeal is that reads never block and never wait. A long analytical query sees a consistent database without stopping a single write, which is the single biggest practical advantage of MVCC over lock-based concurrency.
+
+      Its one gap is write skew, and the gap is structural rather than a bug: conflict detection compares row versions, and write skew is a conflict between what one transaction *read* and what another *wrote*. Detecting that needs read tracking, which is what SSI adds.
+
+      #### Snapshot isolation versus serializable
+
+      | | Snapshot isolation | Serializable (SSI) |
+      | --- | --- | --- |
+      | Dirty, non-repeatable, phantom | prevented | prevented |
+      | Write skew | **permitted** | prevented |
+      | Reads tracked | no | yes |
+      | Overhead | very low | ~1–10% |
+      | Aborts | same-row conflicts | plus read-write cycles |
+
+      #### How it relates
+
+      - **MVCC** is the storage mechanism that makes it cheap.
+      - **Write skew** is precisely the anomaly it does not prevent.
+  - term: MVCC
+    short: Multi-version concurrency control — an update writes a new row version rather than overwriting, so readers and writers never block each other.
+    see: [ Snapshot isolation, Vacuum and bloat, Isolation ]
+    detail: |-
+      The implementation behind every modern isolation story. Each row version carries the id of the transaction that created it and of the one that deleted it; a snapshot is the set of transaction ids that had committed at a point in time; and visibility is a comparison between the two.
+
+      Nothing is overwritten, so a reader never waits for a writer and a writer never waits for a reader. All isolation levels on an MVCC engine are then variations on one question: how often is the snapshot refreshed? Per statement is `READ COMMITTED`; once per transaction is snapshot isolation.
+
+      The cost is that old versions accumulate and must be reclaimed. PostgreSQL keeps them in the table and cleans up with vacuum; InnoDB and Oracle keep them in an undo log and purge from there — different trade-offs, same obligation.
+
+      #### Version storage
+
+      | Engine | Old versions live in | Reclaimed by |
+      | --- | --- | --- |
+      | PostgreSQL | the table itself | autovacuum |
+      | MySQL / InnoDB | the undo log | purge thread |
+      | Oracle | undo tablespace | automatic |
+      | SQL Server (RCSI) | tempdb version store | background cleanup |
+
+      #### How it relates
+
+      - It is what makes **snapshot isolation** affordable.
+      - **Vacuum and bloat** is the maintenance bill it sends.
+  - term: Serializability
+    short: The guarantee that the outcome equals some serial execution of the transactions — the only level you can reason about without thinking about concurrency.
+    see: [ Two-phase locking, Serializable Snapshot Isolation, Serialization failure ]
+    detail: |-
+      The correctness criterion the other levels are measured against. If transactions are serializable you may write each one as though it ran alone, and no interleaving can produce a state that some serial order could not.
+
+      Note what it does not say. It does not fix an order, so two transactions may commit in either; it only promises the result matches *one* of them. That is why `SERIALIZABLE` is not the same as **linearizable**, which additionally requires the order to respect real time — a distinction that matters in distributed systems and almost never in a single database.
+
+      Two implementations exist. Two-phase locking achieves it by blocking; serializable snapshot isolation achieves it optimistically by aborting. On any modern engine you will be using the second, which means retries rather than waits.
+
+      #### What serializability buys
+
+      | Without | With |
+      | --- | --- |
+      | reason about every interleaving | reason about one transaction at a time |
+      | invariants checked by hand | invariants hold if each transaction preserves them |
+      | anomalies found in production | serialization errors found in testing |
+
+      #### How it relates
+
+      - **Two-phase locking** is the pessimistic implementation, **SSI** the optimistic one.
+      - Either way, your code must handle a **serialization failure**.
+  - term: Two-phase locking
+    short: The classic route to serializability — acquire locks as you go, release them all at commit. Correct, and the reason SERIALIZABLE got its reputation.
+    see: [ Serializability, Predicate lock, Serializable Snapshot Isolation ]
+    detail: |-
+      Every read takes a shared lock and every write an exclusive one; the *growing* phase acquires and the *shrinking* phase releases, all at commit. Holding read locks to the end is what makes it serializable, and also what makes it slow — a long-running read blocks every writer touching the same rows.
+
+      It also deadlocks readily, since transactions acquire locks in whatever order their logic dictates. Engines detect cycles and kill a victim, so applications still need a retry loop; the difference from SSI is that you wait first and then perhaps fail, rather than proceeding and perhaps failing at the end.
+
+      SQL Server's `SERIALIZABLE` is 2PL with range locks. PostgreSQL abandoned 2PL for SSI in 9.1 precisely because the throughput cost was keeping people away from the level.
+
+      #### 2PL versus SSI
+
+      | | Two-phase locking | SSI |
+      | --- | --- | --- |
+      | Reads | take locks, block writers | tracked, never block |
+      | Failure mode | deadlock, after waiting | abort at commit |
+      | Read-heavy workloads | poor | good |
+      | High-contention writes | predictable | high abort rate |
+      | Used by | SQL Server, MySQL `SERIALIZABLE` | PostgreSQL, CockroachDB |
+
+      #### How it relates
+
+      - It is one of the two ways to reach **serializability**.
+      - **Predicate locks** are its answer to phantoms, and the expensive part.
+  - term: Serializable Snapshot Isolation
+    short: Snapshot isolation plus read tracking — detects the dependency patterns that cause anomalies and aborts one transaction at commit.
+    see: [ Snapshot isolation, Serialization failure, Serializability ]
+    detail: |-
+      Cahill's 2008 work, shipped in PostgreSQL 9.1 and since adopted widely. It runs snapshot isolation unchanged, but records what each transaction read using non-blocking SIREAD markers, and watches for the structure that every snapshot-isolation anomaly shares: a transaction with both an incoming and an outgoing read-write dependency.
+
+      When that pattern appears, one transaction is aborted with a serialization failure. Reads are never blocked and writers are never delayed, so the cost is a few per cent of throughput plus the aborts — which rise sharply with contention on the same data.
+
+      Two practical notes. The detection is conservative, so some aborts are false positives on workloads that would have been fine. And `SET TRANSACTION READ ONLY DEFERRABLE` lets a long analytical query wait for a safe snapshot and then run with no abort risk at all.
+
+      #### Making SSI work
+
+      | Do | Why |
+      | --- | --- |
+      | Retry on `40001` | not optional; aborts are the mechanism |
+      | Keep transactions short | abort probability grows with duration |
+      | Declare read-only transactions | fewer dependencies tracked, fewer aborts |
+      | Raise `max_pred_locks_per_transaction` | avoids lock escalation and false conflicts |
+      | Monitor the abort rate | the signal that contention is too high |
+
+      #### How it relates
+
+      - It adds read tracking to **snapshot isolation** to close the **write skew** gap.
+      - It is the modern alternative to **two-phase locking**.
+  - term: Serialization failure
+    short: Error 40001 — the engine refusing to commit a transaction because no serial order explains the result. Expected, and your code must retry.
+    see: [ Serializable Snapshot Isolation, Snapshot isolation, Repeatable read ]
+    detail: |-
+      At `REPEATABLE READ` and above, a transaction can fail at commit through no fault of its own. SQLSTATE `40001` is the standard code, and it means "retry this"; the transaction had no effect, so retrying is safe by definition.
+
+      This changes how transactions must be written. Every transaction becomes a *function* that can be re-executed, which means no side effects inside it that cannot be repeated — no emails sent, no payments charged, no messages published until after commit. The outbox pattern exists partly for this reason.
+
+      Retries need backoff with jitter. Under contention a batch of transactions fail together, and retrying immediately makes them collide again; a short randomised delay turns a thundering herd into a queue.
+
+      #### Error codes
+
+      | Engine | Code | Message |
+      | --- | --- | --- |
+      | PostgreSQL | 40001 | could not serialize access |
+      | PostgreSQL | 40P01 | deadlock detected |
+      | MySQL | 1213 | deadlock found |
+      | SQL Server | 1205 | chosen as deadlock victim |
+      | Oracle | ORA-08177 | can't serialize access |
+
+      #### How it relates
+
+      - It is the mechanism by which **SSI** delivers **serializability**.
+      - It also appears at **snapshot isolation**, from first-updater-wins.
+  - term: Materialising conflicts
+    short: Creating a row for the thing being contended over, so two transactions that would skew instead collide on a lock.
+    see: [ Write skew, Lost update, Predicate lock ]
+    detail: |-
+      The standard fix for write skew when you cannot use `SERIALIZABLE`. Write skew happens because there is nothing to conflict on — the two transactions write different rows. So invent something.
+
+      For room bookings, create a row per room per time slot in advance and `SELECT … FOR UPDATE` it. For on-call rotas, lock the shift row. For an account-level invariant, lock the account before checking its balance. The transactions now serialise on that row, and the engine's ordinary conflict detection does the work.
+
+      It is ugly — you are adding rows that exist only to be locked — and it is explicit, reviewable and fast. The alternative is `SERIALIZABLE` plus retries, which is cleaner and costs more under contention.
+
+      ```sql
+      -- lock the thing the invariant is about, before reading it
+      SELECT * FROM shifts WHERE id = $1 FOR UPDATE;
+
+      SELECT count(*) FROM on_call WHERE shift_id = $1 AND on_call;
+      -- now this count cannot change beneath us
+      ```
+
+      #### How it relates
+
+      - It converts **write skew** into an ordinary **lost update**, which engines already prevent.
+      - It is the manual version of what a **predicate lock** does automatically.
+  - term: Predicate lock
+    short: A lock over a query's condition rather than over the rows it matched — the only way to stop rows that do not exist yet.
+    see: [ Phantom read, Two-phase locking, Serializable Snapshot Isolation ]
+    detail: |-
+      `SELECT … WHERE room = 5 AND slot = '14:00'` returning nothing still has to be protected, or another transaction inserts exactly that row and the first transaction's conclusion becomes false. Locking the rows read is useless when the answer is zero rows.
+
+      True predicate locking is impractical — deciding whether two arbitrary predicates overlap is expensive — so engines approximate. InnoDB takes next-key locks on index ranges, locking the gaps between existing keys. SQL Server takes range locks. PostgreSQL's SSI records SIREAD locks on the pages or index ranges scanned.
+
+      Approximation means false conflicts: two transactions touching different rows in the same index page may be treated as conflicting. Good indexing therefore reduces serialization failures, because a selective index scan locks a narrow range while a sequential scan effectively locks the table.
+
+      #### Approximations
+
+      | Engine | Granularity |
+      | --- | --- |
+      | InnoDB | next-key locks on index ranges |
+      | SQL Server | key-range locks (SERIALIZABLE only) |
+      | PostgreSQL SSI | SIREAD on tuples, pages or relations |
+      | Escalation | page → relation under pressure, raising false conflicts |
+
+      #### How it relates
+
+      - It is what prevents a **phantom read** in a lock-based engine.
+      - Index quality directly drives the abort rate under **SSI**.
+  - term: Vacuum and bloat
+    short: Dead row versions must be reclaimed, and one long-open transaction stops that happening for the whole database.
+    see: [ MVCC, Snapshot isolation, Serialization failure ]
+    detail: |-
+      MVCC's running cost. Every update leaves a dead version behind, and it can only be reclaimed once no snapshot could still see it — which means the *oldest* open transaction in the system pins every version created since it started.
+
+      The failure is operational, not logical. One connection left idle in a transaction — a debugger session, a connection pool bug, a forgotten `BEGIN` — stops vacuum across the database. Tables grow, scans slow, and in PostgreSQL the transaction id counter eventually approaches wraparound, which forces an emergency vacuum and can stop writes entirely.
+
+      Monitor the age of the oldest transaction, not just the slowest query. Setting `idle_in_transaction_session_timeout` makes the class of bug impossible rather than merely visible.
+
+      #### What to watch
+
+      | Signal | Meaning |
+      | --- | --- |
+      | `idle in transaction` over a minute | a transaction pinning versions |
+      | `pg_stat_activity.xact_start` age | oldest snapshot still held |
+      | Table size growing without row growth | bloat from unreclaimed versions |
+      | `age(datfrozenxid)` rising | wraparound risk |
+      | InnoDB history list length | undo log not being purged |
+
+      #### How it relates
+
+      - It is the maintenance cost of **MVCC**.
+      - Long transactions also raise the **serialization failure** rate, so the fix helps twice.
+
+commands:
+  heading: Essential SQL & code patterns
+  tocLabel: Patterns
+  note: a transaction that can fail with 40001 must be a function you can call twice. no emails inside it.
+  groups:
+    - group: Finding out what you are running
+      items:
+        - lang: sql
+          code: |-
+            -- PostgreSQL
+            SHOW default_transaction_isolation;     -- read committed
+            SELECT current_setting('transaction_isolation');
+
+            -- MySQL
+            SELECT @@global.transaction_isolation, @@session.transaction_isolation;
+            -- REPEATABLE-READ, REPEATABLE-READ
+
+            -- SQL Server: is snapshot-based read committed on?
+            SELECT name, is_read_committed_snapshot_on, snapshot_isolation_state_desc
+            FROM sys.databases WHERE name = DB_NAME();
+          what: Start here. Most arguments about isolation are between people running at two different levels without knowing it.
+        - lang: sql
+          code: |-
+            -- per transaction: must come before the first statement
+            BEGIN;
+            SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+            -- …
+            COMMIT;
+
+            -- PostgreSQL shorthand
+            BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE;
+            -- DEFERRABLE waits for a snapshot that cannot abort: ideal for long reports
+
+            -- for the whole session
+            SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED;
+          what: "`SET TRANSACTION` after the first statement is silently ignored in some drivers, so set it as part of opening the transaction."
+    - group: Setting it from code
+      items:
+        - lang: csharp
+          code: |-
+            // ADO.NET / Npgsql — the level is an argument to BeginTransaction
+            await using var conn = new NpgsqlConnection(cs);
+            await conn.OpenAsync();
+
+            await using var tx = await conn.BeginTransactionAsync(IsolationLevel.Serializable);
+            // …
+            await tx.CommitAsync();
+
+            // EF Core
+            using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead);
+
+            // NOTE: System.Transactions / TransactionScope defaults to Serializable,
+            // which surprises people who never chose it. Set it explicitly:
+            var opts = new TransactionOptions { IsolationLevel = IsolationLevel.ReadCommitted };
+            using var scope = new TransactionScope(TransactionScopeOption.Required, opts);
+          what: "`TransactionScope`'s default of `Serializable` is the most common accidental isolation level in .NET, and a frequent source of mystery deadlocks."
+        - lang: python
+          code: |-
+            import psycopg
+
+            with psycopg.connect(dsn) as conn:
+                conn.isolation_level = psycopg.IsolationLevel.SERIALIZABLE
+                with conn.transaction():
+                    ...
+
+            # SQLAlchemy: per engine, or per connection
+            engine = create_engine(url, isolation_level="REPEATABLE READ")
+
+            with engine.connect().execution_options(
+                isolation_level="SERIALIZABLE") as conn:
+                ...
+          what: Set it per connection rather than globally, so the handful of transactions that need `SERIALIZABLE` do not impose it on everything.
+    - group: Preventing lost updates
+      items:
+        - lang: sql
+          code: |-
+            -- 1. do the arithmetic in SQL — no gap between read and write
+            UPDATE accounts SET balance = balance - 50
+            WHERE id = 1 AND balance >= 50;
+            -- affected rows = 0 means the condition failed: check it
+
+            -- 2. lock the row before deciding
+            SELECT balance FROM accounts WHERE id = 1 FOR UPDATE;
+            -- … decide …
+            UPDATE accounts SET balance = $1 WHERE id = 1;
+
+            -- 3. optimistic: a version column, checked in the WHERE clause
+            UPDATE accounts SET balance = $1, version = version + 1
+            WHERE id = 1 AND version = $2;
+          what: Three fixes, in increasing order of how much application code they need. The first is almost always enough and almost always overlooked.
+        - lang: csharp
+          code: |-
+            // EF Core optimistic concurrency: one attribute, one exception
+            public class Account
+            {
+                public int Id { get; set; }
+                public decimal Balance { get; set; }
+
+                [Timestamp]                       // rowversion / xmin
+                public uint Version { get; set; }
+            }
+
+            try { await db.SaveChangesAsync(); }
+            catch (DbUpdateConcurrencyException)
+            {
+                // someone else wrote first: reload, reapply, retry
+            }
+          what: Works at `READ COMMITTED`, so it needs no level change — the check moves into the `WHERE` clause EF Core generates.
+    - group: Serializable, with retries
+      items:
+        - lang: csharp
+          code: |-
+            // SERIALIZABLE without a retry loop is not serializable, it is an outage
+            static async Task<T> SerializableAsync<T>(
+                NpgsqlDataSource ds, Func<NpgsqlTransaction, Task<T>> work, int max = 5)
+            {
+                for (var attempt = 0; ; attempt++)
+                {
+                    await using var conn = await ds.OpenConnectionAsync();
+                    await using var tx = await conn.BeginTransactionAsync(
+                        IsolationLevel.Serializable);
+                    try
+                    {
+                        var result = await work(tx);
+                        await tx.CommitAsync();
+                        return result;                       // committed: side effects now
+                    }
+                    catch (PostgresException e) when
+                        (e.SqlState is "40001" or "40P01" && attempt < max)
+                    {
+                        await tx.RollbackAsync();
+                        await Task.Delay(Random.Shared.Next(10, 50 << attempt));
+                    }
+                }
+            }
+          what: Jittered backoff matters — a batch of transactions that conflict once will conflict again if they all retry at the same instant.
+        - lang: python
+          code: |-
+            import random, time, psycopg
+            from psycopg import errors
+
+            def serializable(pool, work, max_attempts: int = 5):
+                for attempt in range(max_attempts):
+                    try:
+                        with pool.connection() as conn:
+                            conn.isolation_level = psycopg.IsolationLevel.SERIALIZABLE
+                            with conn.transaction():
+                                return work(conn)          # commits on clean exit
+                    except (errors.SerializationFailure, errors.DeadlockDetected):
+                        if attempt == max_attempts - 1:
+                            raise
+                        time.sleep(random.uniform(0.01, 0.05 * 2 ** attempt))
+          what: "`work` must be pure with respect to the outside world: no emails, no charges, no publishes until the transaction has committed."
+    - group: Reproducing write skew
+      items:
+        - lang: sql
+          code: |-
+            CREATE TABLE doctors (name text PRIMARY KEY, on_call boolean);
+            INSERT INTO doctors VALUES ('alice', true), ('bob', true);
+
+            -- session 1                      -- session 2
+            BEGIN ISOLATION LEVEL REPEATABLE READ;
+                                              BEGIN ISOLATION LEVEL REPEATABLE READ;
+            SELECT count(*) FROM doctors
+              WHERE on_call;        -- 2
+                                              SELECT count(*) FROM doctors
+                                                WHERE on_call;        -- 2
+            UPDATE doctors SET on_call = false
+              WHERE name = 'alice';
+                                              UPDATE doctors SET on_call = false
+                                                WHERE name = 'bob';
+            COMMIT;                           COMMIT;    -- both succeed
+
+            SELECT count(*) FROM doctors WHERE on_call;   -- 0
+          what: Run this in two psql sessions. Change both to `SERIALIZABLE` and the second `COMMIT` fails with 40001 instead — the whole page in one experiment.
+
+prosCons:
+  good:
+    heading: Raise the level when…
+    items:
+      - A transaction reads, decides, then writes, and the decision would be wrong if the data changed.
+      - An invariant spans several rows that no database constraint can express.
+      - Correctness matters more than a few per cent of throughput — money, inventory, scheduling.
+      - You would rather handle a serialization error than find a silent corruption later.
+      - A report must see one consistent point in time across many queries.
+      - The alternative is hand-written locking that reviewers cannot verify.
+  bad:
+    heading: Keep it low when…
+    items:
+      - Transactions are single statements, which are atomic at every level anyway.
+      - The workload is read-only and approximate consistency is acceptable.
+      - Contention is high and the abort rate would exceed the useful work rate.
+      - Constraints, unique indexes or atomic SQL already enforce the invariant.
+      - The application cannot retry — because retries are mandatory above `READ COMMITTED`.
+      - Legacy code holds transactions open across network calls, where a high level is a liability.
+
+useCases:
+  - title: A booking system
+    body: Two users book the last seat at the same instant. At `READ COMMITTED` both checks pass and both inserts succeed. The durable fixes are a unique constraint on `(event_id, seat)` or `SERIALIZABLE` with retry; a `SELECT … FOR UPDATE` on the event row also works and is easier to reason about under review.
+  - title: Account balances and overdraft limits
+    body: "`UPDATE accounts SET balance = balance - :amt WHERE id = :id AND balance >= :amt` is atomic and needs no level change. The moment the rule spans accounts — a household's combined limit — it becomes write skew, and only `SERIALIZABLE` or an explicit lock on the household row prevents it."
+  - title: Long analytical reports beside OLTP traffic
+    body: A report summing dozens of tables must see one point in time, and must not block the writes happening around it. `REPEATABLE READ` on an MVCC engine gives exactly that; `SERIALIZABLE READ ONLY DEFERRABLE` in PostgreSQL goes further and guarantees the report itself cannot be aborted.
+  - title: Assigning work from a queue table
+    body: Several workers claim rows from the same table. `SELECT … FOR UPDATE SKIP LOCKED` lets each take a different batch without blocking or colliding, which is simpler and faster than raising the isolation level for every worker.
+  - title: An on-call rota or approval quorum
+    body: "The textbook write skew: each transaction verifies that enough people remain, and each removes a different one. Either materialise the conflict by locking the rota row, or run `SERIALIZABLE` — the invariant spans rows, so no row-level mechanism can see it."
+
+when:
+  note: default to READ COMMITTED plus atomic SQL. reach for SERIALIZABLE when the invariant spans rows.
+  good:
+    heading: Use SERIALIZABLE when…
+    items:
+      - The invariant involves several rows and cannot be expressed as a constraint.
+      - Write skew is possible — any "check a set, then modify one member of it" pattern.
+      - Transactions are short and contention on the same data is low.
+      - The application already retries, or can be made to.
+      - Correctness review matters more than peak throughput.
+      - You are on PostgreSQL or CockroachDB, where SSI makes it affordable.
+  bad:
+    heading: Stay lower when…
+    items:
+      - The transaction is a single statement. Use **READ COMMITTED**; it is already atomic.
+      - A unique constraint or check constraint can express the rule. Use **the constraint** — cheaper and always enforced.
+      - The conflict is on one row. Use **`SELECT … FOR UPDATE`** or **optimistic locking**.
+      - Contention is so high that aborts dominate. Use **explicit locking** or **a queue** to serialise deliberately.
+      - The engine implements `SERIALIZABLE` with two-phase locking and the workload is read-heavy. Use **snapshot isolation** plus targeted locks.
+      - The code cannot retry. Fix that first — otherwise use **READ COMMITTED** with atomic statements.
+
+gotchas:
+  items:
+    - mistake: Assuming SERIALIZABLE means the same thing everywhere
+      why: Oracle's `SERIALIZABLE` is snapshot isolation and permits write skew. PostgreSQL's is genuinely serializable via SSI. SQL Server's is two-phase locking with range locks and blocks rather than aborting. The same keyword buys three different guarantees and three different failure modes.
+      fix: test the specific anomaly you care about on your engine. The two-session write-skew script in this page's patterns takes two minutes and settles it.
+    - mistake: Using SERIALIZABLE without a retry loop
+      why: At that level the engine aborts transactions as its normal mechanism for enforcing correctness. Without retries those surface as user-facing 500s under exactly the load that caused them, which looks like an outage rather than a configuration choice.
+      fix: wrap every transaction in a retry with jittered backoff on `40001` and `40P01`, and make the body side-effect-free so re-execution is safe.
+    - mistake: Read-modify-write in application code
+      why: "Load a row, change a field in memory, save it. At `READ COMMITTED` two concurrent copies of that silently lose one update, and the symptom is a number that is occasionally wrong with no error anywhere."
+      fix: do the arithmetic in SQL, or add a version column and check it in the `WHERE` clause. ORMs support the second with one attribute.
+    - mistake: Expecting snapshot isolation to prevent write skew
+      why: Conflict detection compares row versions, and write skew involves two transactions writing *different* rows. There is nothing for first-updater-wins to detect, so both commit and the invariant breaks.
+      fix: materialise the conflict with an explicit lock on a shared row, express the rule as a constraint, or use true `SERIALIZABLE`.
+    - mistake: Leaving transactions open across network calls
+      why: An open snapshot pins every row version created since it started, so vacuum stops across the database. One `idle in transaction` connection can bloat tables for hours and eventually threaten transaction id wraparound.
+      fix: open the transaction as late as possible and commit as early as possible. Set `idle_in_transaction_session_timeout` so the failure is impossible rather than merely detectable.
+    - mistake: Not knowing MySQL's default is REPEATABLE READ
+      why: Code developed against PostgreSQL's `READ COMMITTED` behaves differently on MySQL, which holds one snapshot per transaction. Reads that were expected to see concurrent commits silently do not, and the bug only appears under concurrency.
+      fix: set the level explicitly in the connection string or session setup rather than relying on the default, and run integration tests against the engine you deploy on.
+    - mistake: Trusting TransactionScope's default in .NET
+      why: "`System.Transactions` defaults to `Serializable`, which almost nobody chose deliberately. On SQL Server that means range locks and deadlocks on code that works fine elsewhere."
+      fix: always pass `TransactionOptions` with an explicit level. Treat an unspecified isolation level in a code review as a defect.
+    - mistake: Testing concurrency with one connection
+      why: Isolation anomalies need two transactions interleaved at specific points. A single-threaded test suite cannot produce any of them, so the code passes every test and fails in production under load.
+      fix: write tests that open two connections and step them in a fixed order, as in the write-skew script above. A handful of these cover every anomaly on this page.
+
+alternatives:
+  columns: [ Approach, Prevents, Cost, "Fails with", "Key difference vs raising the level" ]
+  rows:
+    - self: true
+      cells:
+        - "**SERIALIZABLE (SSI)**"
+        - everything, including write skew
+        - ~1–10% throughput, plus aborts
+        - "40001"
+        - "—"
+    - cells:
+        - "**READ COMMITTED + atomic SQL**"
+        - lost updates on one row
+        - none
+        - "nothing"
+        - Free and sufficient when the whole decision fits in one statement
+    - cells:
+        - "**Database constraint**"
+        - exactly what it expresses
+        - an index
+        - a constraint violation
+        - Always enforced, by every writer, with no transaction discipline required
+    - cells:
+        - "**`SELECT … FOR UPDATE`**"
+        - conflicts on the locked rows
+        - serialises those writers
+        - lock wait, deadlock
+        - Explicit and local; you choose what serialises, and must get it right
+    - cells:
+        - "**Optimistic locking (version column)**"
+        - lost updates
+        - one column
+        - a concurrency exception
+        - Works at any level and across stateless requests, where a lock cannot be held
+    - cells:
+        - "**Snapshot isolation**"
+        - dirty, non-repeatable, phantom
+        - very low
+        - "40001 on same-row writes"
+        - Cheaper, and silently permits write skew
+    - cells:
+        - "**Two-phase locking**"
+        - everything
+        - blocks readers and writers
+        - deadlock, timeout
+        - Waits instead of aborting; poor on read-heavy workloads
+    - cells:
+        - "**Single-writer queue**"
+        - everything, by construction
+        - throughput ceiling of one worker
+        - a backlog
+        - Removes concurrency rather than managing it; trivially correct and does not scale
+  notes:
+    - "**Pick a constraint** whenever the rule can be expressed as one. It is enforced for every writer, including the migration script nobody reviewed."
+    - "**Pick atomic SQL** for single-row read-modify-write. It is the fix most lost-update bugs actually need."
+    - "**Pick optimistic locking** when the read and the write are in different HTTP requests and no lock can span them."
+    - "**Pick `FOR UPDATE`** when you know exactly which row the invariant hangs on and contention is moderate."
+    - "**Pick SERIALIZABLE** when the invariant spans rows and you cannot name a single row to lock — and write the retry loop first."
+
+resources:
+  - url: https://www.postgresql.org/docs/current/transaction-iso.html
+    title: PostgreSQL — Transaction Isolation
+    why: the clearest vendor documentation on the subject, and explicit about what its `REPEATABLE READ` really is.
+  - url: https://www.microsoft.com/en-us/research/wp-content/uploads/2016/02/tr-95-51.pdf
+    title: "A Critique of ANSI SQL Isolation Levels (Berenson et al., 1995)"
+    why: the paper that named snapshot isolation and showed the standard's anomaly table to be incomplete.
+  - url: https://drkp.net/papers/ssi-vldb12.pdf
+    title: "Serializable Snapshot Isolation in PostgreSQL"
+    why: how SSI detects dangerous structures without locking reads, from the people who implemented it.
+  - url: https://jepsen.io/consistency
+    title: Jepsen — Consistency models
+    why: the map of isolation and consistency levels, including why serializable and linearizable are different things.
+  - url: https://dev.mysql.com/doc/refman/9.0/en/innodb-transaction-isolation-levels.html
+    title: MySQL — InnoDB Transaction Isolation Levels
+    why: the gap-lock behaviour and the locking-read exception, both of which differ from every other engine.
+  - url: https://www.cockroachlabs.com/blog/what-write-skew-looks-like/
+    title: What Write Skew Looks Like
+    why: worked examples of the anomaly that survives snapshot isolation, with the interleavings spelled out.

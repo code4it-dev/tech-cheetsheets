@@ -1,0 +1,997 @@
+title: Hockey-stick curve
+slug: hockey-stick-curve
+tagline: Latency does not degrade gracefully. It is flat, flat, flat, and then it is an incident.
+asof: Dec 2026 · the utilisation law and Kingman's approximation; examples from queueing theory and capacity planning
+description: "Hockey-stick curve cheatsheet: why response time is flat until about 70% utilisation and then explodes, the R = S/(1-rho) relationship, why variability moves the knee left, pooling, headroom, load shedding and the retry-driven metastable failure past rho = 1."
+aliases:
+  - Hockey-stick curve
+  - hockey stick
+  - latency knee
+  - the knee
+  - saturation curve
+  - utilisation curve
+  - response time curve
+  - utilisation law
+  - knee of the curve
+keywords:
+  - hockey stick
+  - latency
+  - utilisation
+  - saturation
+  - capacity planning
+  - queueing
+  - performance
+  - headroom
+  - tail latency
+  - load shedding
+related: [ queueing-theory, littles-law, percentiles, load-shedding, backpressure, back-of-the-envelope ]
+category: "Capacity & performance"
+
+overview:
+  - "Plot response time against utilisation for anything that serves requests one at a time — a CPU, a disk, a connection pool, a thread, a cashier — and you get the same shape. Flat and boring up to roughly 70%, a visible bend, then a near-vertical rise towards an asymptote at 100%. It is the single most useful curve in capacity planning, and the reason systems appear to fail without warning."
+  - "The arithmetic is one line: `R = S / (1 − ρ)`, where `S` is how long the work itself takes and `ρ` is utilisation. At 50% a request waits about as long as it takes to serve; at 90% it waits nine times as long; at 99% ninety-nine times. The curve is not a threshold being crossed or a resource breaking — the same formula applies at every point, and the system was always on this curve. You were simply standing on the flat part where its slope is invisible."
+  - "Two consequences follow, and both are counter-intuitive. Equal increases in traffic buy wildly unequal increases in latency, so the last 10% of growth costs more than the first 70%. And **variability moves the knee left**: bursty arrivals or uneven service times can put the bend at 50% rather than 80%, which is why real systems degrade earlier than a textbook predicts. Capacity planning is therefore about where on the curve you choose to live, not about how much latency you can tolerate."
+footnote: "\"Hockey stick\" also names the flat-then-exponential growth curve in business plans and climate reconstructions. This page is the engineering one: the latency-versus-load saturation curve, sometimes called the knee of the curve or the response-time curve."
+
+architecture:
+  svg: hockey-stick-curve/architecture.svg
+  alt: Response time plotted against utilisation, flat up to about 70 per cent and then bending sharply upwards towards an asymptote at 100 per cent
+  caption: Nothing breaks at the knee. The arithmetic was always this — you were on the flat part.
+
+howItWorks:
+  - md: The first animation walks a real service up the curve in equal traffic steps, so the unequal latency steps are visible. The second is what to do about it, in the order the options are worth reaching for.
+  - note: run at 50-70%. the headroom is not waste, it is the only thing absorbing your next traffic spike.
+  - anim:
+      id: anim-knee
+      title: 1 · Five equal traffic increases, five very unequal outcomes
+      svg: hockey-stick-curve/anim-knee.svg
+      alt: A marker walking up the response-time curve as traffic grows in equal steps, showing latency rising slowly and then explosively past the knee
+      steps:
+        - say: "A service that takes 5 ms to handle one request and can manage 2,000 a second. With nothing arriving, a request waits for nothing and the response time is simply the work: 5 ms."
+          hl: [ hn-panel ]
+          text:
+            hn-p1: "arrival rate λ = 0 req/s"
+            hn-p2: "utilisation ρ = 0%"
+            hn-p3: "response time R = 5 ms"
+            hn-p4: "queue length = 0"
+            hn-v: "idle: every request is served immediately, and the response time is just the work itself"
+        - say: "A thousand a second: half of capacity. Half the time a new request finds the server busy and waits behind one other, so response time is 10 ms — double the service time, at half the load."
+          unhl: [ hn-panel ]
+          move:
+            hn-dot: [ 305, -20 ]
+          text:
+            hn-p1: "arrival rate λ = 1,000 req/s"
+            hn-p2: "utilisation ρ = 50%"
+            hn-p3: "response time R = 10 ms   (5 / 0.5)"
+            hn-p4: "queue length ≈ 0.5"
+            hn-p5: "the dashboards are green and nobody is thinking about capacity"
+            hn-s3: "R = 5 / (1 − 0.50) = 10 ms"
+            hn-v: "50% busy already doubles the response time — and this is the comfortable part of the curve"
+        - say: "Add 200 req/s. Utilisation goes to 60% and latency to 12.5 ms — up 2.5 ms. Extrapolating from this is how capacity plans go wrong, because the step looks linear."
+          move:
+            hn-dot: [ 366, -30 ]
+          text:
+            hn-p1: "arrival rate λ = 1,200 req/s   (+200)"
+            hn-p2: "utilisation ρ = 60%"
+            hn-p3: "response time R = 12.5 ms   (+2.5 ms)"
+            hn-p4: "queue length ≈ 0.9"
+            hn-p5: "a 20% traffic rise for a 25% latency rise — nothing alarming"
+            hn-s3: "R = 5 / (1 − 0.60) = 12.5 ms"
+            hn-v: "the first steps look linear, which is exactly what makes the later ones a surprise"
+        - say: "Another 200. Now 70%, 16.7 ms, up 4.2 ms — a bigger jump for the same extra traffic. The curve has started to bend, though no alert has fired."
+          move:
+            hn-dot: [ 427, -47 ]
+          text:
+            hn-p1: "arrival rate λ = 1,400 req/s   (+200)"
+            hn-p2: "utilisation ρ = 70%"
+            hn-p3: "response time R = 16.7 ms   (+4.2 ms)"
+            hn-p4: "queue length ≈ 1.6"
+            hn-p5: "the same +200 cost nearly twice the latency it cost last time"
+            hn-s3: "R = 5 / (1 − 0.70) = 16.7 ms"
+            hn-v: "identical traffic steps, growing latency steps — this is the shape, and it is already visible"
+          fill:
+            hn-panel: "#fbf3c4"
+        - say: "Another 200 takes it to 80% and 25 ms — up 8.3 ms this time. Response time has grown five-fold while traffic grew 60%. This is the knee, and it is where the first tickets arrive."
+          move:
+            hn-dot: [ 488, -80 ]
+          text:
+            hn-p1: "arrival rate λ = 1,600 req/s   (+200)"
+            hn-p2: "utilisation ρ = 80%"
+            hn-p3: "response time R = 25 ms   (+8.3 ms)"
+            hn-p4: "queue length ≈ 3.2"
+            hn-p5: "5× the idle latency, from a 60% traffic increase"
+            hn-s3: "R = 5 / (1 − 0.80) = 25 ms"
+            hn-s5: "every request now waits behind three others"
+            hn-v: "the knee: past here the curve is steeper than any traffic forecast you have"
+        - say: "Another 200 — the same step again — and latency doubles to 50 ms. The increment that cost 2.5 ms at the start now costs 25 ms, and nothing about the system has changed."
+          move:
+            hn-dot: [ 549, -180 ]
+          text:
+            hn-p1: "arrival rate λ = 1,800 req/s   (+200)"
+            hn-p2: "utilisation ρ = 90%"
+            hn-p3: "response time R = 50 ms   (+25 ms)"
+            hn-p4: "queue length ≈ 8.1"
+            hn-p5: "the same +200 req/s now costs ten times the latency it cost at the start"
+            hn-s3: "R = 5 / (1 − 0.90) = 50 ms"
+            hn-s5: "and the p99 is far worse than this average"
+            hn-v: "10× the idle latency — and you are still only at 90% of nominal capacity"
+          fill:
+            hn-panel: "#f9e3df"
+            hn-verd: "#f9e3df"
+            hn-v: "#c53b3b"
+        - say: "One more step and arrivals meet capacity. There is no response time to compute: work arrives at least as fast as it departs, so the queue grows for as long as the load lasts."
+          move:
+            hn-dot: [ 555, -202 ]
+          text:
+            hn-p1: "arrival rate λ = 2,000 req/s   (+200)"
+            hn-p2: "utilisation ρ = 100%"
+            hn-p3: "response time R = ∞"
+            hn-p4: "queue length = growing, without limit"
+            hn-p5: "latency is now set by your timeout, not by the system"
+            hn-s3: "R = 5 / (1 − 1.00) = undefined"
+            hn-s5: "every request will eventually time out, including the ones being served fine"
+            hn-v: "ρ = 1 is not \"fully utilised\", it is \"the queue never drains\""
+          fill:
+            hn-dot: "#c53b3b"
+        - say: "So the planning target is utilisation, not latency. Pick a point on the flat part, and a traffic spike moves you along a gentle slope instead of up a cliff."
+          move:
+            hn-dot: [ 305, -20 ]
+          text:
+            hn-p1: "target: λ = 1,000 req/s of 2,000"
+            hn-p2: "utilisation ρ = 50%"
+            hn-p3: "response time R = 10 ms"
+            hn-p4: "headroom: traffic can double before the knee"
+            hn-p5: "a 2× spike costs 15 ms; from 90% it would cost everything"
+            hn-s3: "R = 5 / (1 − 0.50) = 10 ms"
+            hn-s5: " "
+            hn-v: "50% utilisation is not 50% waste — it is the budget that absorbs your next spike"
+          fill:
+            hn-dot: "#2f6b3f"
+            hn-panel: "#e3eedc"
+            hn-verd: "#e3eedc"
+            hn-v: "#2f6b3f"
+        - say: "And the knee is not fixed at 80%. Kingman's formula multiplies the wait by the variability of arrivals and service times, so a bursty workload hits the same latency at 50% utilisation."
+          move:
+            hn-dot: [ 427, -47 ]
+          text:
+            hn-p2: "variability moves the knee, not the formula"
+            hn-p3: "W ≈ (ρ/(1−ρ)) · ((C²ₐ + C²ₛ)/2) · S"
+            hn-p4: "smooth traffic, uniform work → knee near 80%"
+            hn-p5: "bursty traffic or a heavy tail → knee near 50%, or lower"
+            hn-s3: "C² = 1 for pure randomness; real traffic is often 2–10"
+            hn-s5: "measure your own curve: it is an afternoon's load test, not a guess"
+            hn-v: "the shape is universal; where the bend sits is a property of your workload"
+          fill:
+            hn-panel: "#fbf3c4"
+            hn-verd: "#e8ece2"
+            hn-v: "#23362e"
+  - anim:
+      id: anim-fix
+      title: 2 · Staying left of the knee
+      svg: hockey-stick-curve/anim-fix.svg
+      alt: A utilisation meter with an operating point moving along it, and panels showing headroom, autoscaling, load shedding and the retry-driven metastable failure
+      steps:
+        - say: "Start where incidents start: running hot because the capacity looked affordable. 90% utilisation, latency ten times the service time, and no room for anything unexpected."
+          move:
+            hx-mark: [ 522, 0 ]
+          text:
+            hx-markt: "90%"
+            hx-pn: "the starting position"
+            hx-p1: "ρ = 0.90 · R = 10 × S"
+            hx-p2: "every instance sized for the average, not the peak"
+            hx-p3: "no slack for a deploy, a GC pause or a dependency slowing down"
+            hx-rn: "what happens next"
+            hx-r1: "any 11% traffic rise pushes ρ past 1"
+            hx-r2: "latency becomes a function of your timeout"
+            hx-r3: "and the alert arrives after the users do"
+            hx-v: "90% utilisation is not efficiency, it is an incident scheduled for the next busy hour"
+          fill:
+            hx-mark: "#c53b3b"
+            hx-markt: "#c53b3b"
+            hx-verd: "#f9e3df"
+            hx-v: "#c53b3b"
+        - say: "Fix one, and the only one that is purely preventative: headroom. Size for the peak plus a margin so ordinary operation sits at 50–65%, on the flat part."
+          move:
+            hx-mark: [ 290, 0 ]
+          text:
+            hx-markt: "50%"
+            hx-pn: "1 · headroom"
+            hx-p1: "size for peak × 1.5, not for the average"
+            hx-p2: "target ρ = 0.5–0.65 in steady state"
+            hx-p3: "R = 2S at 50% versus 10S at 90%"
+            hx-p4: "and a doubling of traffic still lands at ρ = 1.0 — not past it"
+            hx-rn: "what it costs"
+            hx-r1: "roughly 1.8× the machines of running at 90%"
+            hx-r2: "and that is the entire bill for predictable latency"
+            hx-r3: "cheaper than one incident, in almost every case"
+            hx-r4: "note: a single server at 50% is still far worse than ten at 50%"
+            hx-v: "the cheapest fix on this page, and the one most often argued away in a cost review"
+          fill:
+            hx-mark: "#2f6b3f"
+            hx-markt: "#2f6b3f"
+            hx-verd: "#e3eedc"
+            hx-v: "#2f6b3f"
+        - say: "Pooling helps more than the headroom does. Ten servers behind one queue at 80% behave far better than ten separate queues at 80%, because an idle server can take someone else's work."
+          text:
+            hx-pn: "1b · pool the capacity"
+            hx-p1: "M/M/1 at ρ = 0.8  →  wait ≈ 4 × S"
+            hx-p2: "M/M/10 at ρ = 0.8  →  wait ≈ 0.6 × S"
+            hx-p3: "same utilisation, six times less queueing"
+            hx-p4: "shared queue, least-connections balancing, no sticky routing"
+            hx-rn: "what it costs"
+            hx-r1: "nothing, if you already have several instances"
+            hx-r2: "it is a load-balancing choice, not a capacity purchase"
+            hx-r3: "random or round-robin routing throws most of it away"
+            hx-r4: "see Load balancing and Queueing theory"
+            hx-v: "one queue for ten servers moves the knee right, for free"
+        - say: "Autoscaling looks like the answer and is half of one. It reacts in minutes — metric lag, scheduling, warm-up — while the curve moves you from 70% to 100% in seconds."
+          move:
+            hx-mark: [ 435, 0 ]
+          text:
+            hx-markt: "75%"
+            hx-pn: "2 · autoscale"
+            hx-p1: "detect (30–60 s) + schedule (30 s) + warm up (60–180 s)"
+            hx-p2: "two to four minutes before new capacity serves anything"
+            hx-p3: "a flash crowd arrives in seconds"
+            hx-p4: "so scale on a leading signal — queue depth, concurrency — not on CPU"
+            hx-rn: "what it costs"
+            hx-r1: "handles growth and diurnal cycles well"
+            hx-r2: "handles spikes badly, and spikes are what hurt"
+            hx-r3: "scale out early, at 60%, not at 85%"
+            hx-r4: "keep warm headroom for the first two minutes"
+            hx-v: "autoscaling buys capacity for tomorrow's load, not for the next thirty seconds"
+          fill:
+            hx-mark: "#d9c25a"
+            hx-markt: "#5f6f66"
+            hx-verd: "#e8ece2"
+            hx-v: "#23362e"
+        - say: "Which leaves the one thing that always works: refuse work. If arrivals cannot be reduced, reject some at the door so the ones you accept stay on the flat part."
+          move:
+            hx-mark: [ 435, 0 ]
+          text:
+            hx-pn: "3 · shed load"
+            hx-p1: "a bounded queue, and a 503 when it is full"
+            hx-p2: "reject cheaply and instantly — never queue the rejection"
+            hx-p3: "shed by priority: health checks and payments before bulk exports"
+            hx-p4: "ρ is held at 0.75 by construction, whatever arrives"
+            hx-rn: "what it costs"
+            hx-r1: "some requests fail, visibly and immediately"
+            hx-r2: "instead of all requests timing out, slowly"
+            hx-r3: "clients can retry a fast 503; they cannot retry a 30 s hang"
+            hx-r4: "see Load shedding and Backpressure"
+            hx-v: "a fast failure for 10% beats a 30-second timeout for everyone"
+          fill:
+            hx-mark: "#2f6b3f"
+            hx-markt: "#2f6b3f"
+            hx-verd: "#e3eedc"
+            hx-v: "#2f6b3f"
+        - say: "Reducing variability moves the knee right without buying anything. Kingman says the wait scales with the variability of arrivals and of service times, and both are often fixable."
+          text:
+            hx-pn: "3b · reduce variability"
+            hx-p1: "cap request cost — paginate, limit result size, time out slow paths"
+            hx-p2: "smooth arrivals — a queue in front, a token bucket, client jitter"
+            hx-p3: "separate slow work from fast work into different pools"
+            hx-p4: "halving C² roughly halves the queueing delay at any ρ"
+            hx-rn: "what it costs"
+            hx-r1: "engineering time, not machines"
+            hx-r2: "one unbounded query can dominate a whole pool's C²ₛ"
+            hx-r3: "and a cron job firing on the hour dominates C²ₐ"
+            hx-r4: "add jitter to every scheduled client — see Retry, backoff & jitter"
+            hx-v: "two services with identical throughput can have knees thirty points apart"
+        - say: "Get none of this right and the failure outlives its cause. Clients time out, retry, and the retries raise the arrival rate exactly as throughput falls."
+          move:
+            hx-mark: [ 580, 0 ]
+          text:
+            hx-markt: ">100%"
+            hx-pn: "4 · what happens if you do nothing"
+            hx-p1: "ρ > 1 → timeouts → retries → λ rises → ρ rises further"
+            hx-p2: "work is spent on requests whose clients already gave up"
+            hx-p3: "goodput falls to near zero while the machines stay at 100% CPU"
+            hx-p4: "and removing the original traffic spike does not recover it"
+            hx-rn: "a metastable failure"
+            hx-r1: "the overload now sustains itself"
+            hx-r2: "recovery needs the load removed entirely, or the fleet restarted"
+            hx-r3: "prevent it: bounded queues, deadlines, retry budgets, circuit breakers"
+            hx-r4: "see Retry, backoff & jitter and Circuit breaker"
+            hx-v: "past ρ = 1 the system stops being a queue and becomes a feedback loop"
+          fill:
+            hx-mark: "#c53b3b"
+            hx-markt: "#c53b3b"
+            hx-verd: "#f9e3df"
+            hx-v: "#c53b3b"
+        - say: "The summary is one sentence. You do not manage latency — you manage utilisation, and latency follows from where on this curve you chose to stand."
+          move:
+            hx-mark: [ 377, 0 ]
+          text:
+            hx-markt: "65%"
+            hx-pn: "the whole page"
+            hx-p1: "alert on utilisation and queue depth, not only on latency"
+            hx-p2: "latency alerts fire after the knee; utilisation alerts fire before it"
+            hx-p3: "measure your own curve with a load test, and mark the bend"
+            hx-p4: "then set the autoscaling target below it, not at it"
+            hx-rn: "the numbers worth keeping"
+            hx-r1: "ρ = 0.5 → R = 2S      ρ = 0.9 → R = 10S"
+            hx-r2: "ρ = 0.7 → R = 3.3S    ρ = 0.99 → R = 100S"
+            hx-r3: "pooling moves the knee right; variability moves it left"
+            hx-r4: "headroom is the budget line item that prevents incidents"
+            hx-v: "the goal is never \"fix the latency\" — it is \"keep ρ on the flat part\""
+          fill:
+            hx-mark: "#2f6b3f"
+            hx-markt: "#2f6b3f"
+            hx-verd: "#e3eedc"
+            hx-v: "#2f6b3f"
+
+concepts:
+  - term: Utilisation (ρ)
+    short: The fraction of time a server is busy — arrival rate divided by service rate. The x-axis of the whole curve.
+    see: [ The knee, Utilisation law, Headroom ]
+    detail: |-
+      `ρ = λ / μ`, where `λ` is arrivals per second and `μ` is how many one server can complete per second. For `c` servers sharing a queue it is `λ / (c·μ)`. At `ρ = 0.5` the server is busy half the time; at `ρ = 1` it never stops.
+
+      It is not a measure of health, and this is where intuition fails. A disk at 95% utilisation is not "nearly out of capacity" in a linear sense — it is already deep into the steep part of the curve, with a queue an order of magnitude longer than at 70%.
+
+      Measure the right thing. CPU utilisation is a poor proxy for a service whose bottleneck is a connection pool or a thread limit. The utilisation that matters is of whatever resource the requests actually queue for, which is often not the one your dashboard shows.
+
+      #### Response time by utilisation
+
+      | ρ | R (multiples of S) | Queue length |
+      | --- | --- | --- |
+      | 0.1 | 1.1 | 0.01 |
+      | 0.5 | 2.0 | 0.5 |
+      | 0.7 | 3.3 | 1.6 |
+      | 0.8 | 5.0 | 3.2 |
+      | 0.9 | 10.0 | 8.1 |
+      | 0.95 | 20.0 | 18.1 |
+      | 0.99 | 100.0 | 98.0 |
+
+      #### How it relates
+
+      - **The knee** is a region of this axis, not a separate phenomenon.
+      - The **utilisation law** turns it into a response time.
+  - term: The knee
+    short: The region where the curve bends from flat to near-vertical — conventionally 70–80%, but a property of your workload, not a constant.
+    see: [ Utilisation (ρ), Kingman's formula, Headroom ]
+    detail: |-
+      The point where the second derivative becomes large enough to matter. Below it, a traffic increase costs proportionally little latency; above it, the same increase costs a great deal more. Nothing changes state — the curve is smooth — but the practical difference between the two sides is the difference between a capacity plan and an incident.
+
+      The 70–80% figure assumes a single server with Poisson arrivals and exponential service times. Real systems move in both directions: variability drags the knee left, sometimes to 50% or below, while pooling several servers behind one queue pushes it right, so a large cluster can sit comfortably at 85%.
+
+      Which is why the only honest answer is to measure it. Ramp load, plot latency against utilisation, and mark where the slope takes off. That number is a property of your service and belongs in your autoscaling configuration.
+
+      #### Where the knee lands
+
+      | Workload | Approximate knee |
+      | --- | --- |
+      | Single thread, bursty arrivals | 40–50% |
+      | Single server, Poisson arrivals | 70–80% |
+      | 10 servers, shared queue | 85–90% |
+      | 100 servers, shared queue | 90–95% |
+      | Heavy-tailed request costs | can be below 40% |
+
+      #### How it relates
+
+      - **Kingman's formula** explains why it moves, and in which direction.
+      - **Headroom** is the decision to stay left of it.
+  - term: Service time (S)
+    short: How long the work itself takes with nothing queued. The floor the curve starts from, and the only thing optimisation reduces.
+    see: [ Response time (R), Queueing delay, Utilisation law ]
+    detail: |-
+      The time to handle one request on an otherwise idle system — the pure work, with no waiting. It is what a benchmark on a quiet machine measures, and what profiling and query tuning actually improve.
+
+      It appears twice in the curve, which is why reducing it is doubly valuable. It is a direct multiplier on response time, and it raises capacity `μ = 1/S`, which lowers `ρ` for the same traffic and moves you back down the curve. Halving the service time at `ρ = 0.9` roughly halves utilisation *and* halves the base — turning 50 ms into about 5.6 ms, not 25 ms.
+
+      It is also what a load test under light load reports, which is why a service that benchmarks at 5 ms can serve 50 ms in production with no code difference whatsoever.
+
+      #### Where the time goes at each ρ
+
+      | ρ | Service | Waiting | Total |
+      | --- | --- | --- | --- |
+      | 0.1 | 5 ms | 0.6 ms | 5.6 ms |
+      | 0.5 | 5 ms | 5 ms | 10 ms |
+      | 0.8 | 5 ms | 20 ms | 25 ms |
+      | 0.95 | 5 ms | 95 ms | 100 ms |
+
+      #### How it relates
+
+      - **Response time (R)** is this plus **queueing delay**.
+      - It sets the capacity `μ` that **utilisation (ρ)** is measured against.
+  - term: Queueing delay
+    short: Time spent waiting rather than being served. It is nearly all of the response time past the knee, and it is invisible to a profiler.
+    see: [ Service time (S), Response time (R), The knee ]
+    detail: |-
+      `W = R − S`. At low utilisation it rounds to zero; at `ρ = 0.9` it is nine times the service time; at `ρ = 0.99`, ninety-nine times. Past the knee, almost all of a request's latency is time spent doing nothing at all.
+
+      This is why profiling a slow production system is so often misleading. The profiler shows where CPU time goes, and CPU time is the part that did not change — the 45 ms of a 50 ms request that is pure waiting appears nowhere in the flame graph.
+
+      It is also why queue depth is the better leading indicator. Latency is a lagging signal that rises once the queue is already deep, while queue depth rises first and is cheap to export.
+
+      #### What to measure instead of latency
+
+      | Signal | Why |
+      | --- | --- |
+      | Queue depth / pending requests | rises before latency does |
+      | In-flight concurrency | Little's Law gives latency from it |
+      | Utilisation of the real bottleneck | the x-axis of this curve |
+      | Time-in-queue, separately from time-in-service | separates the two causes |
+
+      #### How it relates
+
+      - It is the gap between **service time (S)** and **response time (R)**.
+      - **Little's Law** relates it to how many requests are in flight.
+  - term: Response time (R)
+    short: Service time plus queueing delay — what the client experiences, and the y-axis of the curve.
+    see: [ Service time (S), Queueing delay, Tail amplification ]
+    detail: |-
+      `R = S + W`, and under the simplest assumptions `R = S / (1 − ρ)`. It is what an SLO is written against and what a user feels, and it differs from service time by exactly the amount of queueing the system is doing.
+
+      One caution: the formula gives an *average*. The distribution past the knee is heavily skewed, so a mean of 25 ms can sit alongside a p99 of several hundred — the knee is far more violent in the tail than in the average, which is where most monitoring looks.
+
+      Two services with identical response times can also be in completely different positions. One at `ρ = 0.3` with a 30 ms service time is comfortable; one at `ρ = 0.9` with a 3 ms service time has the same latency and no headroom at all. Latency alone does not tell you where you are on the curve.
+
+      #### Mean versus tail at each ρ
+
+      | ρ | Mean R | p99 (M/M/1) |
+      | --- | --- | --- |
+      | 0.5 | 2.0 S | ~9 S |
+      | 0.7 | 3.3 S | ~15 S |
+      | 0.9 | 10 S | ~46 S |
+      | 0.95 | 20 S | ~92 S |
+
+      #### How it relates
+
+      - It is **service time (S)** plus **queueing delay**.
+      - **Tail amplification** is why its p99 moves so much faster than its mean.
+  - term: Utilisation law
+    short: "R = S / (1 − ρ) — the one-line model that produces the whole curve, and the asymptote at ρ = 1."
+    see: [ Utilisation (ρ), Kingman's formula, Little's Law ]
+    detail: |-
+      Strictly it is the M/M/1 response-time formula: one server, Poisson arrivals, exponentially distributed service times. The assumptions are rarely true in detail, and the *shape* it produces is nevertheless universally right — the `1/(1 − ρ)` factor comes from a request having to wait behind whatever is already there, and that holds for any queue.
+
+      The useful way to carry it is as a ratio rather than a formula. The multiplier on service time is `1/(1 − ρ)`: 2× at 50%, 3.3× at 70%, 5× at 80%, 10× at 90%, 100× at 99%. That is enough to do capacity arithmetic on a whiteboard.
+
+      For a real system, use it to find the shape and measure to find the constants. The model tells you a 10% traffic rise at 90% utilisation is catastrophic; only a load test tells you where your own knee is.
+
+      #### The formulas worth knowing
+
+      ```
+      ρ  = λ / (c·μ)                  utilisation
+      R  = S / (1 − ρ)                response time (M/M/1)
+      W  = R − S = S·ρ/(1 − ρ)        queueing delay
+      Lq = ρ² / (1 − ρ)               requests waiting
+      L  = λ·R                        requests in the system (Little's Law)
+      ```
+
+      #### How it relates
+
+      - **Kingman's formula** generalises it to arbitrary variability.
+      - **Little's Law** connects it to concurrency, which is often easier to measure.
+  - term: Kingman's formula
+    short: The generalisation that explains why real knees arrive early — the wait scales with the variability of arrivals and of service times.
+    see: [ The knee, Coefficient of variation, Utilisation law ]
+    detail: |-
+      `W ≈ (ρ / (1 − ρ)) · ((C²ₐ + C²ₛ) / 2) · S`. The first factor is the familiar utilisation term; the second is a pure variability multiplier that the simple model fixes at 1.
+
+      That multiplier is the practical content. Doubling the variability of your request costs doubles the queueing delay at *every* utilisation, which is equivalent to moving the whole curve left. A service whose requests take between 1 ms and 2 seconds behaves far worse at 70% than one whose requests always take 50 ms, at identical throughput.
+
+      It also gives a lever that costs no hardware. Capping request cost, paginating, timing out slow paths, smoothing arrivals with jitter, and separating slow work into its own pool all reduce `C²` — and therefore latency — without adding a single machine.
+
+      #### Variability multipliers
+
+      | C²ₐ | C²ₛ | Multiplier | Workload |
+      | --- | --- | --- | --- |
+      | 0 | 0 | 0 | perfectly regular (theoretical) |
+      | 1 | 1 | 1 | Poisson arrivals, exponential service |
+      | 1 | 4 | 2.5 | mixed fast and slow requests |
+      | 4 | 4 | 4 | bursty traffic and variable work |
+      | 10 | 10 | 10 | cron spikes plus unbounded queries |
+
+      #### How it relates
+
+      - It explains why **the knee** is not fixed at 80%.
+      - **Coefficient of variation** is how `C²` is measured.
+  - term: Coefficient of variation
+    short: Standard deviation divided by the mean, squared. The number that decides how far left your knee sits — and it is easy to measure.
+    see: [ Kingman's formula, Service time (S), The knee ]
+    detail: |-
+      `C² = (σ/μ)²`. For service times, compute it from the latency histogram you already collect. A value near 1 means exponential-like variation; above 4 means a mixed workload where a few requests cost far more than the rest; above 10 means a heavy tail dominating everything.
+
+      The common cause of a high `C²ₛ` is one unbounded code path sharing a pool with many cheap ones — a report query, an export, a request whose cost scales with a customer's data. A single such path can double the queueing delay for every other request in the pool.
+
+      `C²ₐ` is usually self-inflicted too. Clients polling on exact minute boundaries, cron jobs at the top of the hour and retries without jitter all turn a smooth arrival stream into a spiky one. Adding jitter is a one-line change with a measurable effect on tail latency.
+
+      #### Diagnosing from the latency histogram
+
+      | p99 / p50 | Implied C²ₛ | Verdict |
+      | --- | --- | --- |
+      | < 3 | ~1 | uniform; the model applies |
+      | 5–10 | 3–6 | mixed costs; consider separate pools |
+      | 20+ | 10+ | heavy tail dominating the queue |
+
+      #### How it relates
+
+      - It is the input to **Kingman's formula**.
+      - Reducing it moves **the knee** right at no hardware cost.
+  - term: Pooling (M/M/c)
+    short: One queue feeding c servers beats c separate queues at the same utilisation, because no server idles while work waits.
+    see: [ The knee, Headroom, Utilisation (ρ) ]
+    detail: |-
+      The supermarket observation: one line feeding ten tills is faster than ten lines of one. With separate queues a server can be idle while a request waits elsewhere; with a shared queue that cannot happen, so the queueing delay at the same `ρ` is dramatically lower.
+
+      The effect is large and grows with `c`. At `ρ = 0.8`, a single server queues about 4 service times; ten servers behind one queue queue about 0.6. That is why a large fleet can safely run at a utilisation that would be reckless for one instance.
+
+      Realising it requires actual pooling. Sticky sessions, consistent hashing on the request, and client-side round robin all partition the queue and give back most of the benefit. Least-outstanding-requests balancing is the routing policy that approximates a shared queue best.
+
+      #### Queueing delay at ρ = 0.8, in service times
+
+      | Servers | Separate queues | Shared queue |
+      | --- | --- | --- |
+      | 1 | 4.0 | 4.0 |
+      | 2 | 4.0 | 2.0 |
+      | 10 | 4.0 | 0.6 |
+      | 50 | 4.0 | 0.1 |
+
+      #### How it relates
+
+      - It moves **the knee** right, which is the cheapest way to do so.
+      - It changes how much **headroom** a given fleet actually needs.
+  - term: Headroom
+    short: Deliberately unused capacity. It is not waste — it is the budget that absorbs spikes, failures and deploys.
+    see: [ The knee, Autoscaling lag, Pooling (M/M/c) ]
+    detail: |-
+      Target utilisation is a design decision with a latency consequence, and it is usually made by accident in a cost review. Running at 50% means a traffic doubling still lands at `ρ = 1.0` rather than far past it; running at 90% means an 11% rise does.
+
+      Three demands compete for the same slack. A traffic spike, the loss of an instance — with `N` instances, losing one raises everyone else's utilisation by `1/(N−1)` — and a deploy that temporarily removes capacity. A fleet at 90% that cannot lose a single node is one bad deploy from a cascading failure.
+
+      The reframing that wins the argument: headroom is not idle machines, it is the part of the bill that buys predictable latency. The comparison is against the cost of an incident, not against the cost of a smaller fleet.
+
+      #### Target utilisation by workload
+
+      | Workload | Target ρ |
+      | --- | --- |
+      | Latency-sensitive, user-facing | 0.40–0.60 |
+      | Internal API, tolerant of some latency | 0.60–0.75 |
+      | Large pooled fleet, smooth traffic | 0.75–0.85 |
+      | Batch, throughput-oriented | 0.85–0.95 |
+      | Anything with sharp spikes | 0.30–0.50 |
+
+      #### How it relates
+
+      - It is the decision to stay left of **the knee**.
+      - It is also what covers **autoscaling lag** while new capacity warms up.
+  - term: Tail amplification
+    short: The p99 climbs far faster than the mean as the knee is approached, and a request touching many services inherits every one of their tails.
+    see: [ Response time (R), Queueing delay, Pooling (M/M/c) ]
+    detail: |-
+      Two multiplications, and both are brutal. The latency distribution at high utilisation is skewed, so the p99 rises much faster than the average — a mean doubling can be a p99 going up five-fold.
+
+      Then fan-out multiplies again. A request that calls 10 services in parallel and waits for all of them experiences the *maximum* of 10 samples, so a per-service p99 of 1% becomes roughly a 10% chance that the overall request is slow. At 100 fan-out, the p99 of the whole is close to the p99.99 of the parts.
+
+      This is why systems with healthy average dashboards have unhappy users, and why hedged requests, deadlines and a lower target utilisation on fan-out paths are worth paying for.
+
+      #### Fan-out effect on p99
+
+      | Services called | Chance of hitting a p99 tail |
+      | --- | --- |
+      | 1 | 1% |
+      | 10 | ~10% |
+      | 50 | ~39% |
+      | 100 | ~63% |
+
+      #### How it relates
+
+      - It is the distributional truth behind the average **response time (R)**.
+      - **Pooling (M/M/c)** reduces it; fan-out multiplies it.
+  - term: Little's Law
+    short: "L = λ·W — concurrency equals throughput times latency. The identity that lets you infer any one of the three from the other two."
+    see: [ Utilisation law, Queueing delay, Response time (R) ]
+    detail: |-
+      Independent of distributions, arrival patterns and scheduling: the average number of requests in a system equals the arrival rate times the average time each spends there. It holds for any stable queue, which makes it the most reusable formula in performance work.
+
+      Its practical value is inference. Concurrency is usually the easiest of the three to measure — count in-flight requests — and it gives you latency for free. It also sizes things: a service handling 500 req/s at 40 ms needs 20 concurrent slots, so a thread pool of 10 is itself the bottleneck.
+
+      Run it in reverse to find hidden queues. If measured concurrency exceeds `λ·R` for the service time you believe in, requests are waiting somewhere you are not looking — a connection pool, a lock, a downstream call.
+
+      #### Worked sizing
+
+      | λ | R | Required concurrency |
+      | --- | --- | --- |
+      | 500/s | 40 ms | 20 |
+      | 500/s | 200 ms | 100 |
+      | 5,000/s | 10 ms | 50 |
+      | 5,000/s | 100 ms | 500 |
+
+      #### How it relates
+
+      - It complements the **utilisation law**, which needs distributional assumptions where this does not.
+      - It converts **queueing delay** into a concurrency number you can configure against.
+  - term: Load shedding
+    short: Rejecting work at the door so accepted work stays on the flat part. The only intervention that still works once you are past the knee.
+    see: [ Bounded queues, Metastable failure, Headroom ]
+    detail: |-
+      Past `ρ = 1` there are only two levers: raise capacity, which takes minutes, or lower arrivals, which you can do now. Shedding is lowering arrivals on purpose — refusing a share of requests so the rest are served properly.
+
+      The rejection must be genuinely cheap. A 503 that costs real work is not shedding, it is more load with a different status code. Reject before authentication, before deserialisation, before any downstream call, and return immediately.
+
+      Shed by priority rather than at random. Health checks, authentication and payments should survive while bulk exports and prefetches are the first to go — which means the service must be able to tell them apart, and that is a design decision made long before the incident.
+
+      #### Shedding policies
+
+      | Policy | Behaviour |
+      | --- | --- |
+      | Queue depth limit | reject when the queue exceeds N |
+      | Concurrency limit | reject beyond N in flight (Little's Law sizes N) |
+      | Deadline-aware | drop requests whose deadline has already passed |
+      | Priority-based | shed low-priority classes first |
+      | Adaptive (CoDel-style) | shed when time-in-queue exceeds a target |
+
+      #### How it relates
+
+      - **Bounded queues** are the mechanism that makes it possible.
+      - It is the main defence against a **metastable failure**.
+  - term: Bounded queues
+    short: A queue with a maximum length. An unbounded one converts a latency problem into an out-of-memory crash.
+    see: [ Load shedding, Metastable failure, Little's Law ]
+    detail: |-
+      An unbounded queue looks like resilience and is the opposite. Past `ρ = 1` it grows until memory runs out, and every request in it is being served long after its client gave up — so the system is doing maximum work for zero useful output.
+
+      Size the bound from the deadline, not from memory. If requests time out at 1 second and the service handles 1,000 per second, a queue longer than about 1,000 entries holds only requests that will expire before they are served. Little's Law turns the acceptable latency directly into a queue length.
+
+      Pair the bound with deadline propagation. A request that arrives with 50 ms of budget left should be dropped at the front of the queue rather than served slowly — work on an expired request is pure waste.
+
+      ```csharp
+      // a bounded channel: backpressure instead of unbounded growth
+      var channel = Channel.CreateBounded<Request>(new BoundedChannelOptions(1000)
+      {
+          FullMode = BoundedChannelFullMode.DropWrite   // shed, do not block
+      });
+
+      if (!channel.Writer.TryWrite(request))
+          return Results.StatusCode(503);               // instant, cheap rejection
+      ```
+
+      #### How it relates
+
+      - They are the mechanism behind **load shedding**.
+      - **Little's Law** converts a latency target into the right bound.
+  - term: Metastable failure
+    short: An overload that sustains itself after its cause has gone, because retries keep arrivals above capacity.
+    see: [ Load shedding, Bounded queues, Tail amplification ]
+    detail: |-
+      The failure mode that makes the right-hand side of the curve genuinely dangerous. Past `ρ = 1`, latency exceeds client timeouts; clients retry; the arrival rate rises; latency rises further. The loop has positive feedback, and once established it does not need the original spike to continue.
+
+      The signature is a system at 100% CPU with near-zero goodput, which does not recover when the traffic that caused it subsides. Recovery usually requires removing load entirely — a restart, a drained load balancer, a blocked upstream — which is why these incidents last far longer than their trigger.
+
+      Prevention is cheaper than cure, and the measures are all standard: bounded queues, fast shedding, retry budgets capping retries at a few per cent of traffic, exponential backoff with jitter, circuit breakers, and deadline propagation so expired work is dropped rather than served.
+
+      #### Prevention checklist
+
+      | Measure | Effect |
+      | --- | --- |
+      | Retry budget (≤ 10% of requests) | caps the feedback gain |
+      | Backoff with full jitter | spreads the retry wave |
+      | Bounded queue + fast 503 | keeps ρ below 1 by construction |
+      | Deadline propagation | stops work on abandoned requests |
+      | Circuit breaker | removes load from a failing dependency |
+
+      #### How it relates
+
+      - **Load shedding** and **bounded queues** are the primary defences.
+      - It is what makes crossing **the knee** qualitatively different from being slow.
+  - term: Autoscaling lag
+    short: The minutes between load arriving and new capacity serving. The curve moves in seconds, which is why scaling alone does not save you.
+    see: [ Headroom, Load shedding, The knee ]
+    detail: |-
+      Metric collection, evaluation windows, scheduling, image pull, process start and JIT or cache warm-up each add tens of seconds. Two to four minutes end to end is typical, and the first requests to a cold instance are slower still.
+
+      Meanwhile the curve is instantaneous. A flash crowd takes a service from 70% to 150% in seconds, and the queue builds for the whole of the scaling delay — long enough for a metastable failure to establish itself before the new capacity arrives.
+
+      Two adjustments help. Scale on a leading signal — queue depth or in-flight concurrency, which rise before CPU does — and set the trigger well below the knee, around 60%, so scaling starts while the curve is still flat. Autoscaling then handles growth and daily cycles, while headroom and shedding handle spikes.
+
+      #### Where the time goes
+
+      | Stage | Typical |
+      | --- | --- |
+      | Metric collection and evaluation | 30–60 s |
+      | Scheduling and provisioning | 20–60 s |
+      | Image pull and process start | 20–120 s |
+      | Warm-up (JIT, caches, pools) | 30–180 s |
+      | **Total** | **2–7 minutes** |
+
+      #### How it relates
+
+      - **Headroom** is what covers the gap while this runs.
+      - **Load shedding** is what protects you when the gap is not covered.
+
+commands:
+  heading: Essential formulas & code patterns
+  tocLabel: Formulas
+  note: measure your own knee once with a load test. it is worth more than every rule of thumb on this page.
+  groups:
+    - group: The arithmetic
+      items:
+        - code: |-
+            ρ  = λ / (c · μ)             utilisation: arrivals ÷ (servers × service rate)
+            R  = S / (1 − ρ)             response time, M/M/1
+            W  = S · ρ / (1 − ρ)         queueing delay = R − S
+            Lq = ρ² / (1 − ρ)            requests waiting
+            L  = λ · R                   requests in the system (Little's Law)
+
+            W ≈ (ρ/(1−ρ)) · ((C²ₐ + C²ₛ)/2) · S      Kingman, for real variability
+
+            # the multiplier, which is what to memorise:
+            # ρ=0.5 → 2×   ρ=0.7 → 3.3×   ρ=0.8 → 5×   ρ=0.9 → 10×   ρ=0.99 → 100×
+          what: Five lines that answer most capacity questions. The multiplier table is the part worth carrying in your head.
+        - lang: csharp
+          code: |-
+            public static class Saturation
+            {
+                // response time at a given utilisation
+                public static double ResponseTime(double serviceMs, double rho) =>
+                    rho >= 1 ? double.PositiveInfinity : serviceMs / (1 - rho);
+
+                // Kingman: the same, with real variability
+                public static double ResponseTimeVariable(
+                    double serviceMs, double rho, double cvaSq, double cvsSq) =>
+                    serviceMs + serviceMs * (rho / (1 - rho)) * ((cvaSq + cvsSq) / 2);
+
+                // the utilisation that still meets an SLO
+                public static double MaxUtilisation(double serviceMs, double targetMs) =>
+                    1 - serviceMs / targetMs;      // 5 ms service, 50 ms SLO → ρ ≤ 0.90
+            }
+          what: "`MaxUtilisation` is the useful one: it turns a latency SLO directly into the utilisation target your autoscaler should use."
+        - lang: python
+          code: |-
+            def response_time(service_ms: float, rho: float) -> float:
+                return float("inf") if rho >= 1 else service_ms / (1 - rho)
+
+            def max_utilisation(service_ms: float, target_ms: float) -> float:
+                """Highest ρ that still meets the SLO."""
+                return 1 - service_ms / target_ms
+
+            # the table worth printing out
+            for rho in (0.1, 0.5, 0.7, 0.8, 0.9, 0.95, 0.99):
+                print(f"ρ={rho:<5} R={response_time(5, rho):>7.1f} ms  "
+                      f"queue={rho**2/(1-rho):>6.1f}")
+            # ρ=0.5   R=   10.0 ms  queue=   0.5
+            # ρ=0.9   R=   50.0 ms  queue=   8.1
+            # ρ=0.99  R=  500.0 ms  queue=  98.0
+          what: Run this once and the shape stops being abstract. The queue column is the part that explains the latency.
+    - group: Measuring your own curve
+      items:
+        - code: |-
+            # ramp load and record latency at each step — the only way to find YOUR knee
+            for rate in 200 400 600 800 1000 1200 1400 1600 1800; do
+              echo "=== ${rate} req/s ==="
+              vegeta attack -rate=$rate -duration=60s -targets=targets.txt \
+                | vegeta report -type=json | jq '{rate: .rate, p50: .latencies.p50,
+                                                  p99: .latencies."99th", errors: .errors}'
+              sleep 30      # let queues drain before the next step
+            done
+          what: Plot p50 and p99 against rate. The point where p99 departs from p50 is your knee, and it is usually lower than you expect.
+        - lang: promql
+          code: |-
+            # utilisation of the resource that actually queues — often not CPU
+            sum(rate(container_cpu_usage_seconds_total[5m])) / sum(kube_pod_container_resource_limits{resource="cpu"})
+
+            # concurrency, which rises before latency does (Little's Law)
+            sum(http_requests_in_flight)
+
+            # the derived service time — if this is flat while latency rises, it is queueing
+            rate(http_request_duration_seconds_sum[5m]) / rate(http_request_duration_seconds_count[5m])
+
+            # variability, straight from the histogram — drives where the knee sits
+            histogram_quantile(0.99, rate(http_request_duration_seconds_bucket[5m]))
+              / histogram_quantile(0.50, rate(http_request_duration_seconds_bucket[5m]))
+          what: The last one is the cheapest diagnostic here. A p99/p50 ratio above 10 means variability is dragging your knee left.
+    - group: Staying left of it
+      items:
+        - lang: csharp
+          code: |-
+            // a concurrency limit is the knee expressed as a number.
+            // Little's Law: L = λ · R  →  500 req/s × 40 ms = 20 in flight.
+            public sealed class ConcurrencyLimiter(int limit)
+            {
+                private readonly SemaphoreSlim _slots = new(limit, limit);
+
+                public async Task<IResult> RunAsync(Func<Task<IResult>> handler)
+                {
+                    // do not WAIT for a slot — that just moves the queue
+                    if (!await _slots.WaitAsync(TimeSpan.Zero))
+                        return Results.StatusCode(503);    // instant, cheap rejection
+
+                    try { return await handler(); }
+                    finally { _slots.Release(); }
+                }
+            }
+          what: "`WaitAsync(TimeSpan.Zero)` is the whole point: a limiter that blocks has built the queue it was supposed to prevent."
+        - lang: python
+          code: |-
+            import asyncio
+            from fastapi import HTTPException
+
+            # bound concurrency so ρ cannot exceed the target, whatever arrives
+            SLOTS = asyncio.Semaphore(20)      # from L = λ · R
+
+            async def limited(handler):
+                if SLOTS.locked() and SLOTS._value <= 0:
+                    raise HTTPException(503, "overloaded")   # shed, do not queue
+                async with SLOTS:
+                    return await handler()
+
+            # and give every call a deadline, so expired work is dropped rather than served
+            async def with_deadline(coro, budget_s: float):
+                return await asyncio.wait_for(coro, timeout=budget_s)
+          what: Shedding plus deadlines. Together they keep utilisation bounded and stop work being spent on requests nobody is waiting for any more.
+        - lang: yaml
+          code: |-
+            # scale on a leading signal, and trigger well below the knee
+            apiVersion: autoscaling/v2
+            kind: HorizontalPodAutoscaler
+            spec:
+              minReplicas: 6                 # pooling: several small beats one large
+              maxReplicas: 40
+              metrics:
+                - type: Pods                 # concurrency rises before CPU does
+                  pods:
+                    metric: { name: http_requests_in_flight }
+                    target: { type: AverageValue, averageValue: "12" }
+              behavior:
+                scaleUp:                     # out fast
+                  stabilizationWindowSeconds: 0
+                  policies: [ { type: Percent, value: 100, periodSeconds: 30 } ]
+                scaleDown:                   # in slowly
+                  stabilizationWindowSeconds: 300
+          what: Asymmetric policies matter. Scaling out late costs an incident; scaling in early costs the headroom you just paid for.
+
+prosCons:
+  good:
+    heading: What the curve tells you
+    items:
+      - Latency is a consequence of utilisation, so utilisation is the number to plan and alert on.
+      - Headroom has a price in machines and a return in predictable latency — both are calculable.
+      - Equal traffic increments cost unequal latency, so linear forecasts understate the risk.
+      - Reducing service time helps twice: directly, and by lowering utilisation at the same traffic.
+      - Pooling servers behind one queue moves the knee right without buying anything.
+      - Reducing variability moves the knee right too, and is usually an engineering change rather than a purchase.
+  bad:
+    heading: Where the simple model misleads
+    items:
+      - "`R = S/(1 − ρ)` assumes one server with Poisson arrivals — real knees arrive earlier."
+      - It gives an average, and the p99 past the knee is far worse than the average suggests.
+      - It assumes a single bottleneck; real systems have several, each with its own curve.
+      - It says nothing about what happens past `ρ = 1`, which is where the interesting failures live.
+      - Utilisation of the wrong resource — CPU when the pool is the constraint — points at the wrong curve.
+      - It assumes capacity is fixed, while GC pauses, noisy neighbours and cache state move it continuously.
+
+useCases:
+  - title: Setting an autoscaling target
+    body: "An SLO of 50 ms with a 5 ms service time gives `ρ ≤ 0.9` as an absolute ceiling, so a target of 0.6 leaves room for the two to four minutes autoscaling takes to deliver capacity. Scaling on in-flight concurrency rather than CPU starts the process before latency has moved at all."
+  - title: Sizing a connection pool
+    body: "A pool of 10 against a database serving 2 ms queries caps throughput at 5,000 req/s, and at 4,000 the pool sits at `ρ = 0.8` with queueing delay four times the query time. Little's Law sizes it properly: 500 req/s at 20 ms needs 10 connections, so 20 gives the headroom."
+  - title: Explaining a latency regression with no code change
+    body: Latency doubled, deploys were clean, and traffic is up 15%. On the curve that is entirely expected — 15% more traffic at 80% utilisation moves you to 92% and doubles response time. The investigation should be a capacity review, not a bisect.
+  - title: Diagnosing a service that is slow but not busy
+    body: 50% CPU and terrible p99 means the queue is somewhere else — a thread pool, a lock, a downstream dependency, or one unbounded query path inflating variability. Measuring the p99/p50 ratio distinguishes a utilisation problem from a variability one in a single query.
+  - title: Deciding whether to optimise or to scale
+    body: At `ρ = 0.9` with a 50 ms response time, adding 50% more capacity takes `ρ` to 0.6 and latency to 12.5 ms. Halving the service time instead takes `ρ` to 0.45 and latency to 4.5 ms. The curve makes the comparison arithmetic rather than opinion.
+
+when:
+  note: alert on utilisation, not on latency. by the time latency alerts, you are already past the bend.
+  good:
+    heading: Reach for this curve when…
+    items:
+      - Latency has risen with no code change and traffic is up modestly.
+      - You are choosing a target utilisation for autoscaling or capacity planning.
+      - Someone proposes running the fleet hotter to save money.
+      - A service is slow while its CPU looks comfortable.
+      - You need to compare optimising the code against adding machines.
+      - Sizing a thread pool, connection pool or concurrency limit.
+  bad:
+    heading: Look elsewhere when…
+    items:
+      - Latency is high at low utilisation. The problem is **service time or a downstream call**, not queueing.
+      - The symptom is errors rather than slowness. Look at **circuit breakers and dependencies**.
+      - Throughput is capped well below expectations. Look for **a serial section** — Amdahl, not queueing.
+      - Only some requests are slow. Look at **hot partitions** or per-tenant skew.
+      - The system is already past `ρ = 1` and not recovering. That is a **metastable failure** — shed load.
+      - You need a single-request latency breakdown. Use **distributed tracing**.
+
+gotchas:
+  items:
+    - mistake: Treating 80% utilisation as "20% of headroom left"
+      why: Utilisation is linear and latency is not. Going from 80% to 90% is half the remaining utilisation and doubles the response time; 90% to 95% doubles it again. The last 10% of the axis contains most of the curve.
+      fix: think in the multiplier `1/(1 − ρ)`, not in the percentage. Set targets on the flat part and treat anything above the knee as already degraded.
+    - mistake: Alerting only on latency
+      why: Latency is a lagging indicator — it moves sharply only once you are past the bend, by which point the queue is deep and autoscaling cannot arrive in time.
+      fix: alert on utilisation, queue depth and in-flight concurrency, which all rise while the curve is still flat. Keep the latency alert as a backstop.
+    - mistake: Measuring utilisation of the wrong resource
+      why: A service at 40% CPU can be at 100% on its connection pool, its thread pool or a downstream dependency. The curve applies to whatever requests actually queue for, and that resource is rarely the one on the default dashboard.
+      fix: instrument every pool — threads, connections, semaphores — with in-use and limit. Whichever is closest to its limit is the curve you are on.
+    - mistake: Assuming the knee is at 80%
+      why: That figure comes from a single-server model with Poisson arrivals. A bursty workload with mixed request costs can bend at 50%, while a large pooled fleet with smooth traffic stays flat past 85%.
+      fix: measure it. A ramping load test plotting p50 and p99 against rate finds your knee in an afternoon and is worth more than every heuristic here.
+    - mistake: Relying on autoscaling to handle spikes
+      why: End to end it takes two to seven minutes. A flash crowd takes seconds, and the queue — and a possible metastable failure — builds throughout the delay.
+      fix: keep warm headroom for the first few minutes, scale on a leading signal, trigger around 60%, and add load shedding for the case where even that is not enough.
+    - mistake: Unbounded queues as a resilience measure
+      why: Past `ρ = 1` the queue grows until memory runs out, and every request in it is already past its client's timeout. The system does maximum work for zero useful output.
+      fix: bound every queue, size the bound from the deadline using Little's Law, and shed with a fast 503 when it is full.
+    - mistake: Retrying into an overload
+      why: Timeouts trigger retries, retries raise the arrival rate, and the arrival rate was already above capacity. The overload becomes self-sustaining and outlives the spike that caused it.
+      fix: retry budgets capping retries at a few per cent of traffic, exponential backoff with full jitter, circuit breakers, and deadline propagation so expired work is dropped.
+    - mistake: Ignoring variability because the averages look fine
+      why: Kingman's variability term multiplies the queueing delay at every utilisation. One unbounded query path sharing a pool with cheap requests can double everyone's latency without changing any average much.
+      fix: watch the p99/p50 ratio, cap request cost, paginate, and run genuinely slow work in a separate pool so it cannot inflate everyone else's wait.
+
+alternatives:
+  columns: [ Model, Answers, Inputs needed, Accuracy, "Key difference vs the saturation curve" ]
+  rows:
+    - self: true
+      cells:
+        - "**Saturation curve `R = S/(1−ρ)`**"
+        - latency at a given load
+        - "S, λ, capacity"
+        - shape right, constants approximate
+        - "—"
+    - cells:
+        - "**Little's Law**"
+        - concurrency, throughput or latency
+        - any two of the three
+        - exact
+        - No assumptions at all, but says nothing about *why* latency is what it is
+    - cells:
+        - "**Kingman's formula**"
+        - latency with real variability
+        - "+ C²ₐ and C²ₛ"
+        - good for general queues
+        - Adds the variability term the simple curve fixes at 1
+    - cells:
+        - "**M/M/c**"
+        - latency for a shared pool
+        - "+ server count"
+        - good for pooled fleets
+        - Models pooling, which is where the simple curve is most pessimistic
+    - cells:
+        - "**Universal Scalability Law**"
+        - throughput versus concurrency
+        - contention and coherency terms
+        - good for scaling limits
+        - Explains throughput falling as you add workers; this curve assumes it does not
+    - cells:
+        - "**Amdahl's law**"
+        - speed-up limits
+        - serial fraction
+        - exact for its model
+        - About parallelism, not queueing — a different ceiling entirely
+    - cells:
+        - "**Load testing**"
+        - your actual curve
+        - a test environment
+        - highest, within its fidelity
+        - Measurement rather than model; the only way to find your real knee
+  notes:
+    - "**Pick Little's Law** first — it needs no assumptions and sizes pools and limits directly."
+    - "**Pick Kingman** when the workload is bursty or request costs vary widely, which is most real systems."
+    - "**Pick M/M/c** for a fleet behind a shared queue, where the single-server curve is far too pessimistic."
+    - "**Pick the Universal Scalability Law** when adding workers stops helping, or starts hurting."
+    - "**Pick a load test** over all of them when the decision matters. Models find the shape; measurement finds the constants."
+
+resources:
+  - url: https://www.vldb.org/pvldb/vol10/p1706-leis.pdf
+    title: "Queueing theory in practice: response time and utilisation"
+    why: worked treatment of the saturation curve in a database context, with measured curves beside the model.
+  - url: https://brooker.co.za/blog/2021/08/27/caches.html
+    title: Marc Brooker — Caches, modes and metastability
+    why: what happens on the right-hand side of the curve, and why the overload outlives the traffic that caused it.
+  - url: https://www.usenix.org/conference/srecon19americas/presentation/plenz
+    title: "Cache-related and metastable failures"
+    why: production accounts of systems that crossed ρ = 1 and did not come back on their own.
+  - url: https://sre.google/sre-book/handling-overload/
+    title: Google SRE Book — Handling Overload
+    why: load shedding, graceful degradation and retry budgets, written by people who learned it the expensive way.
+  - url: https://www.perfdynamics.com/Manifesto/USLscalability.html
+    title: Neil Gunther — Universal Scalability Law
+    why: the companion curve for throughput, explaining why adding workers eventually makes things worse.
+  - url: https://blog.danslimmon.com/2016/08/26/the-most-important-thing-to-understand-about-queues/
+    title: The most important thing to understand about queues
+    why: the shortest good explanation of why the curve bends, with no mathematics beyond division.
