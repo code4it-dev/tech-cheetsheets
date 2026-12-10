@@ -20,7 +20,13 @@
      reads the live page and ignores stylesheet hiding, and print shows it again. It keeps the
      text, tables, code and step list but loses its diagrams and ids, which the panel's copy
      would otherwise duplicate (the player finds its root by id).
-     The inline script in <head> sets html.js first, to spare the flash. */
+     The inline script in <head> sets html.js first, to spare the flash. Same test here: a
+     browser that fails it would stop at fetch() below, after hiding the content and before
+     wiring the panel, so it keeps the script-less page instead. */
+  if (!([].at && window.fetch && 'content' in document.createElement('template'))) {
+    document.documentElement.classList.remove('js');
+    return;
+  }
   document.documentElement.classList.add('js');
   document.querySelectorAll('.term > details.term-detail').forEach(d => {
     const tpl = document.createElement('template');
@@ -101,7 +107,7 @@
     if (!pages) return;
     const m = mentionMatcher();
     if (!m) return;
-    const SKIP = 'a, code, pre, svg, h1, h2, h3, h4, nav, button, .tagline, .meta, .term > b, #related, .anim, script, style';
+    const SKIP = 'a, code, pre, svg, h1, h2, h3, h4, nav, button, .tagline, .meta, .term > b, #related, .anim, script, style, .term > details.term-detail';
     for (const block of blocks.filter(Boolean)) {
       const linked = new Set();
       const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
