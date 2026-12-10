@@ -14,17 +14,22 @@
   /* ---------- 0. Fold the reader-view content away ----------
      Pages ship complete without script, for reader views and e-reader browsers: each concept's
      deep dive is an open <details>, each animation also lists its steps. Here, where the panel
-     and the player can show them, the deep dives go back into a <template> (out of the
-     document, so their ids and diagrams do not clash with the page's), and html.js hides
-     the step lists. The inline script in <head> sets html.js first, to spare the flash. */
+     and the player can show them, each deep dive is copied whole into a <template> for the
+     panel, and html.js hides the <details> and the step lists.
+     The <details> stays in the document, hidden only by the stylesheet: Firefox Reader View
+     reads the live page and ignores stylesheet hiding, and print shows it again. It keeps the
+     text, tables, code and step list but loses its diagrams and ids, which the panel's copy
+     would otherwise duplicate (the player finds its root by id).
+     The inline script in <head> sets html.js first, to spare the flash. */
   document.documentElement.classList.add('js');
   document.querySelectorAll('.term > details.term-detail').forEach(d => {
     const tpl = document.createElement('template');
     tpl.className = 'term-detail';
     if (d.dataset.see) tpl.dataset.see = d.dataset.see;
-    d.querySelector(':scope > summary')?.remove();
-    tpl.content.append(...d.childNodes);
-    d.replaceWith(tpl);
+    d.childNodes.forEach(n => { if (n.nodeName !== 'SUMMARY') tpl.content.append(n.cloneNode(true)); });
+    d.querySelectorAll('svg, .anim .stage, .anim .controls, .anim .narration, .figure').forEach(el => el.remove());
+    d.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'));
+    d.after(tpl);
   });
 
   /* ---------- 1. Glossary anchors (same slug rule as scripts/build-index.mjs) ---------- */
@@ -69,7 +74,7 @@
     .then(r => r.ok ? r.json() : Promise.reject(r.status))
     .then(data => {
       pages = data.pages;
-      linkMentions([document.querySelector('header.hero'), ...document.querySelectorAll('main > section:not(#related)')]);
+      linkMentions([document.querySelector('header.hero'), ...document.querySelectorAll('main > article > section')]);
       if (panel && !panel.hidden) linkMentions([panelBody]);
       if (input.value) update();
     })
