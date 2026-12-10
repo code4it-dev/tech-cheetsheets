@@ -11,10 +11,39 @@
   const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+  /* ---------- 0. Fold the reader-view content away ----------
+     Pages ship complete without script, for reader views and e-reader browsers: each concept's
+     deep dive is an open <details>, each animation also lists its steps. Here, where the panel
+     and the player can show them, each deep dive is copied whole into a <template> for the
+     panel, and html.js hides the <details> and the step lists.
+     The <details> stays in the document, hidden only by the stylesheet: Firefox Reader View
+     reads the live page and ignores stylesheet hiding, and print shows it again. It keeps the
+     text, tables, code and step list but loses its diagrams and ids, which the panel's copy
+     would otherwise duplicate (the player finds its root by id).
+     The inline script in <head> sets html.js first, to spare the flash. Same test here: a
+     browser that fails it would stop at fetch() below, after hiding the content and before
+     wiring the panel, so it keeps the script-less page instead. */
+  if (!([].at && window.fetch && 'content' in document.createElement('template'))) {
+    document.documentElement.classList.remove('js');
+    return;
+  }
+  document.documentElement.classList.add('js');
+  document.querySelectorAll('.term > details.term-detail').forEach(d => {
+    const tpl = document.createElement('template');
+    tpl.className = 'term-detail';
+    if (d.dataset.see) tpl.dataset.see = d.dataset.see;
+    d.childNodes.forEach(n => { if (n.nodeName !== 'SUMMARY') tpl.content.append(n.cloneNode(true)); });
+    d.querySelectorAll('svg, .anim .stage, .anim .controls, .anim .narration, .figure').forEach(el => el.remove());
+    d.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'));
+    d.after(tpl);
+  });
+
   /* ---------- 1. Glossary anchors (same slug rule as scripts/build-index.mjs) ---------- */
-  const terms = [...document.querySelectorAll('.term')].filter(t => t.querySelector(':scope > b'));
+  const terms =[...document.querySelectorAll('.term')].filter(t => t.querySelector(':scope > b'));
   const termName = t => t.querySelector(':scope > b').textContent.trim();
-  terms.forEach(t => { if (!t.id) t.id = 'term-' + slugify(termName(t)); });
+  // render.mjs writes the same ids for script-less readers; this stays the authority because
+  // the search index derives its links from the text, exactly as here.
+  terms.forEach(t => { t.id = 'term-' + slugify(termName(t)); });
 
   /* ---------- 2. Top bar ---------- */
   const bar = document.createElement('header');
@@ -51,7 +80,7 @@
     .then(r => r.ok ? r.json() : Promise.reject(r.status))
     .then(data => {
       pages = data.pages;
-      linkMentions([document.querySelector('header.hero'), ...document.querySelectorAll('main > section:not(#related)')]);
+      linkMentions([document.querySelector('header.hero'), ...document.querySelectorAll('main > article > section')]);
       if (panel && !panel.hidden) linkMentions([panelBody]);
       if (input.value) update();
     })
@@ -78,7 +107,7 @@
     if (!pages) return;
     const m = mentionMatcher();
     if (!m) return;
-    const SKIP = 'a, code, pre, svg, h1, h2, h3, h4, nav, button, .tagline, .meta, .term > b, #related, .anim, script, style';
+    const SKIP = 'a, code, pre, svg, h1, h2, h3, h4, nav, button, .tagline, .meta, .term > b, #related, .anim, script, style, .term > details.term-detail';
     for (const block of blocks.filter(Boolean)) {
       const linked = new Set();
       const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, {

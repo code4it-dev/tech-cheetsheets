@@ -9,7 +9,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import YAML from 'yaml';
 import { marked } from 'marked';
-import { CONTENT, TEMPLATES, SITE_SHEETS } from './lib/paths.mjs';
+import { CONTENT, TEMPLATES, SITE_SHEETS, SITE_URL } from './lib/paths.mjs';
 import { pageFiles, categoryNames } from './lib/content.mjs';
 
 const TEMPLATE = readFileSync(join(TEMPLATES, 'page.html'), 'utf8').replace(/\r\n/g, '\n');
@@ -19,6 +19,9 @@ const CATEGORIES = categoryNames();
 
 // Must match slugify() in assets/site.js and scripts/build-index.mjs
 const slugify = s => String(s).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+/* Text content of rendered inline markup, for ids that must match what site.js reads back. */
+const plain = s => String(s).replace(/<[^>]+>/g, '')
+  .replace(/&(amp|lt|gt|quot|#39);/g, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" }[e])).trim();
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 /* Indents markup without touching the inside of a <pre>, where every space is content. */
 function indent(s, n) {
@@ -97,15 +100,20 @@ function svgOf(page, ref, alt) {
   return svg;
 }
 
+/* The steps are also written out as a plain list. The player hides it (html.js) and tells
+   them one at a time; a reader view, an e-reader browser or a feed reader runs no player,
+   and without this list it would get a diagram frozen on its first frame and no story. */
 function animBlock(page, a, heading) {
   const attrs = a.key ? ` id="${a.key}-anim" data-steps="${a.key}"` : ` id="${a.id}"`;
+  const steps = a.steps?.length
+    ? `\n  <ol class="anim-steps">\n${a.steps.map(s => `    <li>${mdi(s.say)}</li>`).join('\n')}\n  </ol>` : '';
   return `<div class="anim"${attrs}>
   <${heading}>${mdi(a.title)}</${heading}>
   <div class="stage">
 ${indent(svgOf(page, a.svg, a.alt), 4)}
   </div>
   <div class="controls"></div>
-  <div class="narration"></div>
+  <div class="narration"></div>${steps}
 </div>`;
 }
 
@@ -115,8 +123,14 @@ function termBlock(page, t) {
   if (t.anim) detail = detail.replace(/<p>::anim [^<]*::<\/p>/, animBlock(page, t.anim, 'h4'));
   if (t.figure) detail = detail.replace(/<p>::figure::<\/p>/,
     `<div class="figure">\n${indent(svgOf(page, t.figure.svg, t.figure.alt), 2)}\n</div>`);
-  const head = `<div class="term"><b>${mdi(t.term)}</b><span>${mdi(t.short)}</span>`;
-  return t.detail ? `${head}<template class="term-detail"${see}>\n${detail}\n</template></div>` : `${head}</div>`;
+  const name = mdi(t.term);
+  const head = `<div class="term" id="term-${slugify(plain(name))}"><b>${name}</b><span>${mdi(t.short)}</span>`;
+  /* A <details>, not a <template>: template content is not part of the document, so reader
+     views and script-less browsers never saw the deep dives. site.js turns it back into a
+     <template> for the panel. */
+  return t.detail
+    ? `${head}<details class="term-detail" open${see}><summary>In depth</summary>\n${detail}\n</details></div>`
+    : `${head}</div>`;
 }
 
 const colBlock = (c, kind) => `<div class="col ${kind}"><h3>${esc(c.heading)}</h3><ul>
@@ -173,6 +187,15 @@ export function render(page) {
     keywords: esc((page.keywords || []).join(', ')),
     category: esc(page.category),
     categorySlug: slugify(page.category),
+    canonical: esc(`${SITE_URL}cheatsheets/${page.slug}.html`),
+    // JSON inside <script>: only "</" could end it early.
+    jsonLd: JSON.stringify({
+      '@context': 'https://schema.org', '@type': 'TechArticle',
+      headline: page.title, description: page.description,
+      url: `${SITE_URL}cheatsheets/${page.slug}.html`,
+      articleSection: page.category, keywords: (page.keywords || []).join(', '),
+      inLanguage: 'en', isPartOf: { '@type': 'WebSite', name: 'Tech cheatsheets', url: SITE_URL },
+    }).replace(/</g, '\\u003c'),
     relatedMeta: page.related?.length ? `\n<meta name="related" content="${esc(page.related.join(', '))}">` : '',
     tagline: mdi(page.tagline),
     asof: mdi(page.asof),
