@@ -11,10 +11,28 @@
   const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+  /* ---------- 0. Fold the reader-view content away ----------
+     Pages ship complete without script, for reader views and e-reader browsers: each concept's
+     deep dive is an open <details>, each animation also lists its steps. Here, where the panel
+     and the player can show them, the deep dives go back into a <template> (out of the
+     document, so their ids and diagrams do not clash with the page's), and html.js hides
+     the step lists. The inline script in <head> sets html.js first, to spare the flash. */
+  document.documentElement.classList.add('js');
+  document.querySelectorAll('.term > details.term-detail').forEach(d => {
+    const tpl = document.createElement('template');
+    tpl.className = 'term-detail';
+    if (d.dataset.see) tpl.dataset.see = d.dataset.see;
+    d.querySelector(':scope > summary')?.remove();
+    tpl.content.append(...d.childNodes);
+    d.replaceWith(tpl);
+  });
+
   /* ---------- 1. Glossary anchors (same slug rule as scripts/build-index.mjs) ---------- */
-  const terms = [...document.querySelectorAll('.term')].filter(t => t.querySelector(':scope > b'));
+  const terms =[...document.querySelectorAll('.term')].filter(t => t.querySelector(':scope > b'));
   const termName = t => t.querySelector(':scope > b').textContent.trim();
-  terms.forEach(t => { if (!t.id) t.id = 'term-' + slugify(termName(t)); });
+  // render.mjs writes the same ids for script-less readers; this stays the authority because
+  // the search index derives its links from the text, exactly as here.
+  terms.forEach(t => { t.id = 'term-' + slugify(termName(t)); });
 
   /* ---------- 2. Top bar ---------- */
   const bar = document.createElement('header');

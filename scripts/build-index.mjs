@@ -143,7 +143,9 @@ const pages = files.map(file => {
   chunks.push({ id: 'overview', title: 'Overview', html: main.slice(0, heroEnd < 0 ? main.length : heroEnd) });
   for (const m of main.matchAll(re)) chunks.push({ id: m[1], title: tidy(m[2]), html: m[3] });
   for (const c of chunks) {
-    c.text = strip(c.html.replace(/<(pre|code|svg|script|h1)\b[\s\S]*?<\/\1>/g, ' ').replace(/<p class="tagline"[\s\S]*?<\/p>/, ' '));
+    // Step lists repeat the animations for script-less readers; leaving them out keeps
+    // "Related pages" scored on the prose, as it was before they existed.
+    c.text = strip(c.html.replace(/<(pre|code|svg|script|h1|summary)\b[\s\S]*?<\/\1>/g, ' ').replace(/<ol class="anim-steps">[\s\S]*?<\/ol>/g, ' ').replace(/<p class="tagline"[\s\S]*?<\/p>/, ' '));
   }
 
   return {
@@ -158,8 +160,8 @@ const pages = files.map(file => {
     explicit: list(html, 'related').map(slugify),
     sections: chunks.filter(c => c.id !== 'overview').map(c => ({ id: c.id, title: c.title })),
     chunks,
-    // <div class="term"><b>name</b><span>short definition</span>[<template class="term-detail">deep dive</template>]</div>
-    terms: [...html.matchAll(/<div class="term"[^>]*><b>([\s\S]*?)<\/b><span>([\s\S]*?)<\/span>(?:<template class="term-detail"([^>]*)>([\s\S]*?)<\/template>)?<\/div>/g)]
+    // <div class="term"><b>name</b><span>short definition</span>[<details class="term-detail" open><summary>…</summary>deep dive</details>]</div>
+    terms: [...html.matchAll(/<div class="term"[^>]*><b>([\s\S]*?)<\/b><span>([\s\S]*?)<\/span>(?:<details class="term-detail"([^>]*)><summary>[\s\S]*?<\/summary>([\s\S]*?)<\/details>)?<\/div>/g)]
       .map(m => {
         // data-see names the other terms on this page a concept points at: the edges of
         // the concept graph, and the chips in the key-concept panel.
@@ -168,7 +170,7 @@ const pages = files.map(file => {
         return {
           id: 'term-' + slugify(tidy(m[1])), term: tidy(m[1]), def: tidy(m[2]),
           ...(see.length ? { see } : {}),
-          ...(m[4] ? { detail: tidy(m[4].replace(/<(svg|script)\b[\s\S]*?<\/\1>/g, ' ')).slice(0, 1500) } : {}),
+          ...(m[4] ? { detail: tidy(m[4].replace(/<(svg|script)\b[\s\S]*?<\/\1>/g, ' ').replace(/<ol class="anim-steps">[\s\S]*?<\/ol>/g, ' ')).slice(0, 1500) } : {}),
         };
       }),
   };

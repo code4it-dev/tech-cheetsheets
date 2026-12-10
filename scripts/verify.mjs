@@ -35,7 +35,7 @@ for (const slug of built) {
   if (!/<section id="architecture">[\s\S]*?<svg/.test(html)) fail(where, 'no architecture diagram');
   if (!/<!-- RELATED:START/.test(html)) fail(where, 'no Related pages block');
   if (!/href="#related"/.test(html)) fail(where, 'no Related link in the nav');
-  const terms = count(/<div class="term">/g);
+  const terms = count(/<div class="term"[ >]/g);
   if (terms < 8) fail(where, `${terms} key concepts, expected at least 8`);
 
   // every animation on the page must have steps, and every set of steps an animation
@@ -47,6 +47,14 @@ for (const slug of built) {
     if (key) { if (!termKeys.has(key)) fail(where, `panel animation "${key}" has no steps`); }
     else if (!scripted.has(id)) fail(where, `animation "${id}" has no steps`);
   }
+  /* readable without script: reader views and e-reader browsers never open a panel or
+     press Play, so the deep dives must be in the document and the steps written out */
+  if (/<template\b/.test(html)) fail(where, 'a <template>: reader views cannot see inside it');
+  const stepLists = count(/<ol class="anim-steps">/g);
+  if (stepLists !== onPage.length) fail(where, `${onPage.length} animations but ${stepLists} written-out step lists`);
+  if (!/<article\b[\s\S]*<section id="resources">[\s\S]*<\/article>/.test(html)) fail(where, 'the content is not inside one <article>');
+  if (!/<link rel="canonical" href="https:/.test(html)) fail(where, 'no canonical link');
+
   for (const id of scripted) if (!onPage.some(([, i]) => i === id)) fail(where, `steps for "${id}" but no such animation`);
   for (const k of termKeys) if (!onPage.some(([, , key]) => key === k)) fail(where, `TERM_ANIMS "${k}" matches no animation`);
 }

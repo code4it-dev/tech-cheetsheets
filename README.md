@@ -7,6 +7,7 @@ One-page, animated cheatsheets on backend and infrastructure technologies, in a 
 - Press `/` anywhere to search pages, sections and concepts.
 - The **categories** page groups every cheatsheet by subject — architecture, data, messaging, APIs, security, reliability, capacity, cloud, AI, governance.
 - The **map** draws every page and what links it to the others; search a concept there to see what it touches.
+- Every page reads in full without JavaScript: concept deep dives and animation steps are plain HTML that the panels and players fold away. So Instapaper, browser reader views and e-reader browsers get the whole page, and e-ink screens get a black-and-white theme with no motion.
 
 Live site: https://code4it-dev.github.io/tech-cheetsheets/
 
