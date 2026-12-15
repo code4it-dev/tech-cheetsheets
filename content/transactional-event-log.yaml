@@ -1,0 +1,851 @@
+title: Transactional event log (ingestion outbox)
+slug: transactional-event-log
+tagline: Write it down before you think about it. Reply 202, and let the slow part catch up.
+asof: Dec 2026 · examples use PostgreSQL 13+ (`xid8`) and SQL Server (`rowversion`); the idea is engine-agnostic
+description: "Transactional event log cheatsheet: append every inbound request to a durable log in one transaction, acknowledge with 202, process it later by position, and avoid the commit-order gap that silently skips rows."
+aliases:
+  - Transactional event log
+  - ingestion outbox
+  - ingestion log
+  - ingest log
+  - store-and-forward ingestion
+  - accept-then-process
+  - durable ingestion
+keywords:
+  - ingestion
+  - event log
+  - webhooks
+  - outbox
+  - checkpoint
+  - postgres
+  - append-only
+  - at-least-once
+  - async processing
+  - reliability
+related:
+  - outbox-pattern
+  - event-store
+  - idempotency
+  - backpressure
+  - dead-letter-queue
+  - transaction-isolation-levels
+category: "Messaging & event-driven"
+
+overview:
+  - "Many systems have a front door that other people knock on: payment-provider webhooks, partner order feeds, device telemetry, commands from a mobile app. Doing all the work inside that request — validate, call three services, update five tables — makes the sender wait, couples your availability to every dependency, and turns any bug into a lost request, because the sender gets a `500` and may or may not try again."
+  - "A **transactional event log** (often called an **ingestion outbox**) splits the front door in two. The endpoint does almost nothing: it authenticates the sender, appends the raw request as a row in an append-only `ingest_log` table, commits, and returns `202 Accepted`. A unique key on the sender's own event id makes retries harmless. Separate processors then read the log in order, by position after a checkpoint, and do the real work at their own pace."
+  - "It is the Outbox pattern turned around. The outbox makes sure what you **send** is never lost; the ingestion log makes sure what you **receive** is never lost. Both rely on the same trick — make the message a row and let one database commit carry it — and both deliver at-least-once, so the processors must be idempotent."
+  - "You need nothing beyond the relational database you already run. The one subtle part is reading the log safely: positions are handed out at insert time but rows become visible at commit time, and a naive `WHERE position > checkpoint` silently skips rows under concurrency. Most of this page is about that."
+
+architecture:
+  svg: transactional-event-log/architecture.svg
+  alt: Senders post to an ingestion endpoint that appends to a log table in one transaction and replies 202; processors read the log after a checkpoint and write domain tables
+  caption: "Senders → thin endpoint → one committed row → 202. Processors read by position, up to the safe horizon, and commit their effects together with their checkpoint."
+
+howItWorks:
+  - md: "The first animation is the happy path, including the retry that every webhook sender eventually makes. The second is the bug that makes home-grown event logs lose data in production, and the fix."
+  - note: if the 202 went out, the row exists. that sentence is the whole contract.
+  - anim:
+      id: anim-ingest
+      title: 1 · Accept, deduplicate, process
+      svg: transactional-event-log/anim-ingest.svg
+      alt: A webhook appended to the ingestion log, acknowledged with 202, a retry deduplicated, then processed by a worker
+      steps:
+        - say: "The payment provider posts `payment.succeeded` for `evt_93`. It waits at most 10 seconds, and retries on anything but a `2xx` — so slow handling causes duplicates."
+          show: [ ai-msg ]
+          hl: [ ai-prov ]
+        - say: "The endpoint checks only what it must <em>before</em> accepting: the signature and that the envelope parses. No business rules, no calls to other services — anything that can be slow or flaky stays out of this request."
+          move: { ai-msg: [ 200, 0 ] }
+          unhl: [ ai-prov ]
+          hl: [ ai-api ]
+          text:
+            ai-apit: verify signature, parse
+        - say: "One statement appends the raw payload: `INSERT … ON CONFLICT (source, external_id) DO NOTHING RETURNING position`. The row gets position 1042, still inside an open transaction."
+          hide: [ ai-msg ]
+          show: [ ai-r2 ]
+          unhl: [ ai-api ]
+          hl: [ ai-log ]
+          text:
+            ai-apit: INSERT … RETURNING 1042
+        - say: "Commit, then reply `202 Accepted` with the position as a receipt. It took 4 ms, and from here on the request survives a crash, a deploy or a broken downstream service."
+          show: [ ai-resp ]
+          unhl: [ ai-log ]
+          text:
+            ai-apit: COMMIT, 202 in 4 ms
+            ai-r2t: "1042 evt_93  stored"
+          fill:
+            ai-r2b: "#e3eedc"
+        - say: "A network blip ate the response, so the provider retries the very same `evt_93`. This is normal: every serious webhook sender documents at-least-once delivery."
+          show: [ ai-retry ]
+          hl: [ ai-prov ]
+          text:
+            ai-provt: "no response seen, retry #1"
+        - say: "The unique key on `(source, external_id)` makes the second insert a no-op. No new row, and the endpoint answers `200` so the provider stops retrying. Deduplication happened at the door, before any work."
+          move: { ai-retry: [ 200, 0 ] }
+          unhl: [ ai-prov ]
+          hl: [ ai-api ]
+          text:
+            ai-retryt: "200 already accepted"
+            ai-apit: conflict, nothing inserted
+            ai-uq: "(payments, evt_93) exists"
+          fill:
+            ai-uq: "#c53b3b"
+        - say: "Meanwhile the worker polls: rows after its checkpoint 1041, up to the safe horizon. It finds 1042."
+          unhl: [ ai-api ]
+          hl: [ ai-wk, ai-r2 ]
+          text:
+            ai-wkt2: reading 1042
+            ai-uq: UNIQUE (source, external_id)
+          fill:
+            ai-uq: "#5f6f66"
+        - say: "It marks `pay_93` paid and moves its checkpoint to 1042 <em>in the same transaction</em>. Effects and progress commit together: a crash before the commit replays 1042, a crash after it never does."
+          unhl: [ ai-r2 ]
+          hl: [ ai-pay ]
+          text:
+            ai-payt: "pay_93: paid"
+            ai-wkt: checkpoint 1042
+            ai-wkt2: idle
+            ai-r2t: "1042 evt_93  done"
+          fill:
+            ai-payt: "#2f6b3f"
+        - say: "If the effect is outside the database — an e-mail, a call to the ledger service — the commit cannot cover it, so a crash replays it. The handler must be idempotent, keyed on `evt_93` or position 1042."
+          unhl: [ ai-wk, ai-pay ]
+          text:
+            ai-v: "the door deduplicates the sender's retries; the handler must deduplicate its own replays"
+          fill:
+            ai-verd: "#e3eedc"
+            ai-v: "#2f6b3f"
+  - note: a gap in the sequence is not a missing row. it might be a row that has not committed yet.
+  - anim:
+      id: anim-gap
+      title: 2 · The commit-order gap, and the safe horizon
+      svg: transactional-event-log/anim-gap.svg
+      alt: Rows 7 and 8 committed out of order, a naive reader skipping row 7, then a reader bounded by the oldest open transaction reading both
+      steps:
+        - say: "Two requests arrive together. Writer A begins first and its insert takes position 7 from the identity sequence. The row is written, but invisible to everyone else until A commits."
+          show: [ ag-r7 ]
+          hl: [ ag-a ]
+          text:
+            ag-at: INSERT → pos 7 (tx 901)
+        - say: "Writer B begins a moment later and takes position 8. Sequences never wait for commits — that is what makes them fast, and it is the root of the problem."
+          show: [ ag-r8 ]
+          unhl: [ ag-a ]
+          hl: [ ag-b ]
+          text:
+            ag-bt: INSERT → pos 8 (tx 902)
+        - say: "B is quick and commits. A is slow — a lock wait, a GC pause, a trigger, a fat payload — and is still open. Row 8 is now visible; row 7 is not."
+          text:
+            ag-bt: COMMIT
+            ag-at2: still open…
+            ag-r8t: "8  tx 902  committed"
+          fill:
+            ag-r8b: "#e3eedc"
+        - say: "The naive reader runs `WHERE pos > 6 ORDER BY pos`. MVCC hides uncommitted row 7, so the query returns only row 8. Nothing looks wrong."
+          unhl: [ ag-b ]
+          hl: [ ag-rd ]
+          text:
+            ag-rdt2: "sees: 8"
+        - say: "It processes row 8 and saves checkpoint 8. Its contract is “everything up to 8 is done” — which is already false."
+          text:
+            ag-rdt: checkpoint 8
+            ag-rdt2: "processed: 8"
+        - say: "A finally commits. Row 7 is visible now, with a position lower than the checkpoint."
+          unhl: [ ag-rd ]
+          hl: [ ag-a ]
+          text:
+            ag-at: COMMIT
+            ag-at2: "\u00a0"
+            ag-r7t: "7  tx 901  committed"
+          fill:
+            ag-r7b: "#e3eedc"
+        - say: "The next poll asks for `pos > 8`. Row 7 is never read, by anyone, ever. No error, no alert: a payment that is stored, acknowledged with 202, and never processed."
+          unhl: [ ag-a ]
+          hl: [ ag-r7 ]
+          text:
+            ag-rdt2: "row 7: skipped forever"
+            ag-v: "the bug: a checkpoint assumes rows appear in position order, and they do not"
+          fill:
+            ag-rdt2: "#c53b3b"
+            ag-r7b: "#f9e3df"
+            ag-verd: "#f9e3df"
+            ag-v: "#c53b3b"
+        - say: "Rewind and replay with the fix. Each row also stores its transaction id, `pg_current_xact_id()`. The reader only accepts rows whose transaction is older than the oldest one still open: `pg_snapshot_xmin(pg_current_snapshot())`."
+          unhl: [ ag-r7 ]
+          text:
+            ag-at: INSERT → pos 7 (tx 901)
+            ag-at2: still open…
+            ag-r7t: "7  tx 901  in flight"
+            ag-rdt: "checkpoint (900, 6)"
+            ag-rdt2: "\u00a0"
+            ag-qt: WHERE tx_id < xmin
+            ag-qt2: "ORDER BY tx_id, pos"
+            ag-hz: "xmin = 901 (A is open)"
+            ag-v: "read only what no open transaction can still add to"
+          fill:
+            ag-rdt2: "#5f6f66"
+            ag-r7b: "#fbfcf8"
+            ag-verd: "#e8ece2"
+            ag-v: "#23362e"
+            ag-hz: "#c53b3b"
+        - say: "Row 8 is committed, but tx 902 is not below the horizon 901, so the reader returns nothing and waits. A few milliseconds of extra lag is the price of never skipping."
+          hl: [ ag-rd, ag-q ]
+          text:
+            ag-rdt2: "sees: nothing yet"
+            ag-rdt3: "row 8 waits for A"
+        - say: "A commits; no transaction is open, so the horizon jumps to 903. The reader gets 7 then 8, in order, and saves checkpoint `(902, 8)`. Every accepted row is processed exactly once in sequence."
+          unhl: [ ag-q ]
+          text:
+            ag-at: COMMIT
+            ag-at2: "\u00a0"
+            ag-r7t: "7  tx 901  committed"
+            ag-hz: "xmin = 903 (nothing open)"
+            ag-rdt: "checkpoint (902, 8)"
+            ag-rdt2: "processed: 7, then 8"
+            ag-rdt3: "\u00a0"
+            ag-v: "SQL Server: same idea with rowversion < MIN_ACTIVE_ROWVERSION()"
+          fill:
+            ag-r7b: "#e3eedc"
+            ag-hz: "#2f6b3f"
+            ag-rdt2: "#2f6b3f"
+            ag-verd: "#e3eedc"
+            ag-v: "#2f6b3f"
+
+concepts:
+  - term: Ingestion log
+    short: An append-only table where every accepted inbound request is stored, raw, before any processing happens.
+    see: [ Accept-then-process, Raw payload, Log position ]
+    detail: |
+      The table is the boundary between "received" and "handled". Rows are only ever inserted; processing state lives somewhere else (a checkpoint, or a separate status table), so the log itself is a faithful, ordered record of what arrived.
+
+      A typical row holds a monotonically increasing `position`, the writing `tx_id`, the `source` and the sender's `external_id`, a `stream_key` for ordering, the event `type`, the raw `payload`, the headers you may need later (signature, content type), and `received_at`.
+
+      #### Common values
+      | Column | Typical type |
+      | --- | --- |
+      | position | `bigint` identity |
+      | tx_id | `xid8` (Postgres) / `rowversion` (SQL Server) |
+      | payload | `jsonb`, plus `bytea` if signatures must be re-verified |
+      | external_id | `text`, unique per source |
+
+      #### How it relates
+      - It is fed by **Accept-then-process** and read by position after a **Checkpoint**.
+      - Same storage idea as an Event store, but the rows are requests from outside, not decisions of your own domain.
+
+  - term: Accept-then-process
+    short: The endpoint stores the request and replies `202 Accepted` at once; the real work happens later, asynchronously.
+    see: [ Ingestion log, Edge validation, Ingestion lag ]
+    detail: |
+      `202 Accepted` means "received and durably recorded, not yet acted on". It is honest only if the row is committed before the response is written — never reply first and insert in a fire-and-forget task.
+
+      Give the caller something to hold on to: the position or a request id as a receipt, and optionally a `Location: /ingest/1042` status URL it can poll. For webhooks this is usually unnecessary; for API commands from your own clients it replaces "did my order go through?" support tickets.
+
+      #### Common values
+      | Measure | Target |
+      | --- | --- |
+      | ingest p99 | single-digit ms (one indexed insert) |
+      | webhook sender timeouts | often 5–30 s |
+      | status code on duplicate | `200` (or `202` again), never `409` |
+
+      #### How it relates
+      - Why it is safe: the **Ingestion log** commit. Why it is fast: **Edge validation** keeps the request thin.
+      - The price is **Ingestion lag**: the caller cannot read its own effect immediately — a form of Eventual consistency.
+
+  - term: Edge validation
+    short: The small set of checks done before accepting — authentication, signature, size and envelope shape. Business rules wait for the processor.
+    see: [ Accept-then-process, Poison entry ]
+    detail: |
+      Anything you reject at the door, the sender can fix and resend; anything you accept, you own. So reject what is clearly not yours or not parseable, and accept everything else.
+
+      #### Check at the door
+      - Authentication, and the webhook signature over the **raw bytes** (before any JSON re-serialisation).
+      - Size limits and content type.
+      - That the envelope parses and has the fields you key on: `id`, `type`, a stream key.
+
+      #### Leave to the processor
+      - Does the account exist? Is the amount within limits? Is the transition allowed?
+      - Anything needing another service or a lock on domain rows.
+
+      Business-rule failures found later become a **Poison entry** or a compensating action, not a `4xx` to a sender who already left.
+
+      #### How it relates
+      - Keeps **Accept-then-process** fast and independent of downstream health.
+
+  - term: External id
+    short: The sender's own event id, stored with a unique constraint per source so retries collapse into a single row.
+    see: [ Accept-then-process, Idempotent handler ]
+    detail: |
+      Webhook providers and well-behaved clients send a stable identifier per event (`evt_93`, an `Idempotency-Key` header, a message id). Make `(source, external_id)` unique and insert with `ON CONFLICT DO NOTHING`; a retry then inserts nothing and the endpoint returns the original receipt.
+
+      ```sql
+      INSERT INTO ingest_log (source, external_id, stream_key, type, payload)
+      VALUES ('payments', 'evt_93', 'acct:7', 'payment.succeeded', $1)
+      ON CONFLICT (source, external_id) DO NOTHING
+      RETURNING position;     -- no row returned → duplicate
+      ```
+
+      If a sender has no id, derive one: a hash of the canonical payload, or of `(sender, timestamp, body)`. Be careful — two genuinely identical requests then collapse too.
+
+      #### How it relates
+      - Deduplicates the **sender's** retries. Replays of your own processing are a different problem, solved by the **Idempotent handler**. See Idempotency.
+
+  - term: Raw payload
+    short: The request exactly as received, kept so you can re-verify, re-parse and replay after fixing a bug.
+    see: [ Replay, Retention ]
+    detail: |
+      Storing the parsed, mapped domain object loses information the day your mapper is wrong. Storing the original body means a bug fix can be followed by a **Replay** that produces correct results from the same inputs.
+
+      Note that `jsonb` normalises whitespace and key order and drops duplicate keys. That is fine for processing, but a signature computed over the original bytes will no longer verify. Keep a `bytea` copy if audits or disputes may require re-verification.
+
+      Raw payloads carry personal data. Encrypt sensitive columns, restrict access to the table, and include it in your deletion and **Retention** policies.
+
+      #### Common values
+      | Need | Store |
+      | --- | --- |
+      | process + replay | `jsonb` |
+      | re-verify signatures | `bytea` + headers |
+      | large files (> 1 MB) | object storage, log keeps the URI and hash |
+
+  - term: Log position
+    short: A monotonically increasing number per row — the order processors read in. Assigned at insert, so it is not commit order.
+    see: [ Commit-order gap, Checkpoint, Safe horizon ]
+    detail: |
+      An identity or sequence column gives every insert a unique, increasing number. Two things it does **not** give you:
+
+      - **No density.** Rolled-back inserts and sequence caching leave holes: 41, 42, 45 is normal.
+      - **No visibility order.** The number is taken when the row is inserted; the row is seen by others when its transaction commits. Under concurrency these orders differ — the **Commit-order gap**.
+
+      So the position is an ordering key, but a safe cursor needs more: either the transaction id bounded by the **Safe horizon**, or a single writer.
+
+      #### Common values
+      | Engine | Position column |
+      | --- | --- |
+      | PostgreSQL | `bigint GENERATED ALWAYS AS IDENTITY` |
+      | SQL Server | `bigint IDENTITY` + `rowversion` for the cursor |
+      | MySQL | `AUTO_INCREMENT` (same gap problem) |
+
+  - term: Checkpoint
+    short: A processor's saved position — "everything up to here is handled". Committed in the same transaction as the processor's effects.
+    see: [ Log position, Safe horizon, Replay, Idempotent handler ]
+    detail: |
+      One row per processor, in a `ingest_checkpoint` table. When the handler's writes and the checkpoint update commit together, crashes cannot split them: on restart the processor resumes exactly where its last commit left it.
+
+      With the Postgres horizon technique the checkpoint is a pair `(last_tx_id, last_position)` and the next read is `WHERE (tx_id, position) > ($1, $2)`.
+
+      Take the checkpoint row `FOR UPDATE` at the start of the batch. That makes a second instance of the same processor wait, giving one active reader per processor without a separate leader election.
+
+      #### Common values
+      | Setting | Typical |
+      | --- | --- |
+      | batch size | 100–1,000 rows |
+      | idle poll interval | 200 ms – 1 s (or `LISTEN/NOTIFY`) |
+      | checkpoint granularity | per batch |
+
+      #### How it relates
+      - Resetting it to zero is how you **Replay**. Effects that live outside the database are not covered by the commit, hence the **Idempotent handler**.
+
+  - term: Commit-order gap
+    short: A row with a lower position commits after a higher one, so a reader that already moved past it never sees it.
+    see: [ Log position, Safe horizon, Checkpoint ]
+    detail: |
+      This is the classic bug in home-made event logs, outboxes and projection tables. It needs only two concurrent writers and one slow commit, and it never raises an error. It shows up as a handful of "accepted but never processed" requests a month that nobody can reproduce.
+
+      #### Fixes, from simplest to most scalable
+      - **Single writer**: serialise inserts (a table lock or advisory lock in the insert transaction). Simple, caps throughput.
+      - **Gap timeout**: treat a hole as "maybe in flight" and wait up to N seconds before skipping it. Simple, but a guess.
+      - **Safe horizon**: read only rows whose transaction is older than every open transaction. Exact, no guessing — the recommended fix.
+      - **CDC**: read the write-ahead log (logical decoding / Debezium), which is in commit order by construction.
+
+      #### How it relates
+      - Fixed precisely by the **Safe horizon**. Applies equally to the polling relay in the Outbox pattern.
+
+  - term: Safe horizon
+    short: "The oldest still-open transaction id. Rows written by older transactions are settled, so reading only below it never skips."
+    see: [ Commit-order gap, Checkpoint, Log position ]
+    detail: |
+      Each row records the id of the transaction that wrote it. Any transaction older than the oldest one still running is finished, committed or rolled back, and no new transaction can ever receive an older id. Rows below that horizon are therefore final: reading them in `(tx_id, position)` order can never be overtaken later.
+
+      ```sql
+      -- PostgreSQL 13+
+      SELECT position, tx_id, type, payload
+      FROM   ingest_log
+      WHERE  (tx_id, position) > ($1::xid8, $2)
+        AND  tx_id < pg_snapshot_xmin(pg_current_snapshot())
+      ORDER  BY tx_id, position
+      LIMIT  200;
+      ```
+
+      ```sql
+      -- SQL Server: rowversion column, append-only table
+      SELECT TOP (200) position, rv, type, payload
+      FROM   ingest_log
+      WHERE  rv > @last_rv AND rv < MIN_ACTIVE_ROWVERSION()
+      ORDER  BY rv;
+      ```
+
+      #### What it costs
+      - A long-running transaction **anywhere in the database** holds the horizon back, and processing stops until it ends. Alert on transaction age, and keep reporting queries on a replica.
+      - Index `(tx_id, position)` so the range scan stays cheap.
+
+  - term: Idempotent handler
+    short: A processor that produces the same outcome when it sees an entry twice — necessary because replay after a crash is at-least-once.
+    see: [ Checkpoint, External id, Replay ]
+    detail: |
+      Effects written in the same transaction as the **Checkpoint** are exactly-once for free. Everything else — sending an e-mail, calling the ledger service, publishing to a broker — can run, then crash before the checkpoint commits, and run again.
+
+      #### Ways to make it safe
+      - Natural idempotency: `UPDATE payments SET status = 'paid' WHERE id = 'pay_93'` twice is harmless.
+      - Pass a key downstream: `Idempotency-Key: ingest-1042` on the outbound HTTP call.
+      - Don't call out directly: write an Outbox pattern row in the same transaction as the checkpoint, and let the relay deliver it.
+      - Record processed positions in a table checked inside the transaction (an inbox).
+
+      #### How it relates
+      - The **External id** removes duplicates coming **in**; the idempotent handler removes duplicates the processor causes itself. See Idempotency.
+
+  - term: Partitioned processing
+    short: Hash a stream key to N buckets and give each bucket its own processor and checkpoint, so throughput scales while each key stays in order.
+    see: [ Checkpoint, Ingestion lag, Competing workers ]
+    figure:
+      svg: transactional-event-log/partitions.svg
+      alt: Log entries hashed by stream key to two workers, each with its own checkpoint
+    detail: |
+      One reader per log is ordered and simple, but caps throughput at one handler's speed. Partitioning keeps ordering where it matters — per account, per device, per order — and runs buckets in parallel.
+
+      ::figure::
+
+      Store the bucket at insert time (`bucket smallint GENERATED ALWAYS AS (abs(hashtext(stream_key)) % 8) STORED`) and give each processor `WHERE bucket = $n` and its own checkpoint row. Changing the bucket count later means draining and re-partitioning, so pick a generous number up front.
+
+      #### Common values
+      | Load | Buckets |
+      | --- | --- |
+      | < 100 rows/s | 1 (no partitioning) |
+      | hundreds/s | 4–16 |
+      | thousands/s+ | consider Kafka as the log instead |
+
+      #### How it relates
+      - The same idea as Kafka partitions and consumer groups, implemented on a table. Watch for Hot partitions when one key dominates.
+
+  - term: Competing workers
+    short: The queue-table alternative to a checkpoint — a status column per row, claimed with `FOR UPDATE SKIP LOCKED` by any number of workers.
+    see: [ Partitioned processing, Checkpoint, Poison entry ]
+    detail: |
+      Instead of one cursor, each row carries `status` (`pending`, `done`, `failed`) and `attempts`. Workers claim rows with `SELECT … WHERE status = 'pending' ORDER BY position LIMIT 50 FOR UPDATE SKIP LOCKED`, process them and update the status.
+
+      | | Checkpoint | Competing workers |
+      | --- | --- | --- |
+      | order | strict (per partition) | none across workers |
+      | scale-out | by partition | add workers freely |
+      | log stays append-only | yes | no (status updates, bloat) |
+      | one bad row | blocks its partition | skipped, retried alone |
+      | replay | reset one number | reset many rows |
+
+      Pick it when entries are independent jobs (thumbnail this file, send this e-mail). Pick checkpoints when order per key matters or several processors read the same log for different purposes.
+
+  - term: Poison entry
+    short: A row the processor fails on every time. It must be parked and skipped, or it blocks everything behind it.
+    see: [ Checkpoint, Edge validation, Replay ]
+    detail: |
+      With a checkpoint, a row that always throws stops the processor forever — strict order is also strict head-of-line blocking. Decide up front what happens:
+
+      1. Retry a few times with backoff (transient faults: deadlocks, timeouts).
+      2. Then copy the position and error into `ingest_parked`, advance the checkpoint, and alert.
+      3. Fix the code or the data, then re-run parked positions through the same handler.
+
+      If later entries for the same `stream_key` depend on the parked one, park the whole key until it is resolved, or you process a refund before the payment.
+
+      #### Common values
+      | Setting | Typical |
+      | --- | --- |
+      | retries before parking | 3–5 |
+      | backoff | 1 s → 30 s with jitter |
+      | alert | any parked row |
+
+      #### How it relates
+      - The table-based cousin of a Dead-letter queue.
+
+  - term: Replay
+    short: Re-running processors over stored entries — after a bug fix, to build a new read model, or to backfill a new consumer.
+    see: [ Raw payload, Checkpoint, Idempotent handler ]
+    detail: |
+      Because the log keeps raw inputs, recovery from a processing bug is "fix, reset, re-run" rather than "ask every partner to resend last Tuesday".
+
+      ```sql
+      BEGIN;
+      TRUNCATE payment_view;
+      UPDATE ingest_checkpoint
+         SET last_tx_id = '0', last_position = 0
+       WHERE processor = 'payment-view';
+      COMMIT;
+      ```
+
+      A new processor added later starts from position zero and catches up on history, for as far back as **Retention** keeps it.
+
+      Replays re-trigger side effects. Run them with outbound calls disabled, or make sure every handler is idempotent, before you reset anything shared.
+
+  - term: Retention
+    short: How long rows stay. Partition the log by time and drop whole partitions; never `DELETE` row by row from a hot table.
+    see: [ Raw payload, Replay, External id ]
+    detail: |
+      An ingestion log grows forever unless you cut it. Range-partition by `received_at` (monthly or daily) and, once every processor's checkpoint is past a partition and it has been archived to object storage, `DROP` it — instant, no vacuum debt.
+
+      One catch: a unique constraint on a partitioned table must include the partition key, so `UNIQUE (source, external_id)` becomes per partition. Keep a small separate `ingest_dedup (source, external_id, received_at)` table with its own shorter retention, matched to how long senders keep retrying.
+
+      #### Common values
+      | Data | Keep |
+      | --- | --- |
+      | dedup keys | sender's retry window + margin (3–30 days) |
+      | hot log | 7–90 days |
+      | archive | per audit / legal requirement |
+
+  - term: Ingestion lag
+    short: The age of the oldest accepted-but-unprocessed row. The one metric that tells you the slow half is falling behind.
+    see: [ Accept-then-process, Partitioned processing, Safe horizon ]
+    detail: |
+      Accepting is decoupled from processing, so an outage downstream no longer shows up as errors at the door — it shows up as lag. Measure it per processor, alert on it, and put it on the dashboard next to the ingest rate.
+
+      ```sql
+      SELECT c.processor, now() - min(l.received_at) AS oldest_pending
+      FROM   ingest_checkpoint c
+      JOIN   ingest_log l ON (l.tx_id, l.position) > (c.last_tx_id, c.last_position)
+      GROUP  BY c.processor;
+      ```
+
+      #### Common values
+      | Lag | Means |
+      | --- | --- |
+      | < 1 s | healthy |
+      | rising steadily | processing rate < arrival rate: scale or fix |
+      | stuck flat | poison entry, or a long transaction holding the horizon |
+
+      #### How it relates
+      - Unbounded lag is a buffer that never drains; at some point you need Backpressure or Load shedding at the door instead.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Code patterns
+  note: one indexed insert at the door. everything clever happens behind it.
+  groups:
+    - group: The log
+      items:
+        - lang: sql
+          code: |-
+            CREATE TABLE ingest_log (
+                position     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                tx_id        xid8        NOT NULL DEFAULT pg_current_xact_id(),
+                source       text        NOT NULL,   -- 'payments', 'partner-acme'
+                external_id  text        NOT NULL,   -- the sender's event id
+                stream_key   text        NOT NULL,   -- ordering key, e.g. 'acct:7'
+                type         text        NOT NULL,
+                payload      jsonb       NOT NULL,   -- as received
+                headers      jsonb       NOT NULL DEFAULT '{}',
+                received_at  timestamptz NOT NULL DEFAULT now(),
+                UNIQUE (source, external_id)
+            );
+            CREATE INDEX ix_ingest_cursor ON ingest_log (tx_id, position);
+
+            CREATE TABLE ingest_checkpoint (
+                processor      text   PRIMARY KEY,
+                last_tx_id     xid8   NOT NULL DEFAULT '0',
+                last_position  bigint NOT NULL DEFAULT 0
+            );
+          what: "`tx_id` defaults to the writing transaction's id, which is what makes the safe-horizon read possible."
+    - group: The door
+      items:
+        - lang: csharp
+          code: |-
+            app.MapPost("/webhooks/payments", async (
+                HttpRequest req, NpgsqlDataSource db, WebhookVerifier verifier) =>
+            {
+                using var reader = new StreamReader(req.Body);
+                var body = await reader.ReadToEndAsync();
+                if (!verifier.IsValid(req.Headers, body)) return Results.Unauthorized();
+
+                var evt = JsonSerializer.Deserialize<WebhookEnvelope>(body)!;  // shape only
+
+                await using var cmd = db.CreateCommand("""
+                    INSERT INTO ingest_log (source, external_id, stream_key, type, payload)
+                    VALUES ('payments', $1, $2, $3, $4::jsonb)
+                    ON CONFLICT (source, external_id) DO NOTHING
+                    RETURNING position
+                    """);
+                cmd.Parameters.AddWithValue(evt.Id);
+                cmd.Parameters.AddWithValue(evt.AccountId);
+                cmd.Parameters.AddWithValue(evt.Type);
+                cmd.Parameters.AddWithValue(body);
+
+                return await cmd.ExecuteScalarAsync() is long position
+                    ? Results.Accepted($"/ingest/{position}", new { receipt = position })
+                    : Results.Ok(new { duplicate = true });   // a retry: already stored
+            });
+          what: "C# minimal API with Npgsql. One autocommitted statement is the whole transaction; the response is written only after it commits."
+        - lang: python
+          code: |-
+            @app.post("/webhooks/payments")
+            async def ingest(request: Request) -> JSONResponse:
+                body = await request.body()
+                if not verify_signature(request.headers, body):
+                    raise HTTPException(status_code=401)
+                evt = json.loads(body)                      # shape only, no business rules
+
+                async with pool.connection() as conn:       # commits on exit
+                    cur = await conn.execute(
+                        """INSERT INTO ingest_log (source, external_id, stream_key, type, payload)
+                           VALUES ('payments', %s, %s, %s, %s)
+                           ON CONFLICT (source, external_id) DO NOTHING
+                           RETURNING position""",
+                        (evt["id"], evt["account_id"], evt["type"], Jsonb(evt)),
+                    )
+                    row = await cur.fetchone()
+
+                if row is None:
+                    return JSONResponse({"duplicate": True}, status_code=200)
+                return JSONResponse({"receipt": row[0]}, status_code=202)
+          what: "Python with FastAPI and a psycopg async pool. The signature is checked over the raw bytes, before any parsing."
+    - group: The processor
+      items:
+        - lang: sql
+          code: |-
+            SELECT position, tx_id, stream_key, type, payload
+            FROM   ingest_log
+            WHERE  (tx_id, position) > ($1::xid8, $2)               -- after the checkpoint
+              AND  tx_id < pg_snapshot_xmin(pg_current_snapshot())  -- settled transactions only
+            ORDER  BY tx_id, position
+            LIMIT  200;
+          what: "The safe read. Never skips a row that commits late; the cost is waiting for the oldest open transaction."
+        - lang: sql
+          code: |-
+            -- SQL Server: add  rv rowversion  to the (append-only) log
+            SELECT TOP (200) position, rv, stream_key, type, payload
+            FROM   ingest_log
+            WHERE  rv > @last_rv
+              AND  rv < MIN_ACTIVE_ROWVERSION()
+            ORDER  BY rv;
+          what: "`MIN_ACTIVE_ROWVERSION()` is the lowest rowversion still held by an open transaction — the same horizon."
+        - lang: csharp
+          code: |-
+            public sealed class IngestProcessor(NpgsqlDataSource db, IIngestHandler handler)
+                : BackgroundService
+            {
+                const string Name = "payment-view";
+
+                protected override async Task ExecuteAsync(CancellationToken ct)
+                {
+                    while (!ct.IsCancellationRequested)
+                    {
+                        await using var conn = await db.OpenConnectionAsync(ct);
+                        await using var tx = await conn.BeginTransactionAsync(ct);
+
+                        var cp = await Checkpoints.LockAsync(conn, Name, ct);     // FOR UPDATE
+                        var batch = await IngestLog.ReadSettledAsync(conn, cp, 200, ct);
+
+                        foreach (var entry in batch)
+                            await handler.HandleAsync(conn, entry, ct);           // same transaction
+
+                        if (batch is [.., var last])
+                            await Checkpoints.SaveAsync(conn, Name, last.TxId, last.Position, ct);
+
+                        await tx.CommitAsync(ct);                                 // effects + progress
+                        if (batch.Count == 0) await Task.Delay(500, ct);
+                    }
+                }
+            }
+          what: "C# worker. `Checkpoints` and `IngestLog` are thin wrappers over the two queries above; locking the checkpoint row keeps one active instance."
+        - lang: python
+          code: |-
+            async def run_processor(pool: AsyncConnectionPool, name: str) -> None:
+                while True:
+                    async with pool.connection() as conn, conn.transaction():
+                        cur = await conn.execute(
+                            "SELECT last_tx_id, last_position FROM ingest_checkpoint "
+                            "WHERE processor = %s FOR UPDATE", (name,))
+                        last_tx, last_pos = await cur.fetchone()
+
+                        cur = await conn.execute(READ_SETTLED, (last_tx, last_pos))
+                        rows = await cur.fetchall()
+                        for position, tx_id, stream_key, type_, payload in rows:
+                            await handle(conn, type_, payload)      # same transaction
+
+                        if rows:
+                            await conn.execute(
+                                "UPDATE ingest_checkpoint SET last_tx_id = %s::xid8, "
+                                "last_position = %s WHERE processor = %s",
+                                (rows[-1][1], rows[-1][0], name))
+                    if not rows:
+                        await asyncio.sleep(0.5)
+          what: "Python equivalent with psycopg. `READ_SETTLED` is the safe-horizon query with `%s` placeholders."
+    - group: Operate
+      items:
+        - lang: sql
+          code: |-
+            INSERT INTO ingest_parked (position, processor, error, parked_at)
+            VALUES ($1, 'payment-view', $2, now());
+            -- then advance the checkpoint past it, and alert
+          what: "Park a poison entry after a few retries, so one bad row does not stop the whole log."
+        - lang: sql
+          code: |-
+            CREATE TABLE ingest_log (...) PARTITION BY RANGE (received_at);
+
+            CREATE TABLE ingest_log_2026_12 PARTITION OF ingest_log
+                FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+
+            -- every checkpoint is past it and it is archived:
+            DROP TABLE ingest_log_2026_06;
+          what: "Retention by dropping partitions: instant and free of vacuum debt. Move dedup keys to their own table first."
+        - code: |-
+            -- wake processors immediately; keep the poll as a safety net
+            NOTIFY ingest_new;          -- in the ingest transaction (delivered on commit)
+            LISTEN ingest_new;          -- in each processor
+          what: "Cuts the idle-poll latency to near zero without depending on notifications for correctness."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - "Nothing accepted is ever lost: the `202` is backed by a committed row."
+      - "The door stays fast and up while processors, downstream services or deploys are slow or broken."
+      - "Retries from senders are deduplicated by one unique constraint, before any work runs."
+      - "Raw inputs make bugs recoverable: fix the code, reset a checkpoint, replay."
+      - "Spikes become lag instead of errors; processing runs at a steady, chosen rate."
+      - "Needs only the database you already operate — no broker, no new failure domain."
+      - "A full audit trail of what arrived, when, and from whom, for free."
+  bad:
+    heading: Cons
+    items:
+      - "Callers can no longer get the result in the response; they need status polling or a callback."
+      - "Errors found later cannot be returned to the sender, so they need parking, alerts and compensation."
+      - "Correct cursoring is subtle: the commit-order gap silently loses rows if you get it wrong."
+      - "Processing is at-least-once; every handler with external effects must be idempotent."
+      - "The table grows quickly and needs partitioning, archiving and PII handling."
+      - "Throughput is bounded by one database's write rate — fine for thousands per second, not for millions."
+
+useCases:
+  - title: Payment and billing webhooks
+    body: "A subscription business receives `invoice.paid` webhooks. Handling them inline meant timeouts during database maintenance, retries, and occasional double provisioning. Now the endpoint stores each event in 4 ms with its event id unique, and a processor applies them in order per customer. Maintenance windows produce lag, not lost payments."
+  - title: Partner order feeds
+    body: "A retailer receives orders from forty marketplace partners with inconsistent formats. Each payload is stored raw and acknowledged; partner-specific mappers run as processors. When one mapper rounds VAT wrongly, the team fixes it and replays that partner's last month from the log instead of asking the partner to resend."
+  - title: Mobile commands over bad networks
+    body: "A field-service app sends `CompleteJob` commands from areas with poor coverage, retrying aggressively. The client generates the command id; the server stores it with a unique key and returns a receipt. Duplicates disappear at the door, and the app polls the receipt's status URL for the outcome."
+  - title: IoT telemetry and device events
+    body: "Thousands of meters post readings every minute. A thin ingest service batches inserts into a partitioned log keyed by device, and partitioned processors compute aggregates per device in order. When ingestion outgrows one database, the same shape moves to Kafka with little conceptual change."
+
+when:
+  note: "if a 500 at the door would cost you data or money, put a log in front of the work"
+  good:
+    heading: Use it when…
+    items:
+      - "Senders retry and you must not double-apply (webhooks, payment events, partner feeds)."
+      - "Handling is slow, multi-step or depends on services that can be down."
+      - "Losing an accepted request is expensive and must be auditable."
+      - "Inputs may need re-processing after a bug fix or for a new read model."
+      - "Load is bursty and processing should run at a steady rate."
+      - "You want this reliability without running a broker."
+  bad:
+    heading: Avoid it when…
+    items:
+      - "The caller needs the result in the response (a price quote, a login). Process synchronously, with Idempotency keys if retries matter."
+      - "Volume is millions of events per second or many teams consume the stream. Use **Kafka** or a managed log as the ingestion buffer."
+      - "Requests are independent jobs with no ordering. A **queue table with SKIP LOCKED** or a managed queue is simpler."
+      - "The problem is publishing your own changes reliably. That is the **Outbox pattern**."
+      - "The domain itself is a history of decisions. Use an **Event store** and event sourcing."
+
+gotchas:
+  note: the bug in this pattern never throws. it just quietly forgets row 7.
+  items:
+    - mistake: "Reading with `WHERE position > checkpoint` only."
+      why: "Positions are assigned at insert, visibility at commit. A slow transaction commits a lower position after the reader has moved past it, and that row is never processed."
+      fix: "Bound reads by the safe horizon (`xid8` + `pg_snapshot_xmin`, or `rowversion` + `MIN_ACTIVE_ROWVERSION()`), serialise writers, or use CDC."
+    - mistake: "Replying 202 before the insert commits."
+      why: "Fire-and-forget writes, or responding from middleware before the transaction ends, turn the receipt into a lie that only shows up after a crash."
+      fix: "Await the commit, then write the response. The ingest path should contain exactly one awaited database call."
+    - mistake: "Doing business validation at the door."
+      why: "Lookups and rules make the door slow and dependent on other services, and rejections confuse senders whose retries then behave unpredictably."
+      fix: "Check authentication, signature and envelope only. Business-rule failures become parked entries or compensating actions."
+    - mistake: "Long-running transactions elsewhere in the same database."
+      why: "The safe horizon cannot pass the oldest open transaction, so a two-hour report query stops all processing for two hours."
+      fix: "Alert on transaction age, set `idle_in_transaction_session_timeout`, and run analytics on a replica."
+    - mistake: "Calling external services from the handler and assuming exactly-once."
+      why: "A crash after the call but before the checkpoint commit repeats the call on restart: double e-mails, double ledger postings."
+      fix: "Send an idempotency key derived from the position or external id, or write an outbox row and let a relay deliver it."
+    - mistake: "No plan for a poison entry."
+      why: "With strict ordering, one row that always throws blocks every row behind it, and lag grows silently."
+      fix: "Retry a few times, then park the row (or its whole stream key), advance the checkpoint, and alert on any parked row."
+    - mistake: "Partitioning by time and keeping `UNIQUE (source, external_id)` on the log."
+      why: "Postgres requires the partition key in unique constraints on partitioned tables, so deduplication silently becomes per month."
+      fix: "Keep dedup keys in a separate small table with a retention matched to the senders' retry window."
+    - mistake: "Treating the log as permanent storage for personal data."
+      why: "Raw payloads hold names, addresses and card fragments; years of them are a breach and a GDPR erasure problem waiting to happen."
+      fix: "Partition and drop, encrypt sensitive fields, restrict access, and include the log in deletion requests."
+
+alternatives:
+  columns:
+    - Approach
+    - Best for
+    - Complexity
+    - "Cost / license"
+    - "Key difference vs an ingestion log"
+  rows:
+    - self: true
+      cells:
+        - "**Transactional event log**"
+        - "reliable inbound requests, at database scale"
+        - Medium
+        - "free; your existing database"
+        - "—"
+    - cells:
+        - "**Synchronous handling**"
+        - "fast, local work whose result the caller needs"
+        - Low
+        - free
+        - "No buffer: any failure is the sender's problem, and retries need idempotency keys"
+    - cells:
+        - "**Managed queue at the edge**"
+        - "independent jobs, unordered"
+        - Low
+        - "pay per message"
+        - "Accept by enqueueing to SQS / Service Bus; no SQL replay or audit, and a second system to write to"
+    - cells:
+        - "**Kafka as ingestion buffer**"
+        - "very high volume, many consumers"
+        - High
+        - "free; real ops cost, or managed"
+        - "Partitioned, replicated log built for this; ordering per partition and long retention at scale"
+    - cells:
+        - "**Outbox pattern**"
+        - "publishing your own changes"
+        - Medium
+        - free
+        - "Same trick, opposite direction: protects what you send, not what you receive"
+    - cells:
+        - "**Event store**"
+        - "domains modelled as history"
+        - High
+        - "free / commercial"
+        - "Stores your own decisions per stream with optimistic concurrency; inputs are commands, not raw requests"
+    - cells:
+        - "**Durable Functions HTTP async**"
+        - "long-running workflows on Azure"
+        - Medium
+        - "consumption pricing"
+        - "Returns 202 with a status URL out of the box; the workflow engine is the log"
+  notes:
+    - "**Pick synchronous handling** when the work is fast, local, and the caller needs the answer now."
+    - "**Pick a managed queue** when entries are independent jobs and you do not need replay or SQL access to inputs."
+    - "**Pick Kafka** when you need more than one database's write rate, or several teams consume the same inbound stream."
+    - "**Pick the Outbox pattern** alongside this one: inbound log in, outbox out, idempotent handlers in between."
+    - "**Pick Azure Durable Functions** if each request starts a long workflow and you are already on Azure."
+
+resources:
+  - url: https://www.postgresql.org/docs/current/functions-info.html#FUNCTIONS-PG-SNAPSHOT
+    title: PostgreSQL — transaction id and snapshot functions
+    why: "`pg_current_xact_id()`, `pg_current_snapshot()` and `pg_snapshot_xmin()`: the building blocks of the safe horizon."
+  - url: https://learn.microsoft.com/en-us/sql/t-sql/functions/min-active-rowversion-transact-sql
+    title: SQL Server — MIN_ACTIVE_ROWVERSION
+    why: the SQL Server equivalent, with the documented use case of reading changes without missing in-flight rows.
+  - url: https://microservices.io/patterns/data/transactional-outbox.html
+    title: microservices.io — Transactional outbox
+    why: the outbound twin of this pattern, with the relay and idempotent-consumer discussion.
+  - url: https://learn.microsoft.com/en-us/azure/architecture/patterns/async-request-reply
+    title: Azure Architecture Center — Asynchronous Request-Reply
+    why: "the HTTP side: `202 Accepted`, status endpoints and polling, written up as a pattern."
+  - url: https://brandur.org/idempotency-keys
+    title: Implementing Stripe-like idempotency keys in Postgres
+    why: a detailed, practical walk-through of deduplicating retried requests with database transactions.

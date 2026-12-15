@@ -1,0 +1,858 @@
+title: "HTTP/3 & QUIC"
+slug: http3-quic
+tagline: Same HTTP, new road underneath. One lost packet should only hurt the file it belonged to.
+asof: "Dec 2026 · QUIC v1 (RFC 9000/9001/9002), HTTP/3 (RFC 9114), QPACK (RFC 9204); Kestrel since .NET 7, nginx 1.25+ (module still marked experimental)"
+description: "HTTP/3 & QUIC cheatsheet: why HTTP/2 over TCP stalls on packet loss, how QUIC fixes it over UDP with built-in TLS 1.3, 1-RTT and 0-RTT handshakes, connection IDs and migration, QPACK, Alt-Svc and HTTPS records, and what it takes to run it."
+aliases:
+  - "HTTP/3"
+  - QUIC
+  - IETF QUIC
+  - HTTP over QUIC
+  - RFC 9000
+  - RFC 9114
+  - MsQuic
+  - Alt-Svc
+  - WebTransport
+  - MASQUE
+keywords:
+  - http3
+  - quic
+  - udp
+  - tls 1.3
+  - http/2
+  - head-of-line blocking
+  - latency
+  - mobile networks
+  - transport protocol
+  - web performance
+related:
+  - cdn
+  - grpc
+  - load-balancing
+  - reverse-proxy
+  - mtls
+  - webhooks-polling-push
+  - global-traffic-routing
+  - http-caching
+category: "APIs & integration"
+
+overview:
+  - "HTTP/1.1 sends one request at a time per connection, so browsers open about six connections per origin and still queue the rest behind slow responses. HTTP/2 fixed that with **multiplexing**: many requests as interleaved streams on one TCP connection. But TCP delivers one ordered byte stream. When a single packet is lost, the kernel holds back everything that arrived after it — CSS, JavaScript and images alike — until the retransmission lands. On a lossy mobile link, one connection can be worse than six. Add a TCP handshake, then a TLS handshake, and the first request leaves only after two round trips."
+  - "**QUIC** is a new transport, built on UDP and implemented in user space as a library. It carries many **independent streams**: a lost packet only stalls the streams whose data it carried. TLS 1.3 is part of the QUIC handshake, so a new connection costs one round trip and a resumed one can send the request in the first flight (**0-RTT**). Connections are named by **connection IDs** rather than by IP and port, so a phone moving from Wi-Fi to 5G keeps its connection. Nearly the whole header is encrypted, which stops middleboxes from depending on — and freezing — its details."
+  - "**HTTP/3** is HTTP mapped onto QUIC: each request is one QUIC stream, header compression is QPACK instead of HPACK, and the methods, status codes and headers are exactly the same. Browsers find it through an `Alt-Svc: h3=\":443\"` response header or an HTTPS DNS record, and fall back to HTTP/2 when UDP is blocked. Every major browser supports it, CDNs enable it with a switch, and Cloudflare's 2025 Year in Review counted about 21% of requests to its network over HTTP/3."
+  - "This page is about the transport and the protocol. The CDN page covers where it is usually terminated, gRPC covers HTTP/2 streams in depth, and L4 vs L7 load balancing covers why multiplexed connections confuse balancers — a problem QUIC makes harder, because it runs over UDP."
+
+architecture:
+  svg: http3-quic/architecture.svg
+  alt: Two protocol stacks side by side, HTTP/2 over TLS over TCP and HTTP/3 over QUIC over UDP, with discovery through Alt-Svc or DNS and fallback when UDP is blocked
+  caption: "HTTP semantics stay put. TLS and TCP collapse into QUIC, which moves out of the kernel into the application and rides on plain UDP."
+
+howItWorks:
+  - md: "Two things make HTTP/3 faster in practice: fewer round trips before the first request, and no cross-stream stall when a packet is lost. The first animation counts round trips; the second loses a packet on purpose."
+  - note: every round trip you save is paid back on every new connection, forever.
+  - anim:
+      id: anim-handshake
+      title: 1 · Round trips before the first byte
+      svg: http3-quic/anim-handshake.svg
+      alt: TCP plus TLS 1.3 needs two round trips before the request, QUIC needs one, and QUIC 0-RTT sends the request in the first flight
+      steps:
+        - say: "A phone in Milan opens `shop.example` on a server 100 ms away (one round trip, RTT). Three ways to connect. We count round trips until the first byte of the response, because on mobile networks latency, not bandwidth, decides how fast a page feels."
+          hl: [ hs-tl, hs-ql, hs-zl ]
+        - say: "**TCP first.** `SYN`, `SYN-ACK`, `ACK`: one full round trip that only proves both ends can reach each other. Nothing is encrypted yet and no HTTP has been sent."
+          show: [ hs-tc1 ]
+          unhl: [ hs-ql, hs-zl ]
+          hl: [ hs-tc1 ]
+        - say: "**Then TLS 1.3**, on top of the finished TCP connection: `ClientHello`, then `ServerHello`, certificate and `Finished`. A second round trip. With TLS 1.2 it would be two."
+          show: [ hs-tc2 ]
+          unhl: [ hs-tc1 ]
+          hl: [ hs-tc2 ]
+        - say: "Only now can `GET /` leave, together with the client's `Finished`. The response arrives at the end of the third round trip: 300 ms, two thirds of it spent on setup."
+          show: [ hs-tc3 ]
+          unhl: [ hs-tc2 ]
+          hl: [ hs-tc3 ]
+          text:
+            hs-tr: 300 ms
+            hs-tr2: at 3 RTT
+        - say: "**QUIC** has no separate transport handshake. The client's first `Initial` packet already carries the TLS `ClientHello` (padded to at least 1,200 bytes). The server answers with `ServerHello`, certificate and `Finished` in one flight. Transport and crypto are agreed in a single round trip."
+          show: [ hs-q1 ]
+          unhl: [ hs-tl, hs-tc3 ]
+          hl: [ hs-ql, hs-q1 ]
+        - say: "The client sends its `Finished` and `GET /` together, on stream 0. Response at 200 ms. One round trip saved on every new connection — and a phone makes many."
+          show: [ hs-q2 ]
+          unhl: [ hs-q1 ]
+          hl: [ hs-q2 ]
+          text:
+            hs-qr: 200 ms
+            hs-qr2: at 2 RTT
+        - say: "**0-RTT.** Yesterday the server gave this phone a session ticket. Today the client encrypts `GET /` with keys derived from it and sends it in the same flight as the `ClientHello`. The response comes back after one round trip: 100 ms."
+          show: [ hs-z1 ]
+          unhl: [ hs-ql, hs-q2 ]
+          hl: [ hs-zl, hs-z1 ]
+          text:
+            hs-zr: 100 ms
+            hs-zr2: at 1 RTT
+        - say: "The catch: 0-RTT data has no proof of freshness. Anyone who records that first flight can **replay** it, and the server may execute the request twice. So servers accept only safe, idempotent requests as early data — a `GET`, never a `POST /payments`."
+          unhl: [ hs-zl ]
+          fill:
+            hs-z1b: "#f9e3df"
+            hs-verd: "#f9e3df"
+            hs-v: "#c53b3b"
+          text:
+            hs-v: "0-RTT can be replayed: allow it only for GET and other idempotent requests"
+        - say: "Setup cost: 2 round trips for TCP + TLS 1.3, 1 for QUIC, 0 for QUIC resumption. At 20 ms on fibre that hardly matters. At 150 ms on a congested mobile network, it is half a second on every new connection."
+          unhl: [ hs-z1 ]
+          fill:
+            hs-z1b: "#e3eedc"
+            hs-verd: "#e3eedc"
+            hs-v: "#2f6b3f"
+          text:
+            hs-v: "setup: TCP + TLS 1.3 = 2 RTT · QUIC = 1 RTT · QUIC 0-RTT = 0 RTT"
+  - note: TCP promises order across the whole connection. HTTP only ever needed order inside one file.
+  - anim:
+      id: anim-hol
+      title: 2 · One lost packet, two transports
+      svg: http3-quic/anim-hol.svg
+      alt: Four packets carry frames of style.css, app.js and hero.webp; packet 2 is lost; over TCP every stream waits, over QUIC only app.js waits
+      steps:
+        - say: "The server sends three files at once as multiplexed streams: packet 1 has a chunk of `style.css`, 2 of `app.js`, 3 of `hero.webp`, 4 more of `style.css`. Top: HTTP/2 over one TCP connection. Bottom: HTTP/3 over one QUIC connection."
+          hl: [ ha-srv, hb-srv ]
+        - say: "Packet 1 arrives on both. The browser can parse the first part of `style.css` straight away."
+          unhl: [ ha-srv, hb-srv ]
+          move:
+            ha-p1: [ 364, 0 ]
+            hb-p1: [ 364, 0 ]
+          text:
+            ha-scss: "frame 1 ✓"
+            hb-scss: "frame 1 ✓"
+        - say: "Packet 2 is lost — a busy cell tower or a full router queue. It carried `app.js` data. Nobody knows yet; the receiver will only notice when later packets arrive with a gap."
+          show: [ ha-lost, hb-lost ]
+          move:
+            ha-p2: [ 138, 0 ]
+            hb-p2: [ 138, 0 ]
+          fill:
+            ha-p2b: "#f9e3df"
+            hb-p2b: "#f9e3df"
+        - say: "**TCP:** packets 3 and 4 arrive fine, but TCP only gives the application an ordered byte stream. Bytes after the gap stay in the kernel buffer. `hero.webp` and the rest of `style.css` are on this machine, and the browser cannot see them."
+          hl: [ ha-buf ]
+          move:
+            ha-p3: [ 282, 0 ]
+            ha-p4: [ 358, 0 ]
+          text:
+            ha-bufn: "holding 3 and 4 until 2 arrives"
+            ha-scss: "1 ✓ · 4 stuck"
+            ha-sjs: "needs packet 2"
+            ha-simg: "3 stuck in TCP"
+          fill:
+            ha-bufn: "#c53b3b"
+            ha-scss: "#c53b3b"
+            ha-sjs: "#c53b3b"
+            ha-simg: "#c53b3b"
+        - say: "**QUIC:** each stream is ordered on its own. Packet 3 belongs only to `hero.webp`, packet 4 only to `style.css`, so both are handed to HTTP/3 at once. Only `app.js` has a gap."
+          unhl: [ ha-buf ]
+          hl: [ hb-buf ]
+          hide: [ hb-p1 ]
+          move:
+            hb-p3: [ 404, 0 ]
+            hb-p4: [ 424, 0 ]
+          text:
+            hb-bufn: "nothing held back"
+            hb-scss: "1 ✓ · 4 ✓"
+            hb-sjs: "needs its frame"
+            hb-simg: "frame 3 ✓"
+          fill:
+            hb-bufn: "#2f6b3f"
+            hb-scss: "#2f6b3f"
+            hb-sjs: "#c53b3b"
+            hb-simg: "#2f6b3f"
+        - say: "About one round trip later the loss is detected and the data is resent. TCP resends the same bytes; QUIC sends the lost frame in a **new** packet, number 5 — packet numbers never repeat, so the sender always knows which copy an ACK refers to."
+          unhl: [ hb-buf ]
+          hide: [ ha-p2, hb-p2, ha-lost, hb-lost ]
+          show: [ ha-r, hb-r ]
+          hl: [ ha-r, hb-r ]
+        - say: "The gap is filled. TCP releases everything at once: `app.js`, `hero.webp` and the rest of `style.css` all arrive a round trip late. QUIC delivers the `app.js` frame; the other two streams never waited."
+          unhl: [ ha-r, hb-r ]
+          hide: [ ha-p1 ]
+          move:
+            ha-r: [ 384, 0 ]
+            ha-p3: [ 404, 0 ]
+            ha-p4: [ 424, 0 ]
+            hb-r: [ 384, 0 ]
+          text:
+            ha-bufn: "released 2, 3, 4 together"
+            ha-scss: "done, 1 RTT late"
+            ha-sjs: "done, 1 RTT late"
+            ha-simg: "done, 1 RTT late"
+            hb-bufn: "\u00a0"
+            hb-sjs: "done, 1 RTT late"
+          fill:
+            ha-bufn: "#5f6f66"
+            hb-sjs: "#2f6b3f"
+        - say: "That is head-of-line blocking at the transport layer. HTTP/2 removed it from HTTP, but TCP put it back underneath. On lossy mobile links it happens often, and every stream on the connection pays for it."
+          fill:
+            hl-verd: "#e3eedc"
+            hl-v: "#2f6b3f"
+          text:
+            hl-v: "TCP: one loss stalls every stream · QUIC: only the stream that lost data waits"
+
+concepts:
+  - term: Head-of-line blocking
+    short: When one late item holds up everything queued behind it. HTTP/1.1 has it per connection, HTTP/2 over TCP has it per lost packet, QUIC limits it to one stream.
+    see: [ QUIC streams, Loss recovery, gRPC ]
+    detail: |
+      There are two layers, and each HTTP version fixed one of them.
+
+      | Version | Where requests wait | Why |
+      | --- | --- | --- |
+      | HTTP/1.1 | behind the previous response on the same connection | one request in flight per connection; browsers open about 6 per origin |
+      | HTTP/2 | behind any lost TCP segment | streams are multiplexed, but TCP delivers one ordered byte stream |
+      | HTTP/3 | only behind a loss on the same stream | QUIC orders bytes per stream, not per connection |
+
+      The HTTP/1.1 limit is why the Webhooks, polling, SSE & SignalR page warns that a seventh tab with an open SSE stream stalls an origin. HTTP/2 solved that with one shared connection, but made the connection a single point of stalling: every single loss event freezes all streams with data behind it, for about one round trip.
+
+      QUIC keeps **order within a stream** — a file must still be assembled in order — but streams are delivered independently. Some blocking remains: QPACK header references can make a request wait for the encoder stream, and the connection-wide congestion window still shrinks after a loss.
+
+      #### How it relates
+      - The mechanism is **QUIC streams**; the recovery is **Loss recovery**.
+      - gRPC over HTTP/2 inherits TCP blocking, which is one reason gRPC over HTTP/3 is being explored.
+
+  - term: QUIC streams
+    short: Lightweight, independently ordered byte streams inside one QUIC connection. HTTP/3 uses one bidirectional stream per request.
+    see: [ Head-of-line blocking, HTTP/3 framing, Loss recovery ]
+    detail: |
+      A stream is just an ID plus an ordered sequence of bytes, carried in `STREAM` frames that state their offset. Opening one costs no round trip: the first frame opens it.
+
+      The two lowest bits of the 62-bit stream ID say who opened it and in which direction:
+
+      | ID bits | Type | First IDs |
+      | --- | --- | --- |
+      | `0x0` | client-initiated, bidirectional | 0, 4, 8 … (HTTP requests) |
+      | `0x1` | server-initiated, bidirectional | 1, 5, 9 … |
+      | `0x2` | client-initiated, unidirectional | 2, 6, 10 … |
+      | `0x3` | server-initiated, unidirectional | 3, 7, 11 … |
+
+      **Flow control** exists twice: per stream (`MAX_STREAM_DATA`) and per connection (`MAX_DATA`), and the peer limits how many streams you may open with `MAX_STREAMS`. Kestrel allows 100 concurrent bidirectional streams per connection by default; nginx's `http3_max_concurrent_streams` defaults to 128.
+
+      Either side can abort one stream (`RESET_STREAM`, `STOP_SENDING`) without touching the others — a cancelled image download no longer has to drain.
+
+  - term: 1-RTT handshake
+    short: QUIC runs the TLS 1.3 handshake inside its own first packets, so transport and encryption are set up together in one round trip.
+    see: [ 0-RTT resumption, Anti-amplification limit, Encrypted transport header, mTLS ]
+    detail: |
+      RFC 9001 puts TLS 1.3 handshake messages into QUIC `CRYPTO` frames. The packets move through three encryption levels:
+
+      1. **Initial** — client sends `ClientHello`; keys are derived from the connection ID, so they hide the contents from casual observers but are not secret.
+      2. **Handshake** — server's certificate and `Finished`, encrypted with the real handshake keys.
+      3. **1-RTT** — application data, with keys only the two endpoints know.
+
+      The server may already send 1-RTT data in its first flight, and the client sends `Finished` and its first request together.
+
+      | Stack | Round trips before the request |
+      | --- | --- |
+      | TCP + TLS 1.2 | 3 |
+      | TCP + TLS 1.3 | 2 |
+      | TCP Fast Open + TLS 1.3 | 1 (rarely works through middleboxes) |
+      | QUIC | 1 |
+      | QUIC with 0-RTT | 0 |
+
+      TLS is mandatory and always 1.3 — there is no unencrypted QUIC. Client certificates work exactly as in the mTLS page; the certificate just travels in `CRYPTO` frames instead of TLS records.
+
+  - term: 0-RTT resumption
+    short: A returning client sends its first request in the very first flight, encrypted with keys from a previous session ticket. Fast, but replayable.
+    see: [ 1-RTT handshake, Idempotency & deduplication, Reverse proxy ]
+    detail: |
+      After a handshake, the server can hand out a session ticket. Next time, the client derives early keys from it and sends `0-RTT` packets right after its `Initial`. The server can process the request before the handshake completes.
+
+      **The risk is replay.** Early data is not bound to a fresh exchange, so an attacker who captured the first flight can resend it — to the same server or another one behind the same ticket key. Rules:
+
+      - Accept early data only for safe, idempotent requests (`GET`, `HEAD`, maybe `OPTIONS`).
+      - A proxy that terminates QUIC should tell the backend: RFC 8470 defines the `Early-Data: 1` request header, and the backend answers `425 Too Early` to ask for a retry after the handshake.
+      - Anti-replay caches help on a single server but do not span a fleet.
+
+      ```nginx
+      ssl_early_data on;                            # needs OpenSSL 3.5.1+ (nginx 1.29.1+) or BoringSSL/QuicTLS
+      proxy_set_header Early-Data $ssl_early_data;  # "1" while the handshake is incomplete
+      ```
+
+      For any request with side effects, the Idempotency & deduplication page is the real defence; 0-RTT is one more source of duplicates.
+
+  - term: Connection ID
+    short: An opaque identifier in every QUIC packet that names the connection, instead of the IP/port four-tuple TCP uses.
+    see: [ Connection migration, L4 vs L7 load balancing, Encrypted transport header ]
+    detail: |
+      Each endpoint chooses the IDs the **other** side puts in the destination field of its packets, and can issue several with `NEW_CONNECTION_ID` and retire them later. A packet is matched to its connection by the ID, so a change of address — NAT rebinding or a new network — does not break the connection.
+
+      This is a problem for anything that routes UDP by four-tuple:
+
+      | Component | Without CID awareness | With CID awareness |
+      | --- | --- | --- |
+      | L4 load balancer | a NAT rebinding sends packets to another server, which drops them | the server ID is encoded in the CID and routed on |
+      | multi-worker server | the kernel's `SO_REUSEPORT` hash sends packets to the wrong worker | eBPF steers by CID (nginx `quic_bpf`, Envoy's BPF) |
+
+      The IETF QUIC-LB draft defines how a server encodes a routable server ID into its CIDs. Large CDNs and QUIC-aware proxies route this way; a generic cloud UDP balancer that hashes the four-tuple does not.
+
+      A CID can be zero-length if the server's address alone identifies the connection — then migration is impossible.
+
+  - term: Connection migration
+    short: A QUIC connection survives a change of client address — Wi-Fi to 5G — by continuing with a connection ID the server already knows, after validating the new path.
+    see: [ Connection ID, Anti-amplification limit, Loss recovery ]
+    anim:
+      key: migration
+      title: Wi-Fi to 5G without a new connection
+      svg: http3-quic/anim-migration.svg
+      alt: A phone switches from Wi-Fi to 5G, sends packets with another connection ID from a new address, the load balancer routes by connection ID, the server validates the path and the transfer continues
+      steps:
+        - say: "A phone streams `video.mp4` over Wi-Fi. Its packets leave the home NAT as `203.0.113.7:41234` and carry destination connection ID `C1`. The load balancer reads server `s2` out of the ID."
+          show: [ mg-pa ]
+          move: { mg-pa: [ 255, 0 ] }
+          hl: [ mg-wifi ]
+        - say: "The user walks out of the house and Wi-Fi drops. A TCP connection is now dead: its identity was the four-tuple, and the four-tuple is gone. The app would reconnect, handshake again and retry the request."
+          hide: [ mg-pa ]
+          unhl: [ mg-wifi ]
+          fill: { mg-wifi: "#f9e3df" }
+          text:
+            mg-wifit: Wi-Fi · out of range
+            mg-pht: Wi-Fi lost
+        - say: "QUIC just sends the next packet over 5G, from a new address. It switches to `C2`, a spare ID the server issued earlier with `NEW_CONNECTION_ID`, so an observer cannot link the old path to the new one."
+          show: [ mg-pb ]
+          move: { mg-pb: [ 255, 0 ] }
+          hl: [ mg-5g ]
+          text:
+            mg-pht: on 5G
+        - say: "The load balancer does not care about the new source address: `C2` encodes server `s2` too. A four-tuple hash would have sent this packet to a random server, which would drop it."
+          unhl: [ mg-5g ]
+          hl: [ mg-lb ]
+          text:
+            mg-lbt2: C2 → s2
+        - say: "The server maps `C2` to connection #8. Before sending much to an unproven address, it checks the path: a `PATH_CHALLENGE` with 8 random bytes. Until then it sends at most three times what it received, so a spoofed address cannot turn it into an amplifier."
+          unhl: [ mg-lb ]
+          hl: [ mg-sv ]
+          show: [ mg-pc ]
+          move: { mg-pc: [ -446, 0 ] }
+          text:
+            mg-svt: validating new path
+        - say: "The phone echoes the bytes in `PATH_RESPONSE`. The path is valid."
+          move: { mg-pc: [ 0, 0 ] }
+          text:
+            mg-pct: PATH_RESPONSE
+        - say: "The transfer continues on the same connection, with the same streams and keys. Congestion control starts over for the new path, because its capacity is unknown. No new handshake, no failed request."
+          hide: [ mg-pc ]
+          text:
+            mg-svt: sending video.mp4
+            mg-note: "same connection #8, new path: only the congestion window starts over"
+          fill:
+            mg-svt: "#2f6b3f"
+    detail: |
+      Only the **client** migrates in QUIC v1; a server can at most suggest a `preferred_address` after the handshake. Migration is also what happens silently when a NAT rebinds an idle flow to a new port.
+
+      ::anim migration::
+
+      #### Support is uneven
+      The protocol allows it, but each piece of the path must cooperate: the client stack has to notice the network change and move, the server has to accept the new path, and every balancer in between has to route by connection ID. Microsoft's docs state that `HttpClient` and Kestrel do not support network transitions (written for .NET 7, still listed as future work). Browser and CDN behaviour varies by vendor and platform.
+
+      A server behind a balancer that hashes the four-tuple breaks migration even if the server supports it. Treat migration as a bonus and keep retries for idempotent requests.
+
+  - term: Loss recovery
+    short: QUIC detects loss and controls congestion itself (RFC 9002), per connection, in user space — with packet numbers that never repeat.
+    see: [ Head-of-line blocking, QUIC streams, qlog ]
+    detail: |
+      What differs from TCP:
+
+      - **Monotonic packet numbers.** A retransmitted frame travels in a new packet with a new number, so an ACK is never ambiguous and RTT samples are always valid.
+      - **Rich ACKs.** `ACK` frames list up to many ranges and report how long the receiver delayed the ACK, so RTT estimates exclude that delay.
+      - **Probe timeout (PTO)** replaces TCP's retransmission timeout: on timeout, the sender probes instead of collapsing its window.
+      - **Pluggable congestion control.** The RFC describes a NewReno-like controller; real stacks ship CUBIC or BBR, and because it lives in the application, upgrading it is a deploy rather than a kernel update.
+
+      Congestion control is **per connection**, not per stream: a loss on one stream still slows the whole connection a little, even though it no longer stalls delivery.
+
+      #### Common values
+      | Parameter | Value |
+      | --- | --- |
+      | packet threshold for loss | 3 packets (RFC 9002) |
+      | time threshold | 9/8 × max(smoothed RTT, latest RTT) |
+      | initial RTT before samples | 333 ms |
+      | initial window | min(10 × max datagram size, max(14,720 B, 2 × max datagram size)) |
+
+  - term: Encrypted transport header
+    short: QUIC encrypts its payload and protects the packet number, leaving only a few header bits visible — so middleboxes can't inspect or ossify it.
+    see: [ Connection ID, qlog, 1-RTT handshake ]
+    detail: |
+      TCP's header is visible and writable by any router: sequence numbers, flags, window, options. Firewalls, NATs and "accelerators" grew to depend on its exact behaviour, which is why extending TCP (TCP Fast Open, new options) barely works on the public internet. This is **ossification**.
+
+      QUIC leaves visible only what routing needs: a few flag bits, the version (in long headers) and the connection IDs. Everything else — packet numbers, ACKs, stream data — is encrypted or protected. Version negotiation and a reserved "greasing" practice keep the remaining bits from freezing too.
+
+      The price is operational: tcpdump shows you UDP and connection IDs, nothing more. You can't measure RTT or loss passively from the wire, except through the optional **spin bit**, which some stacks set to let observers estimate RTT. RFC 9312 discusses what network operators can and cannot still see. Debug from the endpoints instead, with **qlog** or `SSLKEYLOGFILE` in Wireshark.
+
+  - term: Anti-amplification limit
+    short: Until a client's address is validated, a QUIC server may send at most three times the bytes it received from that address.
+    see: [ 1-RTT handshake, Connection migration, Rate limiting ]
+    detail: |
+      UDP source addresses are trivial to spoof. Without a limit, an attacker could send a small `Initial` with a victim's address and make the server spray its certificate chain at the victim.
+
+      QUIC's defences:
+
+      - The client's first datagram must be padded to at least **1,200 bytes**, so the server's 3× budget is at least 3,600 bytes.
+      - A large certificate chain can exceed that budget and cost an extra round trip — keep chains short, prefer ECDSA certificates and certificate compression.
+      - Under load, the server can answer with a **Retry** packet carrying a token; the client must echo it, proving it owns the address, at the cost of one extra round trip (`quic_retry on;` in nginx).
+
+      #### How it relates
+      - The same 3× rule applies on a new path during **Connection migration**.
+      - Retry is the QUIC version of a SYN cookie; combine it with ordinary Rate limiting at the edge.
+
+  - term: HTTP/3 framing
+    short: "HTTP/3 sends `HEADERS` and `DATA` frames on one bidirectional stream per request, plus a few unidirectional streams for control and QPACK."
+    see: [ QUIC streams, QPACK, Head-of-line blocking ]
+    detail: |
+      HTTP/3 (RFC 9114) is thin, because QUIC already does multiplexing, flow control and stream reset — the jobs HTTP/2's framing layer did over TCP.
+
+      | Stream | Opened by | Carries |
+      | --- | --- | --- |
+      | request stream (bidi) | client, one per request | `HEADERS`, `DATA`, optional trailing `HEADERS` |
+      | control stream (uni, type `0x00`) | each side, exactly one | `SETTINGS`, `GOAWAY`, `MAX_PUSH_ID` |
+      | push stream (uni, `0x01`) | server | server push — in practice unused |
+      | QPACK encoder / decoder (uni, `0x02` / `0x03`) | each side | dynamic table updates and acknowledgements |
+
+      **Server push** is in the spec but Chrome noted that few HTTP/3 clients and servers implemented it, and Chrome disabled HTTP/2 push by default in version 106. Use `103 Early Hints` or `<link rel=preload>` instead.
+
+      **Priorities** follow RFC 9218: a `Priority: u=1, i` header (urgency 0–7, incremental) instead of HTTP/2's dependency tree.
+
+      `GOAWAY` with a stream ID lets a server drain gracefully: requests below the ID finish, the client retries the rest on a new connection.
+
+  - term: QPACK
+    short: HTTP/3's header compression (RFC 9204). Like HPACK, but designed so out-of-order streams do not corrupt or block each other's header tables.
+    see: [ HTTP/3 framing, Head-of-line blocking, gRPC ]
+    detail: |
+      HPACK, used by HTTP/2 and gRPC, assumes headers arrive in the order they were encoded — true over TCP, false over QUIC. QPACK sends dynamic-table updates on a separate **encoder stream**; a request's `HEADERS` refer to entries by index and state which table version they need.
+
+      If a request references an entry the decoder has not received yet, that request is **blocked** until it arrives. The decoder limits this with `SETTINGS_QPACK_BLOCKED_STREAMS`; an encoder can avoid it entirely by only using acknowledged entries.
+
+      | | HPACK (HTTP/2) | QPACK (HTTP/3) |
+      | --- | --- | --- |
+      | static table | 61 entries | 99 entries |
+      | dynamic table updates | inline, in order | encoder stream |
+      | default dynamic table capacity | 4,096 bytes | 0 (peer must opt in) |
+      | head-of-line risk | inherent | bounded by blocked-streams setting |
+
+      With a capacity of 0, QPACK uses only the static table and literals: no blocking at all, slightly bigger headers.
+
+  - term: Alt-Svc
+    short: A response header that tells the client the same origin is also reachable over another protocol or port — usually `h3=":443"`.
+    see: [ HTTPS DNS record, Connection racing, CDN ]
+    detail: |
+      Defined in RFC 7838. The first visit goes over HTTP/1.1 or HTTP/2 on TCP; the response says HTTP/3 is available; the client remembers that for `ma` seconds and tries QUIC on the next connection.
+
+      ```
+      Alt-Svc: h3=":443"; ma=86400
+      Alt-Svc: clear
+      ```
+
+      `clear` tells clients to forget earlier advertisements — useful when turning HTTP/3 off.
+
+      | Server | Alt-Svc |
+      | --- | --- |
+      | Kestrel | added automatically when HTTP/3 is enabled |
+      | nginx | add it yourself with `add_header` |
+      | Caddy | automatic (HTTP/3 is on by default) |
+      | CDNs | automatic when the HTTP/3 toggle is on |
+
+      Advertise only what works: if UDP 443 is blocked at your firewall, an `Alt-Svc` header makes clients waste time trying. Make `ma` modest while rolling out, so a mistake expires within a day.
+
+  - term: HTTPS DNS record
+    short: An SVCB-type DNS record (RFC 9460) that announces `alpn="h3,h2"` before the first connection, so the client can start with QUIC immediately.
+    see: [ Alt-Svc, Connection racing, Global traffic routing ]
+    detail: |
+      `Alt-Svc` only works from the second connection on. An **HTTPS** record answers "how do I connect?" at DNS time, together with the address lookup:
+
+      ```
+      shop.example.  3600 IN HTTPS 1 . alpn="h3,h2" ipv4hint=192.0.2.10 ipv6hint=2001:db8::10
+      ```
+
+      - Priority `1` and target `.` mean "this name itself, with these parameters".
+      - `alpn` lists the protocols; `port`, `ipv4hint`, `ipv6hint` and `ech` (Encrypted Client Hello keys) are optional.
+      - It works at the zone apex, where a CNAME cannot.
+
+      Browsers that query HTTPS records can open a QUIC connection on the very first visit; Python's niquests can too, with a resolver that asks for them. Check what you publish with a recent `dig shop.example HTTPS`.
+
+      Keep it consistent with routing: GeoDNS answers from the Global traffic routing page must carry matching hints per region.
+
+  - term: Connection racing
+    short: Clients try QUIC and TCP in parallel (or QUIC with a short head start) and use whichever connects first, so a blocked UDP path costs milliseconds, not seconds.
+    see: [ Alt-Svc, HTTPS DNS record, Encrypted transport header ]
+    detail: |
+      Some networks — corporate firewalls, hotel Wi-Fi, a few mobile carriers — drop or throttle UDP 443. A client that waited for a QUIC timeout would make HTTP/3 slower than HTTP/2 for those users.
+
+      So clients race, much like Happy Eyeballs for IPv4 and IPv6:
+
+      | Client | Behaviour |
+      | --- | --- |
+      | browsers | race QUIC against TCP; remember if QUIC fails on this network |
+      | curl `--http3` | starts an older-version attempt after a slight delay; `--http3-only` never falls back |
+      | Envoy upstream `auto_config` | starts TCP if the QUIC handshake has not finished after a short delay |
+      | .NET `HttpClient` | `RequestVersionOrLower` falls back; `RequestVersionExact` with 3.0 fails |
+
+      The consequence for operators: a broken UDP path does not show up as errors, only as a lower HTTP/3 share. Watch the protocol mix in your access logs (`$http3` in nginx), not just the error rate.
+
+  - term: UDP GSO and GRO
+    short: Kernel offloads that batch many UDP datagrams into one system call or one buffer. Without them, QUIC costs noticeably more CPU per byte than TCP.
+    see: [ Loss recovery, Reverse proxy, Percentiles ]
+    detail: |
+      TCP has decades of optimisation: segmentation offload in the NIC, kernel TLS, zero-copy. A naive QUIC server does one `sendmsg` per 1,200–1,500-byte datagram and encrypts each packet in user space.
+
+      | Technique | What it does |
+      | --- | --- |
+      | GSO (`UDP_SEGMENT`) | hand the kernel one large buffer; it splits it into datagrams |
+      | GRO | the kernel merges incoming datagrams of one flow before waking the app |
+      | `sendmmsg` / `recvmmsg` | many datagrams per system call |
+      | bigger socket buffers | avoid drops under bursts |
+
+      ```bash
+      # quic-go's documented recommendation for Linux; not persistent across reboots
+      sysctl -w net.core.rmem_max=7500000
+      sysctl -w net.core.wmem_max=7500000
+      ```
+
+      nginx enables GSO with `quic_gso on;` (off by default, Linux only). Envoy suggests watching `downstream_rx_datagram_dropped`: anything above zero means the receive buffer is too small. Even optimised, plan for more CPU per gigabit than TLS over TCP, and compare tail latency, not just averages, before and after.
+
+  - term: qlog
+    short: A structured JSON log format for QUIC and HTTP/3 events, written by the endpoints, viewable in qvis. The replacement for packet captures you can no longer read.
+    see: [ Encrypted transport header, Loss recovery, Distributed tracing ]
+    detail: |
+      Because the wire is encrypted, debugging moves into the endpoints. The IETF qlog schema defines events such as `packet_sent`, `packet_lost`, `metrics_updated` (congestion window, RTT) and `stream_state_updated`. Most stacks can write it; the qvis tool draws sequence diagrams, congestion graphs and stream multiplexing from it.
+
+      ```bash
+      # curl built with HTTP/3: one qlog file per connection, named after the connection ID
+      QLOGDIR=/tmp/qlog curl --http3-only -sI https://shop.example/
+      ```
+
+      | Tool | How |
+      | --- | --- |
+      | curl | `QLOGDIR` environment variable |
+      | Chrome | `chrome://net-export`, then the netlog viewer |
+      | Wireshark | decrypts QUIC with an `SSLKEYLOGFILE` from the client |
+      | servers | per-stack switch (quic-go, MsQuic tracing, nginx debug build) |
+
+      qlog files grow quickly; enable them per connection or sample them, the way Distributed tracing samples requests.
+
+  - term: WebTransport
+    short: A browser API for low-latency, bidirectional messaging over HTTP/3 — multiple streams plus unreliable datagrams — the QUIC-native alternative to WebSockets.
+    see: [ QUIC streams, MASQUE, gRPC ]
+    detail: |
+      A WebSocket is one ordered TCP stream: a lost packet stalls every message, and there is no way to say "drop this one if it is late". WebTransport opens a session over an HTTP/3 connection and gives the page:
+
+      - many **reliable streams**, each independently ordered (uni- or bidirectional);
+      - **datagrams** (RFC 9221 / RFC 9297): unreliable, unordered, ideal for game state or live media where the next update supersedes the last.
+
+      ```javascript
+      const wt = new WebTransport("https://game.example:4433/session");
+      await wt.ready;
+      const writer = wt.datagrams.writable.getWriter();
+      await writer.write(new Uint8Array([1, 2, 3]));
+      ```
+
+      Server support is still thin compared with WebSockets, and it needs UDP to get through. For ordinary notifications, the Webhooks, polling, SSE & SignalR page has simpler options; WebTransport is for when per-message loss tolerance or many parallel streams really matter.
+
+  - term: MASQUE
+    short: The IETF work on proxying UDP and IP over HTTP/3 (CONNECT-UDP, CONNECT-IP). It lets QUIC itself, and VPN traffic, be tunnelled through HTTP proxies.
+    see: [ WebTransport, Reverse proxy, Zero Trust ]
+    detail: |
+      HTTP `CONNECT` has always tunnelled TCP. MASQUE extends the idea:
+
+      | Spec | Tunnels |
+      | --- | --- |
+      | RFC 9298 CONNECT-UDP | UDP flows (so QUIC/HTTP/3 through a proxy) |
+      | RFC 9484 CONNECT-IP | whole IP packets, a VPN over HTTP/3 |
+      | RFC 9297 HTTP Datagrams | the unreliable-datagram framing both rely on |
+
+      Because the tunnel itself is HTTP/3 on UDP 443, it looks like ordinary web traffic and benefits from QUIC's migration and 0-RTT. Apple's iCloud Private Relay and Cloudflare's WARP client are well-known deployments.
+
+      It matters to backend developers mostly indirectly: corporate egress proxies that understand MASQUE are how HTTP/3 will eventually work in networks that currently block UDP, and it is a building block for Zero Trust access without a classic VPN.
+
+commands:
+  heading: Essential config & code
+  tocLabel: Config & code
+  note: turn it on next to HTTP/2, never instead of it.
+  groups:
+    - group: Server
+      items:
+        - lang: csharp
+          code: |-
+            var builder = WebApplication.CreateBuilder(args);
+
+            builder.WebHost.ConfigureKestrel((context, options) =>
+            {
+                options.ListenAnyIP(443, listen =>
+                {
+                    // HTTP/3 needs HTTPS; keep 1.1 and 2 for clients whose UDP is blocked
+                    listen.Protocols = HttpProtocols.Http1AndHttp2AndHttp3;
+                    listen.UseHttps("certs/shop.pfx", builder.Configuration["CertPassword"]);
+                });
+            });
+
+            var app = builder.Build();
+            app.MapGet("/", (HttpContext ctx) => $"served over {ctx.Request.Protocol}");  // "HTTP/3"
+            app.Run();
+          what: "Kestrel: HTTP/3 is off by default. It needs MsQuic — bundled on Windows 11 / Server 2022+, `libmsquic` package on Linux — and silently falls back to 1.1/2 when missing. Kestrel adds `Alt-Svc` for you."
+        - lang: json
+          code: |-
+            {
+              "Kestrel": {
+                "Endpoints": {
+                  "Https": {
+                    "Url": "https://*:443",
+                    "Protocols": "Http1AndHttp2AndHttp3"
+                  }
+                }
+              }
+            }
+          what: "The same in `appsettings.json`."
+        - lang: csharp
+          code: |-
+            builder.WebHost.UseQuic(options =>
+            {
+                options.MaxBidirectionalStreamCount = 200;   // default 100 concurrent requests per connection
+            });
+          what: "Tune the QUIC transport under Kestrel (`QuicTransportOptions`)."
+        - lang: bash
+          code: |-
+            pip install "hypercorn[h3]"
+            hypercorn --bind 0.0.0.0:443 --quic-bind 0.0.0.0:443 \
+                      --certfile cert.pem --keyfile key.pem app:app
+          what: "Python: Hypercorn serves HTTP/3 through aioquic for any ASGI app (FastAPI, Starlette, Quart). TCP and UDP on the same port number."
+        - code: |-
+            server {
+                listen 443 quic reuseport;   # UDP: HTTP/3
+                listen 443 ssl;              # TCP: HTTP/1.1 and HTTP/2
+                http2 on;
+
+                ssl_certificate     certs/shop.example.crt;
+                ssl_certificate_key certs/shop.example.key;
+
+                quic_retry on;               # validate addresses under load
+                quic_gso   on;               # Linux UDP segmentation offload
+
+                location / {
+                    add_header Alt-Svc 'h3=":443"; ma=86400';
+                    proxy_pass http://app;
+                }
+            }
+          what: "nginx 1.25+, built with `--with-http_v3_module` (included in the Linux packages). The module is still labelled experimental; `reuseport` makes multiple workers work."
+        - code: |-
+            {
+                servers {
+                    protocols h1 h2 h3      # the default; drop h3 to switch it off
+                }
+            }
+
+            shop.example {
+                reverse_proxy app:8080
+            }
+          what: "Caddy enables HTTP/3 by default, with automatic certificates and `Alt-Svc`."
+    - group: Client
+      items:
+        - lang: csharp
+          code: |-
+            using System.Net;
+
+            using var http = new HttpClient
+            {
+                DefaultRequestVersion = HttpVersion.Version30,
+                DefaultVersionPolicy  = HttpVersionPolicy.RequestVersionOrLower   // fall back to 2 / 1.1
+            };
+
+            var resp = await http.GetAsync("https://shop.example/");
+            Console.WriteLine(resp.Version);   // 3.0 when QUIC worked
+          what: ".NET: prefer HTTP/3, fall back when it fails. `RequestVersionExact` makes it HTTP/3 or an exception — useful in tests."
+        - lang: python
+          code: |-
+            import niquests
+
+            with niquests.Session() as s:
+                s.quic_cache_layer.add_domain("shop.example")   # skip the TCP-first visit
+                r = s.get("https://shop.example/")
+                print(r.http_version)                           # 30 over HTTP/3, 20 over HTTP/2
+          what: "Python: `httpx` speaks HTTP/1.1 and HTTP/2 only. `niquests` (with the `qh3` package) learns HTTP/3 from `Alt-Svc` or HTTPS records; `aioquic` is the lower-level library and ships an HTTP/3 client example."
+    - group: Discovery
+      items:
+        - code: |-
+            Alt-Svc: h3=":443"; ma=86400
+          what: "Response header: HTTP/3 on UDP 443 of the same host, remember for a day."
+        - code: |-
+            shop.example.  3600 IN HTTPS 1 . alpn="h3,h2" ipv4hint=192.0.2.10
+          what: "DNS HTTPS record (RFC 9460): lets clients start with QUIC on the first visit."
+        - lang: bash
+          code: |-
+            dig +short shop.example HTTPS
+          what: "Check the published record (needs a recent `dig`)."
+    - group: Debug & operate
+      items:
+        - lang: bash
+          code: |-
+            curl -sI https://shop.example/ | grep -i alt-svc       # is h3 advertised?
+            curl --http3 -sI https://shop.example/                 # try h3, fall back after a delay
+            curl --http3-only -s -o /dev/null -w '%{http_version}\n' https://shop.example/   # 3 or fail
+          what: "`--http3` (curl 7.66+) races an older version; `--http3-only` (7.88+) proves QUIC works end to end. Needs a curl built with HTTP/3."
+        - lang: bash
+          code: |-
+            QLOGDIR=/tmp/qlog curl --http3-only -s -o /dev/null https://shop.example/
+          what: "Write a qlog per connection, then open it in qvis to see loss, RTT and streams."
+        - lang: bash
+          code: |-
+            sudo ufw allow 443/udp
+            sudo ss -ulpn 'sport = :443'       # is something listening on UDP 443?
+          what: "The most common failure: UDP 443 closed on a firewall, security group or load balancer."
+        - lang: bash
+          code: |-
+            sysctl -w net.core.rmem_max=7500000
+            sysctl -w net.core.wmem_max=7500000
+          what: "Larger UDP socket buffers on Linux, as recommended by quic-go; persist them in `/etc/sysctl.d/`."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - "A lost packet stalls only the stream it belonged to, not every request on the connection."
+      - "One round trip to connect (TLS included) instead of two; zero for safe requests on resumption."
+      - "Connections survive network changes and NAT rebinding, thanks to connection IDs."
+      - "Always encrypted, including most transport metadata — no plaintext mode to misconfigure."
+      - "Lives in user space: congestion control and protocol fixes ship with the app, not the kernel."
+      - "Same HTTP semantics: applications, caches and APIs need no changes."
+      - "On by default in browsers and a toggle on every major CDN."
+  bad:
+    heading: Cons
+    items:
+      - "UDP 443 is blocked or throttled on some networks, so HTTP/2 fallback is mandatory forever."
+      - "More CPU per byte than TCP + TLS, which has decades of kernel and NIC offloads."
+      - "Load balancers must understand connection IDs; plain UDP four-tuple hashing breaks migration."
+      - "Encrypted headers end passive monitoring; debugging needs qlog and endpoint keys."
+      - "0-RTT reintroduces replay risk that must be handled per request."
+      - "Benefits are small on fast, low-loss networks — most of what a datacenter is."
+      - "Server ecosystem is younger: nginx's module is experimental, platform dependencies (MsQuic) vary."
+
+useCases:
+  - title: E-commerce on mobile networks
+    body: "A retailer whose traffic is mostly phones on 4G sees long tail latencies on product pages: each page loads dozens of images over one HTTP/2 connection, and any packet loss freezes all of them. Turning on HTTP/3 at the CDN — the origin keeps HTTP/1.1 — removes cross-stream stalls and a handshake round trip. The p95, not the median, is where the improvement shows."
+  - title: Video and audio streaming
+    body: "A streaming app fetches segments while users commute between Wi-Fi and cellular. Over TCP every network change killed the connection and caused a rebuffer; over QUIC, connection migration keeps the download going, and per-stream delivery means a loss in a subtitle request no longer delays the video segment."
+  - title: Global API with distant users
+    body: "A SaaS API serves customers in Asia from a European region, at 250 ms RTT. With TCP + TLS every new connection spent half a second before the first request. HTTP/3 halves setup, and 0-RTT on read-only `GET` endpoints removes it for returning clients — while writes are refused as early data."
+  - title: Real-time features in the browser
+    body: "A multiplayer whiteboard sends cursor positions dozens of times a second. Over WebSockets one lost packet delayed every later update. Moving cursor updates to WebTransport datagrams — late updates are simply dropped — and keeping document edits on reliable streams fixed both latency and correctness."
+
+when:
+  note: the worse and farther the network, the more QUIC is worth. in the datacenter, it is mostly cost.
+  good:
+    heading: Use it when…
+    items:
+      - "Users are on mobile or Wi-Fi networks with real packet loss."
+      - "Round-trip times are high (other continents, satellite, congested last mile)."
+      - "Pages or apps fetch many resources in parallel over one connection."
+      - "Clients change networks mid-session (phones, laptops, vehicles)."
+      - "You already terminate TLS at a CDN or reverse proxy that supports it — it is then a configuration switch."
+      - "You need browser messaging with loss tolerance (WebTransport)."
+  bad:
+    heading: Avoid it when…
+    items:
+      - "Traffic is east-west inside a datacenter with sub-millisecond RTT and near-zero loss. Keep **HTTP/2** (or gRPC) over TCP, which is cheaper on CPU."
+      - "Your network path blocks UDP and you cannot change it. Stay on **HTTP/2** and revisit later."
+      - "You depend on L4 devices that inspect TCP or hash UDP by four-tuple. Fix the load balancing first (see **L4 vs L7 load balancing**)."
+      - "Your app server's stack is immature for QUIC. Terminate HTTP/3 at a **CDN** or **Reverse proxy** and speak HTTP/1.1 or 2 behind it."
+      - "You want lower latency for repeat reads. **HTTP caching** saves the whole round trip, not just the handshake."
+
+gotchas:
+  note: if HTTP/3 'does nothing', check UDP 443 before you check anything else.
+  items:
+    - mistake: "Enabling HTTP/3 on the server but leaving UDP 443 closed."
+      why: "Firewalls, cloud security groups and load balancers usually only allow TCP 443. Clients race, fall back to HTTP/2, and nothing errors — the feature is just silently unused."
+      fix: "Open UDP 443 end to end, then verify with `curl --http3-only` from outside your network and watch the HTTP/3 share in access logs."
+    - mistake: "Putting a UDP load balancer that hashes the four-tuple in front of several QUIC servers."
+      why: "After a NAT rebinding or migration, packets hash to a different server that has no state for the connection, so the connection dies."
+      fix: "Use a balancer that routes on connection IDs (QUIC-LB style server IDs encoded in the CID), or terminate QUIC at a CDN or a single proxy tier and balance HTTP behind it."
+    - mistake: "Turning on 0-RTT for everything."
+      why: "Early data can be replayed by an attacker, so a `POST` that creates an order may run twice."
+      fix: "Accept early data only for safe methods; forward `Early-Data: 1` to the backend and answer `425 Too Early` for anything else."
+    - mistake: "Advertising HTTP/3 with `Alt-Svc` and a long `ma` before it works everywhere."
+      why: "Clients cache the advertisement and keep trying QUIC for the whole `ma` period, paying a fallback delay each time."
+      fix: "Start with a short `ma`, roll out region by region, and send `Alt-Svc: clear` if you need to back out."
+    - mistake: "Expecting HTTP/3 to speed up service-to-service calls in the same region."
+      why: "With sub-millisecond RTT and almost no loss there is nothing to save, and QUIC costs more CPU than kernel TCP with offloads."
+      fix: "Keep HTTP/2 or gRPC inside the datacenter; use HTTP/3 at the edge where users are."
+    - mistake: "Benchmarking only on a clean office network."
+      why: "Head-of-line blocking and handshake savings appear with loss and latency; on a fast LAN HTTP/3 can look slower."
+      fix: "Test with emulated loss and delay (`tc netem`, browser throttling) and compare p95/p99, ideally from real-user monitoring."
+    - mistake: "Relying on packet captures and TCP-based network monitoring."
+      why: "QUIC encrypts packet numbers, ACKs and stream data; middlebox dashboards show only UDP flows."
+      fix: "Collect qlog or endpoint metrics, export `SSLKEYLOGFILE` for Wireshark in test, and monitor HTTP/3 at the proxy."
+    - mistake: "Assuming the .NET or Linux host supports QUIC because the code compiles."
+      why: "Kestrel and `HttpClient` disable HTTP/3 silently if MsQuic is missing (Linux without `libmsquic`, Windows older than 11 / Server 2022)."
+      fix: "Install `libmsquic` in the container image, check `QuicListener.IsSupported` at startup, and log the negotiated protocol."
+
+alternatives:
+  columns:
+    - Protocol
+    - Best for
+    - Complexity
+    - "Cost / license"
+    - "Key difference vs HTTP/3"
+  rows:
+    - self: true
+      cells:
+        - "**HTTP/3 over QUIC**"
+        - "user-facing traffic over lossy or distant networks"
+        - "Medium (UDP, LB, observability)"
+        - "open standard; free implementations"
+        - "—"
+    - cells:
+        - "**HTTP/2 over TCP**"
+        - "the default everywhere; datacenter traffic"
+        - Low
+        - "open standard"
+        - "Multiplexed, but one lost segment stalls all streams; 2-RTT setup with TLS 1.3"
+    - cells:
+        - "**HTTP/1.1**"
+        - "simple clients, legacy backends behind a proxy"
+        - Lowest
+        - "open standard"
+        - "One request per connection at a time; ~6 connections per origin in browsers"
+    - cells:
+        - "**gRPC (HTTP/2)**"
+        - "typed service-to-service calls and streaming"
+        - Medium
+        - "open source"
+        - "A contract and RPC layer on HTTP/2; inherits TCP head-of-line blocking"
+    - cells:
+        - "**WebSockets**"
+        - "bidirectional browser messaging, broad support"
+        - Low–medium
+        - "open standard"
+        - "One ordered TCP stream per socket; no datagrams, no per-message loss tolerance"
+    - cells:
+        - "**WebTransport**"
+        - "browser real-time with streams and datagrams"
+        - "Medium–high"
+        - "open standard"
+        - "Built on HTTP/3 itself; newer, less server support"
+  notes:
+    - "**Pick HTTP/2** for internal traffic and as the permanent fallback; enable HTTP/3 alongside it, not instead."
+    - "**Pick HTTP/1.1** behind a reverse proxy or CDN for old backends — the edge can still speak HTTP/3 to users."
+    - "**Pick gRPC** between your own services, where networks are clean and typed contracts matter more than handshake round trips."
+    - "**Pick WebSockets** for browser messaging today when you need the widest client and server support."
+    - "**Pick WebTransport** when messages may be dropped when late, or you need many independent real-time streams."
+
+resources:
+  - url: https://www.rfc-editor.org/rfc/rfc9000.html
+    title: "RFC 9000 — QUIC: A UDP-Based Multiplexed and Secure Transport"
+    why: the transport itself; sections on streams, connection IDs, migration and address validation are very readable.
+  - url: https://www.rfc-editor.org/rfc/rfc9114.html
+    title: RFC 9114 — HTTP/3
+    why: "how HTTP maps onto QUIC streams, the control stream, `SETTINGS`, `GOAWAY` and push."
+  - url: https://http3-explained.haxx.se/
+    title: HTTP/3 explained (Daniel Stenberg)
+    why: a short free book by curl's author on why QUIC exists and how HTTP/3 works.
+  - url: https://learn.microsoft.com/en-us/aspnet/core/fundamentals/servers/kestrel/http3
+    title: Use HTTP/3 with the ASP.NET Core Kestrel web server
+    why: "Kestrel configuration, `QuicTransportOptions` defaults, MsQuic requirements and localhost testing."
+  - url: https://nginx.org/en/docs/quic.html
+    title: nginx — Support for QUIC and HTTP/3
+    why: "build options, TLS library requirements, `quic_retry`, `quic_gso` and troubleshooting."
+  - url: https://developer.chrome.com/blog/removing-push
+    title: Chrome — Removing HTTP/2 Server Push
+    why: why push failed, what it means for HTTP/3, and why 103 Early Hints replaced it.
