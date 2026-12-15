@@ -588,8 +588,8 @@ concepts:
       On a compacted topic (`cleanup.policy=compact`) the tombstone tells Kafka it may eventually remove every record for that key, so the topic stays a faithful "current state" of the table instead of growing forever.
 
       #### Consumer checklist
-      - Handle a `null` value before deserialising — it is not an error.
-      - Handle `op: "d"` as a delete (remove the document, evict the cache key).
+      - Handle a `null` value before deserialising: delete by the record key, even if the delete event was compacted away.
+      - Handle `op: "d"` as a delete too (remove the document, evict the cache key).
       - If you flatten with `ExtractNewRecordState`, check `delete.tombstone.handling.mode` so deletes reach you in a form you handle (a tombstone, or a rewritten record flagged `__deleted`).
 
       Deletes are also why log-based CDC beats timestamp polling: a deleted row is gone from the table, but not from the log.
@@ -725,6 +725,7 @@ commands:
         - lang: csharp
           code: |-
             public sealed record OrderRow(long Id, string Status, decimal Total);
+            public sealed record OrderKey(long Id);
             public sealed record Source(string Table, long? Lsn, long? TxId, string Snapshot);
             public sealed record ChangeEvent<T>(T? Before, T? After, string Op, Source Source);
 
@@ -747,16 +748,22 @@ commands:
             while (!ct.IsCancellationRequested)
             {
                 var cr = consumer.Consume(ct);
-                if (cr.Message.Value is { } value)                // null value = tombstone
+                if (cr.Message.Value is null)                     // tombstone
                 {
-                    var evt = JsonSerializer.Deserialize<ChangeEvent<OrderRow>>(value, json)!;
+                    var key = JsonSerializer.Deserialize<OrderKey>(cr.Message.Key, json)!;
+                    await index.DeleteAsync(key.Id, ct);
+                }
+                else
+                {
+                    var evt = JsonSerializer.Deserialize<ChangeEvent<OrderRow>>(cr.Message.Value, json)!;
                     switch (evt)
                     {
                         case { Op: "c" or "u" or "r", After: { } row }:
                             await index.UpsertAsync(row.Id, row, ct);
                             break;
-                        case { Op: "d", Before: { } old }:
-                            await index.DeleteAsync(old.Id, ct);
+                        case { Op: "d" }:
+                            var key = JsonSerializer.Deserialize<OrderKey>(cr.Message.Key, json)!;
+                            await index.DeleteAsync(key.Id, ct);
                             break;
                     }
                 }
@@ -782,12 +789,14 @@ commands:
                     continue
                 if msg.error():
                     raise KafkaException(msg.error())
-                if msg.value() is not None:                       # None = tombstone
+                if msg.value() is None:                           # tombstone
+                    index.delete(json.loads(msg.key())["id"])
+                else:
                     match json.loads(msg.value()):
                         case {"op": "c" | "u" | "r", "after": dict(row)}:
                             index.upsert(row["id"], row)
-                        case {"op": "d", "before": dict(old)}:
-                            index.delete(old["id"])
+                        case {"op": "d"}:
+                            index.delete(json.loads(msg.key())["id"])
                 consumer.commit(message=msg, asynchronous=False)
           what: "Python with confluent-kafka; structural pattern matching reads the envelope just as naturally."
     - group: Read the log yourself (no Debezium)
@@ -802,14 +811,16 @@ commands:
 
             await foreach (var msg in conn.StartReplication(slot, options, ct))
             {
+                // Handlers must durably apply each change and tolerate replay.
                 switch (msg)
                 {
                     case InsertMessage ins: await HandleInsertAsync(ins, ct); break;
                     case UpdateMessage upd: await HandleUpdateAsync(upd, ct); break;
                     case DeleteMessage del: await HandleDeleteAsync(del, ct); break;
+                    case CommitMessage commit:
+                        conn.SetReplicationStatus(commit.TransactionEndLsn);
+                        break;
                 }
-                // tell Postgres this WAL may be recycled, only after the effect is durable
-                conn.SetReplicationStatus(msg.WalEnd);
             }
           what: "C# with Npgsql's logical replication API, decoding `pgoutput` directly. Fine for one service syncing one table; you now own snapshots, offsets and slot monitoring."
         - lang: python
@@ -923,7 +934,7 @@ gotchas:
       fix: "Design consumers per key, use `provide.transaction.metadata` to reassemble transactions, or publish one outbox event per operation."
     - mistake: "Crashing on tombstones, or ignoring deletes."
       why: "After each delete Debezium emits a record with a null value; naive deserialisers throw, and consumers that only handle `after` keep deleted rows forever."
-      fix: "Skip null values explicitly, and handle `op: \"d\"` by deleting by key from `before`."
+      fix: "Delete by the record key for both null tombstones and `op: \"d\"` events; make the delete idempotent."
     - mistake: "Leaving `decimal.handling.mode` at its default."
       why: "`NUMERIC`/`DECIMAL` columns arrive as base64-encoded bytes with the scale in the schema, which JSON consumers cannot read as numbers."
       fix: "Set `decimal.handling.mode` to `string` (exact) or `double` (lossy), or use Avro with a logical-type-aware deserialiser."
