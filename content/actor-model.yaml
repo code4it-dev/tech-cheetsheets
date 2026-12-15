@@ -1,947 +1,963 @@
-title: Actor model
-slug: actor-model
-tagline: Don't share state and lock it. Give it an owner, and send the owner a message.
-asof: "Dec 2026 · Orleans 10.x, Akka.NET 1.5 (1.6 in beta), Akka (JVM), Erlang/OTP and Elixir, Ray, Dapr actors"
-description: "Actor model cheatsheet: actors, mailboxes and one-message-at-a-time state, tell vs ask, supervision and let-it-crash, virtual actors in Orleans, and the pitfalls of mailboxes, reentrancy and delivery guarantees."
-aliases:
-  - Actor model
-  - actor system
-  - virtual actor
-  - virtual actors
-  - Orleans
-  - Akka
-  - Akka.NET
-  - let it crash
-keywords:
-  - concurrency
-  - orleans
-  - akka
-  - erlang
-  - supervision
-  - distributed systems
-  - message passing
-  - stateful services
-category: "Architecture & design"
-related:
-  - azure-durable-functions
-  - backpressure
-  - event-store
-  - consistent-hashing
-  - dead-letter-queue
-  - idempotency
-
-overview:
-  - "Shared mutable state is where concurrent programs go wrong: two threads read a balance of 150, both withdraw 120, and the bank is out 90. Locks fix that one case and introduce deadlocks, contention and code nobody dares touch. Across machines, there is no lock to take at all."
-  - "The **actor model** (Hewitt, 1973) removes sharing instead of guarding it. An **actor** is a unit of computation with private state, an address, and a **mailbox**. The only way to affect it is to send it a message. It handles messages strictly one at a time, and in response it can change its own state, send messages, and create other actors. Because one actor's state is touched by one message at a time, no locks are needed inside it — the mailbox is the serialisation point."
-  - "Two further ideas turn this into a way to build systems. **Supervision**: actors form a tree, and a parent decides what happens when a child fails, so you write the happy path and \"let it crash\". **Location transparency**: an address works the same whether the actor is in this process or on another node, so the same code scales from one core to a cluster."
-  - "Erlang/OTP made it famous in telecom switches. Akka and Akka.NET brought it to the JVM and .NET, and Microsoft Orleans introduced **virtual actors** (grains) that always exist logically and are activated on demand — the model behind many game backends and IoT platforms. Ray and Dapr offer actors for Python and polyglot services."
-
-architecture:
-  svg: actor-model/architecture.svg
-  alt: An actor with address, mailbox, behaviour and private state; next to it a supervision tree of parents and children
-  caption: "Inside, an actor is a queue in front of a single-threaded object. Outside, actors form a tree where every failure goes to a parent."
-
-howItWorks:
-  - md: "The first animation is the core guarantee: concurrent callers, one mailbox, one message at a time. The second is what makes actor systems resilient: a failure is reported to a parent, which restarts only what broke."
-  - note: the mailbox is the lock. you just never have to write it.
-  - anim:
-      id: anim-mailbox
-      title: 1 · Three callers, one balance, no locks
-      svg: actor-model/anim-mailbox.svg
-      alt: Three services send messages to an account actor; they queue in its mailbox and are processed one by one
-      steps:
-        - say: "Checkout, refunds and a dashboard all act on `account:42` at the same instant. With shared memory and threads, this is a race on `balance`."
-          show: [ mb-m1, mb-m2, mb-m3 ]
-          hl: [ mb-s1, mb-s2, mb-s3 ]
-        - say: "Sending only enqueues. `Deposit(50)` is a **tell** — fire and forget. The two messages ending in `?` are **asks**: the sender gets a future to await. Nobody blocks the actor, and nobody touches its state."
-          move:
-            mb-m1: [ 175, 34 ]
-            mb-m2: [ 175, -10 ]
-            mb-m3: [ 175, -54 ]
-          unhl: [ mb-s1, mb-s2, mb-s3 ]
-          hl: [ mb-box ]
-          text:
-            mb-q: 3 messages, arrival order
-        - say: "The actor takes the first message. It is the only code that runs against `balance` right now, so a plain `+=` is safe."
-          move: { mb-m1: [ 430, 104 ] }
-          unhl: [ mb-box ]
-          hl: [ mb-act ]
-          text:
-            mb-cur: "handling Deposit(50)"
-            mb-state: balance = 150
-            mb-q: 2 waiting
-        - say: "Next, `Withdraw(120)`. The check `150 ≥ 120` and the update happen in the same turn, and no other message can run between them — the check-then-act race simply cannot happen."
-          hide: [ mb-m1 ]
-          move: { mb-m2: [ 430, 24 ] }
-          text:
-            mb-cur: "handling Withdraw(120)"
-            mb-state: balance = 30
-            mb-q: 1 waiting
-        - say: "The ask completes: refunds' future resolves to `true`. The reply is just another message sent back to the caller."
-          hide: [ mb-m2 ]
-          show: [ mb-r2 ]
-          text:
-            mb-cur: replied to refunds
-        - say: "`GetBalance` reads 30. A read is a message too, so it sees a consistent value — never a half-applied withdrawal."
-          move: { mb-m3: [ 430, -56 ] }
-          show: [ mb-r3 ]
-          text:
-            mb-cur: "handling GetBalance"
-            mb-q: empty
-        - say: "Checkout now sends another `Withdraw(120)` — exactly the double-spend that threads get wrong."
-          hide: [ mb-m3 ]
-          show: [ mb-m4 ]
-          hl: [ mb-s1 ]
-          text:
-            mb-cur: idle
-            mb-q: 1 waiting
-        - say: "It is evaluated against the real, current balance of 30 and rejected. No lock, no transaction, no retry loop — the owner of the state is the only one who decides."
-          move: { mb-m4: [ 255, 70 ] }
-          unhl: [ mb-s1 ]
-          show: [ mb-r4 ]
-          text:
-            mb-cur: "Withdraw(120) rejected"
-            mb-q: empty
-            mb-note: "throughput limit: one message at a time"
-            mb-v: "serialised per actor, parallel across actors — 10,000 accounts run on all your cores"
-          fill:
-            mb-verd: "#e3eedc"
-            mb-v: "#2f6b3f"
-  - note: don't catch everything. crash, and let someone with perspective decide.
-  - anim:
-      id: anim-supervise
-      title: 2 · Let it crash — supervision and restart
-      svg: actor-model/anim-supervise.svg
-      alt: A child actor crashes on a malformed message, its supervisor restarts it, it recovers from its journal and the bad message is logged
-      steps:
-        - say: "`orders-supervisor` created three child actors, one per order. Each owns its own state and its own mailbox, so they fail independently."
-          hl: [ sv-sup ]
-        - say: "A malformed `AddItem(sku=null)` reaches `order:42`. The code was written for the happy path — no defensive try/catch around every line."
-          show: [ sv-msg ]
-          unhl: [ sv-sup ]
-          hl: [ sv-c2 ]
-        - say: "The handler throws. The actor is suspended, its mailbox paused, and the failure is sent to its parent as a message. Its in-memory state may now be inconsistent, and nobody else ever saw it."
-          show: [ sv-fail ]
-          text:
-            sv-c2s: "crashed: NullReferenceException"
-            sv-c2t: "state: ???"
-          fill:
-            sv-c2: "#f9e3df"
-            sv-c2s: "#c53b3b"
-        - say: "The supervisor applies its strategy. One-for-one: only the failed child is affected. `order:17` and `order:99` keep processing as if nothing happened."
-          unhl: [ sv-c2 ]
-          hl: [ sv-sup ]
-          text:
-            sv-supt: "decision: Restart order:42"
-        - say: "Restart means a fresh instance with fresh state. Throwing away the possibly corrupt state is the point — it is the actor equivalent of turning it off and on again, scoped to one order."
-          hide: [ sv-fail ]
-          unhl: [ sv-sup ]
-          hl: [ sv-c2 ]
-          text:
-            sv-c2t: "state: (empty)"
-            sv-c2s: restarting…
-          fill:
-            sv-c2: "#fbfcf8"
-            sv-c2s: "#5f6f66"
-        - say: "A persistent actor rebuilds its state by replaying its journal. Five events later, `order:42` holds its 3 items again, exactly as before the crash."
-          hl: [ sv-j ]
-          text:
-            sv-c2t: "state: 3 items"
-            sv-c2s: recovered from 5 events
-        - say: "The message that caused the crash is not retried — that would just crash it again. It is logged to dead letters for a human, and the mailbox resumes with the next message."
-          hide: [ sv-msg ]
-          show: [ sv-dl ]
-          unhl: [ sv-j, sv-c2 ]
-          text:
-            sv-c2s: running
-            sv-supt: watching 3 children
-          fill:
-            sv-c2: "#e3eedc"
-            sv-c2s: "#2f6b3f"
-        - say: "If restarts keep failing — more than 3 in a minute here — the problem is not this child. The supervisor stops it and escalates to its own parent, which may restart a whole subtree or the node."
-          hl: [ sv-sup ]
-          text:
-            sv-supt: "> 3 restarts / min → escalate"
-            sv-v: "transient faults heal by restart; persistent ones climb the tree until someone can handle them"
-          fill:
-            sv-verd: "#e3eedc"
-            sv-v: "#2f6b3f"
-
-concepts:
-  - term: Actor
-    short: A unit of computation with private state, an address and a mailbox. It reacts to one message at a time.
-    see: [ Message, Mailbox, Turn-based concurrency ]
-    detail: |
-      In response to a message, an actor may do exactly three kinds of things (Hewitt's definition):
-
-      1. **Send** a finite number of messages to actors it knows the address of.
-      2. **Create** a finite number of new actors.
-      3. **Designate the behaviour** for the next message — change its state, or switch handler entirely ("become").
-
-      There is no fourth thing: no reading another actor's fields, no shared variables. That restriction is what lets the runtime run millions of actors on a few threads and move them across machines.
-
-      Actors are cheap. An Akka or Akka.NET actor costs a few hundred bytes plus its state; an Erlang process starts at roughly 2–3 KB. One per entity — per account, per device, per chat room, per game session — is normal and intended.
-
-      #### Common sizes
-      | Runtime | Typical count per node |
-      | --- | --- |
-      | Erlang/OTP | millions of processes |
-      | Akka / Akka.NET | millions of actors |
-      | Orleans | hundreds of thousands of active grains |
-
-      #### How it relates
-      - Its isolation comes from the **Mailbox** and **Turn-based concurrency**; its reliability from **Supervision**.
-
-  - term: Message
-    short: An immutable value sent to an actor's address. The only way actors interact.
-    see: [ Actor, Tell, Ask, Message ordering ]
-    detail: |
-      Messages are data, not method calls: `Deposit(50)`, `Withdraw(120, replyTo)`, `DeviceReading(t=21.4)`. Model them as immutable records, because the sender and receiver may run on different threads — a mutable list passed in a message is shared state smuggled back in.
-
-      Across nodes, messages are serialised. That makes their shape a contract: version them as carefully as an API, and keep them small.
-
-      ```csharp
-      public sealed record Deposit(decimal Amount);
-      public sealed record Withdraw(decimal Amount, IActorRef ReplyTo);
-      ```
-
-      #### How it relates
-      - Sent with **Tell** or **Ask**; queued in the **Mailbox**; ordering per sender is covered under **Message ordering**.
-
-  - term: Mailbox
-    short: The queue in front of each actor. Senders enqueue; the actor dequeues one message at a time.
-    see: [ Turn-based concurrency, Bounded mailbox, Dead letters ]
-    detail: |
-      The mailbox decouples senders from the receiver: sending is a cheap enqueue, and the actor drains the queue at its own speed. The runtime schedules an actor onto a thread only when its mailbox has work, so idle actors cost no CPU.
-
-      #### Common variants
-      | Mailbox | Use |
-      | --- | --- |
-      | unbounded FIFO | the default in Akka / Akka.NET and Erlang |
-      | bounded | backpressure, protect memory |
-      | priority | control messages before work (`Stop` first) |
-      | stash | defer messages the current behaviour cannot handle yet |
-
-      A mailbox that grows without stopping means the actor is slower than its senders. That is a capacity problem the queue hides until memory runs out — watch mailbox depth as a metric.
-
-      #### How it relates
-      - Its single consumer creates **Turn-based concurrency**; its limits are discussed under **Bounded mailbox**.
-
-  - term: Turn-based concurrency
-    short: An actor processes one message completely before starting the next, so its state needs no locks.
-    see: [ Mailbox, Reentrancy, Actor ]
-    detail: |
-      Inside a turn, code is effectively single-threaded: check-then-act, read-modify-write and multi-field invariants are all safe. Across actors everything runs in parallel, so throughput scales with the number of actors, not with locks.
-
-      The flip side: one actor is one sequential bottleneck. If one actor gets 50% of the traffic (a global counter, a single "manager"), it caps the whole system at one core's speed — split it, or shard by key.
-
-      #### Common values
-      | Handler time | One actor's max throughput |
-      | --- | --- |
-      | 10 µs | ~100,000 msg/s |
-      | 1 ms | ~1,000 msg/s |
-      | 50 ms (DB call) | ~20 msg/s |
-
-      With `async` handlers the guarantee depends on the runtime: Orleans keeps a grain's turn exclusive across `await` by default; Akka.NET `ReceiveAsync` suspends the mailbox until the task completes.
-
-      #### How it relates
-      - Relaxed deliberately by **Reentrancy**.
-
-  - term: Tell
-    short: Fire-and-forget send. The sender continues immediately and expects no reply.
-    see: [ Ask, Message, Message ordering ]
-    detail: |
-      Tell is the native operation of the model and the one to prefer: it never blocks, never times out, and creates no hidden state in the sender. If a reply is needed, the receiver sends a separate message back to an address included in the request.
-
-      ```csharp
-      account.Tell(new Deposit(50m));                 // Akka.NET
-      ```
-
-      ```python
-      account_ref.tell({"op": "deposit", "amount": 50})   # Pykka
-      ```
-
-      Tell is at-most-once by default in Akka and Orleans: if the receiver's node dies with the message in its mailbox, it is gone. Reliability on top is your job — acknowledgements, retries, and **Persistent actor** journals.
-
-      #### How it relates
-      - The building block under **Ask**; see also Idempotency once you add retries.
-
-  - term: Ask
-    short: Send and get a future for the reply, with a timeout. Convenient at the edges, a trap inside actor chains.
-    see: [ Tell, Reentrancy, Turn-based concurrency ]
-    detail: |
-      Ask creates a temporary reply address and returns a `Task` / future that completes when a reply arrives or the timeout expires. It is the natural bridge from HTTP controllers into the actor world.
-
-      ```csharp
-      bool ok = await account.Ask<bool>(new Withdraw(120m), TimeSpan.FromSeconds(2));
-      ```
-
-      Inside actors, use it sparingly:
-
-      - An actor awaiting an ask is not processing its mailbox; long chains of asks turn a concurrent system back into synchronous RPC with extra steps.
-      - **A asks B, B asks A** with non-reentrant actors is a deadlock until the timeouts fire.
-      - A timeout does not mean the work did not happen — only that the reply was late.
-
-      #### Common values
-      | Context | Timeout |
-      | --- | --- |
-      | in-process | 1–5 s |
-      | cross-node | 5–30 s (Orleans default response timeout: 30 s) |
-
-  - term: Actor reference
-    short: The address you send to. It hides where the actor runs and whether it has restarted.
-    see: [ Location transparency, Virtual actor, Supervision ]
-    detail: |
-      You never hold an actor object, only a reference: `IActorRef` in Akka.NET, a PID in Erlang, a grain reference in Orleans. The reference stays valid across restarts — a supervisor can replace the instance behind it and senders never notice.
-
-      Paths make addresses readable and hierarchical: `akka://shop/user/orders/order-42`. Orleans goes further: the reference **is** the identity (`IAccountGrain` + key `"42"`), so any node can construct it without lookup.
-
-      #### How it relates
-      - The mechanism behind **Location transparency**; for grains, see **Virtual actor**.
-
-  - term: Supervision
-    short: Every actor has a parent that decides what happens when it fails — resume, restart, stop or escalate.
-    see: [ Let it crash, Actor reference, Persistent actor ]
-    detail: |
-      Failure handling is moved out of business code into the structure of the system. A parent supervises its children with a strategy and a restart budget.
-
-      #### Directives
-      | Directive | Effect |
-      | --- | --- |
-      | Resume | keep state, continue with next message |
-      | Restart | new instance, fresh state, same address |
-      | Stop | terminate the child permanently |
-      | Escalate | fail the parent, let its parent decide |
-
-      #### Strategies
-      | Strategy | Restarts |
-      | --- | --- |
-      | one-for-one | only the failed child |
-      | all-for-one / one_for_all | all siblings (they share an invariant) |
-      | rest_for_one (Erlang) | the child and those started after it |
-
-      Restart budgets prevent loops: Erlang's default is 1 restart in 5 seconds before the supervisor itself gives up; Akka.NET's `OneForOneStrategy` takes `maxNrOfRetries` and `withinTimeRange`. Add exponential backoff for children that depend on external resources.
-
-      #### How it relates
-      - The structural half of **Let it crash**. Restart only restores state if the actor is a **Persistent actor**.
-
-  - term: Let it crash
-    short: Write the happy path and let unexpected errors kill the actor, instead of defensive code everywhere. The supervisor restores a known-good state.
-    see: [ Supervision, Persistent actor, Dead letters ]
-    detail: |
-      The Erlang philosophy: an error you did not anticipate cannot be handled correctly by the code that hit it, because that code's state is already suspect. Crashing discards the suspect state; restarting from a known-good one is a general recovery for every unknown fault.
-
-      It is **not** "ignore errors":
-
-      - Expected errors are still handled in code — an insufficient balance is a reply, not a crash.
-      - Crashes must be logged and counted; a supervisor that restarts silently hides a bug forever.
-      - The state you restart from must be correct — rebuilt from storage, not from the crashed instance.
-
-      #### How it relates
-      - Needs **Supervision** to be safe and a **Persistent actor** journal to be lossless. The message that caused the crash goes to **Dead letters**, not back into the mailbox.
-
-  - term: Location transparency
-    short: Sending to a local or remote actor looks the same, so actors can be spread across a cluster without changing code.
-    see: [ Actor reference, Cluster sharding, Virtual actor ]
-    detail: |
-      Because actors only communicate by asynchronous messages, the runtime is free to put the receiver anywhere: same thread, another core, another machine. Your code already assumes nothing about latency or shared memory.
-
-      Transparent does not mean free. A remote send adds serialisation and a network hop, can be lost with a node, and turns a microsecond into a millisecond. Keep chatty actor pairs close (or merge them), and design messages to be coarse.
-
-      #### Common values
-      | Hop | Typical latency |
-      | --- | --- |
-      | same node | ~1 µs |
-      | same data centre | 0.3–1 ms |
-      | cross-region | 30–150 ms |
-
-      #### How it relates
-      - Enables **Cluster sharding** and **Virtual actor** placement. See also CAP & PACELC for what a partition does to an actor cluster.
-
-  - term: Virtual actor
-    short: "Orleans' model: an actor (grain) always exists logically, is activated on first call and collected when idle. You never create or destroy it."
-    see: [ Activation and passivation, Actor reference, Cluster sharding ]
-    anim:
-      key: virtual
-      title: A grain call, from cold to collected and back
-      svg: actor-model/virtual.svg
-      alt: A virtual actor activated on demand on silo-2, collected when idle and later reactivated on silo-1
-      steps:
-        - say: "`GetGrain<IAccountGrain>(\"42\")` returns instantly. It allocates nothing on the cluster: a grain reference is just a typed id."
-          show: [ va-msg ]
-          hl: [ va-cl ]
-        - say: "On the first call the runtime asks the grain directory where `account:42` lives. Nowhere — it is not active."
-          unhl: [ va-cl ]
-          hl: [ va-dir ]
-          text:
-            va-dirt: "account:42 → not active"
-        - say: "Placement picks a silo (here silo-2) and registers the activation. Concurrent first calls agree on one place: at most one activation per grain."
-          hl: [ va-s2 ]
-          text:
-            va-dirt: "account:42 → silo-2"
-            va-s2t: activating…
-        - say: "`OnActivateAsync` runs and the persistent state is read from grain storage."
-          unhl: [ va-dir ]
-          hl: [ va-db ]
-          text:
-            va-s2t: account:42 active
-            va-s2t2: balance = 100
-        - say: "Now the call executes. The grain writes its new state back with `WriteStateAsync`."
-          move: { va-msg: [ 215, 84 ] }
-          text:
-            va-s2t2: balance = 150
-            va-dbt: "{ balance: 150 }"
-        - say: "No calls for the collection age (15 minutes by default). The grain is deactivated and its memory freed; its state is safe in storage."
-          hide: [ va-msg ]
-          unhl: [ va-db, va-s2 ]
-          text:
-            va-s2t: collected (idle)
-            va-s2t2: "\u00a0"
-            va-dirt: "account:42 → not active"
-        - say: "Later a call arrives and the grain is activated on silo-1 instead. The caller wrote the same line of code and never knew."
-          show: [ va-msg2 ]
-          hl: [ va-s1 ]
-          text:
-            va-dirt: "account:42 → silo-1"
-            va-s1t: account:42 active
-            va-s1t2: balance = 150
-            va-v: "no create, no stop, no supervisor tree: the runtime owns the lifecycle"
-    detail: |
-      Classic actors must be created, tracked and stopped, and someone must know where they are. Virtual actors drop all of that: every grain id names an actor that always "exists", and the runtime materialises it wherever and whenever it is called.
-
-      ::anim virtual::
-
-      What you give up is control: no supervision trees, no explicit placement by default, and the runtime decides when to deactivate. What you get is a programming model close to ordinary objects with async methods, which is why Orleans grains feel like plain C# interfaces.
-
-      #### Common values (Orleans)
-      | Setting | Default |
-      | --- | --- |
-      | `CollectionAge` (idle before collection) | 15 minutes |
-      | `CollectionQuantum` (scan interval) | 1 minute |
-      | reentrancy | off — one turn at a time |
-
-      Dapr actors and Proto.Actor's virtual actors follow the same idea.
-
-  - term: Activation and passivation
-    short: Loading an actor into memory when it is needed and unloading it when idle, so millions of logical actors fit in a cluster.
-    see: [ Virtual actor, Persistent actor, Cluster sharding ]
-    detail: |
-      Most entities are cold most of the time: a user is active for minutes a day, a device reports once a minute. Keeping every actor resident wastes memory; activating on demand and passivating when idle keeps only the hot set in RAM.
-
-      The cost is cold-start latency: the first message after passivation pays for loading state. For actors that must answer fast, extend their lifetime (`[CollectionAgeLimit]` in Orleans, a longer passivation timeout in Akka Cluster Sharding) or keep them warm with periodic calls.
-
-      #### Common values
-      | Runtime | Default idle timeout |
-      | --- | --- |
-      | Orleans | 15 min |
-      | Akka Cluster Sharding | 2 min (`passivate-idle-entity-after`) |
-      | Dapr actors | 60 min (`actorIdleTimeout`) |
-
-      #### How it relates
-      - Safe only if the actor is a **Persistent actor** or its state is cheap to rebuild.
-
-  - term: Persistent actor
-    short: An actor that saves its state — as snapshots or an event journal — so restarts, passivation and node moves lose nothing.
-    see: [ Let it crash, Activation and passivation, Supervision ]
-    detail: |
-      An in-memory actor's state dies with it. Persistence makes the actor's identity outlive any single incarnation.
-
-      #### Two styles
-      | Style | How | Seen in |
-      | --- | --- | --- |
-      | state-based | write whole state after changes | Orleans `IPersistentState<T>` |
-      | event-sourced | append events, replay on start, snapshot occasionally | Akka.Persistence, Orleans `JournaledGrain` |
-
-      Event-sourced actors are an Event store with one stream per actor, and the actor's single-writer guarantee removes most concurrency conflicts on the stream.
-
-      Persist **before** acting on the outside world or replying, or a crash after the reply loses a change the caller believes happened.
-
-      #### How it relates
-      - What makes **Let it crash** lossless and **Activation and passivation** invisible to callers.
-
-  - term: Reentrancy
-    short: Letting an actor start another message while an earlier one is awaiting. Removes ask deadlocks, reintroduces interleaving.
-    see: [ Turn-based concurrency, Ask ]
-    detail: |
-      With a non-reentrant actor, `await`ing a call to another actor blocks its mailbox until the reply comes. If that other actor calls back, both wait for each other — a deadlock that ends only with timeouts.
-
-      Making the actor reentrant lets other messages run during the `await`. The deadlock disappears, but the guarantee "my state does not change during my handler" is gone: after an `await`, re-check anything you read before it.
-
-      ```csharp
-      [Reentrant]                    // Orleans: whole grain
-      public sealed class ChatRoomGrain : Grain, IChatRoomGrain { /* ... */ }
-
-      [AlwaysInterleave]             // Orleans: one safe read-only method
-      Task<int> GetMemberCount();
-      ```
-
-      #### Rule of thumb
-      - Prefer **tell** and replies over cyclic asks.
-      - Mark only side-effect-free methods (`GetBalance`) as interleaving.
-
-  - term: Bounded mailbox
-    short: A mailbox with a capacity limit, so a slow actor pushes back on senders instead of exhausting memory.
-    see: [ Mailbox, Dead letters ]
-    detail: |
-      Unbounded mailboxes are the default because they never block a sender. They also turn a slow consumer into an out-of-memory crash, minutes later, far from the cause.
-
-      A bounded mailbox chooses a policy when full: block the sender (dangerous inside other actors), drop the message to **Dead letters**, or fail the send. In Akka Streams and Akka.NET Streams, demand-based Backpressure replaces mailbox limits for data pipelines.
-
-      ```csharp
-      // a hand-rolled actor with System.Threading.Channels
-      var mailbox = Channel.CreateBounded<IAccountMsg>(new BoundedChannelOptions(1_000)
-      {
-          SingleReader = true,
-          FullMode = BoundedChannelFullMode.Wait   // or DropWrite to shed load
-      });
-      ```
-
-      #### Common values
-      | Workload | Capacity |
-      | --- | --- |
-      | interactive commands | 100–1,000 |
-      | telemetry ingestion | 1,000–10,000, drop oldest |
-
-  - term: Dead letters
-    short: Where messages go when they cannot be delivered — the actor is stopped, the mailbox is full, or a crash consumed them.
-    see: [ Mailbox, Let it crash, Bounded mailbox ]
-    detail: |
-      Akka and Akka.NET publish undeliverable messages to a `DeadLetters` actor and log them; you can subscribe to the event stream to count or store them. Some dead letters are normal (a reply to an actor that already stopped); a sudden spike usually means an actor is crash-looping or a mailbox is full.
-
-      Dead letters are not durable and not retried. If a message matters, its sender needs acknowledgements and retries, or it must come from a durable source — a journal, a queue, an outbox table.
-
-      #### How it relates
-      - The actor-local cousin of a Dead-letter queue, without its durability.
-
-  - term: Cluster sharding
-    short: Distributing entity actors across nodes by id, so each id has exactly one live actor in the cluster and moves on rebalance.
-    see: [ Location transparency, Virtual actor, Activation and passivation ]
-    detail: |
-      Akka Cluster Sharding hashes an entity id to a shard, and a coordinator assigns shards to nodes. Messages go through a local shard region that routes them to the right node; when nodes join or leave, shards are handed off and their entities restart elsewhere.
-
-      The single-writer guarantee is what makes this valuable: `order-42` lives in one place, so its state needs no distributed locks. During a network partition, a split-brain resolver must stop one side, or two copies of `order-42` may both accept writes.
-
-      #### Common values
-      | Setting | Rule of thumb |
-      | --- | --- |
-      | number of shards | ~10× the maximum node count |
-      | entities per shard | thousands, passivated when idle |
-
-      #### How it relates
-      - The explicit, configured version of what **Virtual actor** placement does automatically. Similar to Consistent hashing for assigning keys to nodes.
-
-  - term: Message ordering
-    short: Messages from one sender to one receiver arrive in send order. Nothing is promised across different senders.
-    see: [ Tell, Message, Mailbox ]
-    detail: |
-      Akka, Akka.NET and Erlang guarantee per sender–receiver pair ordering: if A sends `m1` then `m2` to B, B never sees `m2` before `m1` (it may see neither, if they are lost). If A and C both send to B, their messages interleave arbitrarily.
-
-      Consequences:
-
-      - Don't assume a request sent through an intermediary arrives after one sent directly.
-      - Causal chains (A → B → C plus A → C) can arrive at C "out of order".
-      - Orleans does not guarantee ordering by default either; add sequence numbers when order matters.
-
-      #### How it relates
-      - With **Tell** semantics at-most-once, the full guarantee is "in order, possibly with gaps" — add sequence numbers and acknowledgements when you need more.
-
-commands:
-  heading: Essential code patterns
-  tocLabel: Code patterns
-  note: write one by hand once. then use a runtime, and never write one by hand again.
-  groups:
-    - group: The idea, hand-rolled
-      items:
-        - lang: csharp
-          code: |-
-            public interface IAccountMsg { }
-            public sealed record Deposit(decimal Amount) : IAccountMsg;
-            public sealed record Withdraw(decimal Amount, TaskCompletionSource<bool> Reply) : IAccountMsg;
-
-            public sealed class AccountActor
-            {
-                private readonly Channel<IAccountMsg> _mailbox = Channel.CreateBounded<IAccountMsg>(
-                    new BoundedChannelOptions(1_000) { SingleReader = true });
-                private decimal _balance;                      // only RunAsync touches this
-
-                public AccountActor() => _ = Task.Run(RunAsync);
-
-                public ValueTask Tell(IAccountMsg msg) => _mailbox.Writer.WriteAsync(msg);
-
-                public async Task<bool> WithdrawAsync(decimal amount)   // ask = tell + reply + timeout
-                {
-                    var reply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    await Tell(new Withdraw(amount, reply));
-                    return await reply.Task.WaitAsync(TimeSpan.FromSeconds(2));
-                }
-
-                private async Task RunAsync()
-                {
-                    await foreach (var msg in _mailbox.Reader.ReadAllAsync())
-                    {
-                        switch (msg)                           // one message at a time
-                        {
-                            case Deposit(var amount):
-                                _balance += amount;
-                                break;
-                            case Withdraw(var amount, var reply):
-                                var ok = _balance >= amount;
-                                if (ok) _balance -= amount;
-                                reply.SetResult(ok);
-                                break;
-                        }
-                    }
-                }
-            }
-          what: "C#: a mailbox is a single-reader `Channel`, the actor is the loop draining it. No lock, because only the loop sees `_balance`."
-        - lang: python
-          code: |-
-            @dataclass
-            class Deposit:
-                amount: Decimal
-
-            @dataclass
-            class Withdraw:
-                amount: Decimal
-                reply: asyncio.Future[bool]
-
-            class AccountActor:
-                def __init__(self) -> None:
-                    self._mailbox: asyncio.Queue[Deposit | Withdraw] = asyncio.Queue(maxsize=1000)
-                    self._balance = Decimal(0)
-                    self._task = asyncio.create_task(self._run())
-
-                async def tell(self, msg: Deposit | Withdraw) -> None:
-                    await self._mailbox.put(msg)
-
-                async def withdraw(self, amount: Decimal, timeout: float = 2.0) -> bool:
-                    reply = asyncio.get_running_loop().create_future()
-                    await self.tell(Withdraw(amount, reply))
+title: Actor model
+slug: actor-model
+tagline: Don't share state and lock it. Give it an owner, and send the owner a message.
+asof: "Dec 2026 · Orleans 10.x, Akka.NET 1.5 (1.6 in beta), Akka (JVM), Erlang/OTP and Elixir, Ray, Dapr actors"
+description: "Actor model cheatsheet: actors, mailboxes and one-message-at-a-time state, tell vs ask, supervision and let-it-crash, virtual actors in Orleans, and the pitfalls of mailboxes, reentrancy and delivery guarantees."
+aliases:
+  - Actor model
+  - actor system
+  - virtual actor
+  - virtual actors
+  - Orleans
+  - Akka
+  - Akka.NET
+  - let it crash
+keywords:
+  - concurrency
+  - orleans
+  - akka
+  - erlang
+  - supervision
+  - distributed systems
+  - message passing
+  - stateful services
+category: "Architecture & design"
+related:
+  - azure-durable-functions
+  - backpressure
+  - event-store
+  - consistent-hashing
+  - dead-letter-queue
+  - idempotency
+
+overview:
+  - "Shared mutable state is where concurrent programs go wrong: two threads read a balance of 150, both withdraw 120, and the bank is out 90. Locks fix that one case and introduce deadlocks, contention and code nobody dares touch. Across machines, there is no lock to take at all."
+  - "The **actor model** (Hewitt, 1973) removes sharing instead of guarding it. An **actor** is a unit of computation with private state, an address, and a **mailbox**. The only way to affect it is to send it a message. It handles messages strictly one at a time, and in response it can change its own state, send messages, and create other actors. Because one actor's state is touched by one message at a time, no locks are needed inside it — the mailbox is the serialisation point."
+  - "Two further ideas turn this into a way to build systems. **Supervision**: actors form a tree, and a parent decides what happens when a child fails, so you write the happy path and \"let it crash\". **Location transparency**: an address works the same whether the actor is in this process or on another node, so the same code scales from one core to a cluster."
+  - "Erlang/OTP made it famous in telecom switches. Akka and Akka.NET brought it to the JVM and .NET, and Microsoft Orleans introduced **virtual actors** (grains) that always exist logically and are activated on demand — the model behind many game backends and IoT platforms. Ray and Dapr offer actors for Python and polyglot services."
+
+architecture:
+  svg: actor-model/architecture.svg
+  alt: An actor with address, mailbox, behaviour and private state; next to it a supervision tree of parents and children
+  caption: "Inside, an actor is a queue in front of a single-threaded object. Outside, actors form a tree where every failure goes to a parent."
+
+howItWorks:
+  - md: "The first animation is the core guarantee: concurrent callers, one mailbox, one message at a time. The second is what makes actor systems resilient: a failure is reported to a parent, which restarts only what broke."
+  - note: the mailbox is the lock. you just never have to write it.
+  - anim:
+      id: anim-mailbox
+      title: 1 · Three callers, one balance, no locks
+      svg: actor-model/anim-mailbox.svg
+      alt: Three services send messages to an account actor; they queue in its mailbox and are processed one by one
+      steps:
+        - say: "Checkout, refunds and a dashboard all act on `account:42` at the same instant. With shared memory and threads, this is a race on `balance`."
+          show: [ mb-m1, mb-m2, mb-m3 ]
+          hl: [ mb-s1, mb-s2, mb-s3 ]
+        - say: "Sending only enqueues. `Deposit(50)` is a **tell** — fire and forget. The two messages ending in `?` are **asks**: the sender gets a future to await. Nobody blocks the actor, and nobody touches its state."
+          move:
+            mb-m1: [ 175, 34 ]
+            mb-m2: [ 175, -10 ]
+            mb-m3: [ 175, -54 ]
+          unhl: [ mb-s1, mb-s2, mb-s3 ]
+          hl: [ mb-box ]
+          text:
+            mb-q: 3 messages, arrival order
+        - say: "The actor takes the first message. It is the only code that runs against `balance` right now, so a plain `+=` is safe."
+          move: { mb-m1: [ 430, 104 ] }
+          unhl: [ mb-box ]
+          hl: [ mb-act ]
+          text:
+            mb-cur: "handling Deposit(50)"
+            mb-state: balance = 150
+            mb-q: 2 waiting
+        - say: "Next, `Withdraw(120)`. The check `150 ≥ 120` and the update happen in the same turn, and no other message can run between them — the check-then-act race simply cannot happen."
+          hide: [ mb-m1 ]
+          move: { mb-m2: [ 430, 24 ] }
+          text:
+            mb-cur: "handling Withdraw(120)"
+            mb-state: balance = 30
+            mb-q: 1 waiting
+        - say: "The ask completes: refunds' future resolves to `true`. The reply is just another message sent back to the caller."
+          hide: [ mb-m2 ]
+          show: [ mb-r2 ]
+          text:
+            mb-cur: replied to refunds
+        - say: "`GetBalance` reads 30. A read is a message too, so it sees a consistent value — never a half-applied withdrawal."
+          move: { mb-m3: [ 430, -56 ] }
+          show: [ mb-r3 ]
+          text:
+            mb-cur: "handling GetBalance"
+            mb-q: empty
+        - say: "Checkout now sends another `Withdraw(120)` — exactly the double-spend that threads get wrong."
+          hide: [ mb-m3 ]
+          show: [ mb-m4 ]
+          hl: [ mb-s1 ]
+          text:
+            mb-cur: idle
+            mb-q: 1 waiting
+        - say: "It is evaluated against the real, current balance of 30 and rejected. No lock, no transaction, no retry loop — the owner of the state is the only one who decides."
+          move: { mb-m4: [ 255, 70 ] }
+          unhl: [ mb-s1 ]
+          show: [ mb-r4 ]
+          text:
+            mb-cur: "Withdraw(120) rejected"
+            mb-q: empty
+            mb-note: "throughput limit: one message at a time"
+            mb-v: "serialised per actor, parallel across actors — 10,000 accounts run on all your cores"
+          fill:
+            mb-verd: "#e3eedc"
+            mb-v: "#2f6b3f"
+  - note: don't catch everything. crash, and let someone with perspective decide.
+  - anim:
+      id: anim-supervise
+      title: 2 · Let it crash — supervision and restart
+      svg: actor-model/anim-supervise.svg
+      alt: A child actor crashes on a malformed message, its supervisor restarts it, it recovers from its journal and the bad message is logged
+      steps:
+        - say: "`orders-supervisor` created three child actors, one per order. Each owns its own state and its own mailbox, so they fail independently."
+          hl: [ sv-sup ]
+        - say: "A malformed `AddItem(sku=null)` reaches `order:42`. The code was written for the happy path — no defensive try/catch around every line."
+          show: [ sv-msg ]
+          unhl: [ sv-sup ]
+          hl: [ sv-c2 ]
+        - say: "The handler throws. The actor is suspended, its mailbox paused, and the failure is sent to its parent as a message. Its in-memory state may now be inconsistent, and nobody else ever saw it."
+          show: [ sv-fail ]
+          text:
+            sv-c2s: "crashed: NullReferenceException"
+            sv-c2t: "state: ???"
+          fill:
+            sv-c2: "#f9e3df"
+            sv-c2s: "#c53b3b"
+        - say: "The supervisor applies its strategy. One-for-one: only the failed child is affected. `order:17` and `order:99` keep processing as if nothing happened."
+          unhl: [ sv-c2 ]
+          hl: [ sv-sup ]
+          text:
+            sv-supt: "decision: Restart order:42"
+        - say: "Restart means a fresh instance with fresh state. Throwing away the possibly corrupt state is the point — it is the actor equivalent of turning it off and on again, scoped to one order."
+          hide: [ sv-fail ]
+          unhl: [ sv-sup ]
+          hl: [ sv-c2 ]
+          text:
+            sv-c2t: "state: (empty)"
+            sv-c2s: restarting…
+          fill:
+            sv-c2: "#fbfcf8"
+            sv-c2s: "#5f6f66"
+        - say: "A persistent actor rebuilds its state by replaying its journal. Five events later, `order:42` holds its 3 items again, exactly as before the crash."
+          hl: [ sv-j ]
+          text:
+            sv-c2t: "state: 3 items"
+            sv-c2s: recovered from 5 events
+        - say: "The message that caused the crash is not retried — that would just crash it again. It is logged to dead letters for a human, and the mailbox resumes with the next message."
+          hide: [ sv-msg ]
+          show: [ sv-dl ]
+          unhl: [ sv-j, sv-c2 ]
+          text:
+            sv-c2s: running
+            sv-supt: watching 3 children
+          fill:
+            sv-c2: "#e3eedc"
+            sv-c2s: "#2f6b3f"
+        - say: "If restarts keep failing — more than 3 in a minute here — the problem is not this child. The supervisor stops it and escalates to its own parent, which may restart a whole subtree or the node."
+          hl: [ sv-sup ]
+          text:
+            sv-supt: "> 3 restarts / min → escalate"
+            sv-v: "transient faults heal by restart; persistent ones climb the tree until someone can handle them"
+          fill:
+            sv-verd: "#e3eedc"
+            sv-v: "#2f6b3f"
+
+concepts:
+  - term: Actor
+    short: A unit of computation with private state, an address and a mailbox. It reacts to one message at a time.
+    see: [ Message, Mailbox, Turn-based concurrency ]
+    detail: |
+      In response to a message, an actor may do exactly three kinds of things (Hewitt's definition):
+
+      1. **Send** a finite number of messages to actors it knows the address of.
+      2. **Create** a finite number of new actors.
+      3. **Designate the behaviour** for the next message — change its state, or switch handler entirely ("become").
+
+      There is no fourth thing: no reading another actor's fields, no shared variables. That restriction is what lets the runtime run millions of actors on a few threads and move them across machines.
+
+      Actors are cheap. An Akka or Akka.NET actor costs a few hundred bytes plus its state; an Erlang process starts at roughly 2–3 KB. One per entity — per account, per device, per chat room, per game session — is normal and intended.
+
+      #### Common sizes
+      | Runtime | Typical count per node |
+      | --- | --- |
+      | Erlang/OTP | millions of processes |
+      | Akka / Akka.NET | millions of actors |
+      | Orleans | hundreds of thousands of active grains |
+
+      #### How it relates
+      - Its isolation comes from the **Mailbox** and **Turn-based concurrency**; its reliability from **Supervision**.
+
+  - term: Message
+    short: An immutable value sent to an actor's address. The only way actors interact.
+    see: [ Actor, Tell, Ask, Message ordering ]
+    detail: |
+      Messages are data, not method calls: `Deposit(50)`, `Withdraw(120, replyTo)`, `DeviceReading(t=21.4)`. Model them as immutable records, because the sender and receiver may run on different threads — a mutable list passed in a message is shared state smuggled back in.
+
+      Across nodes, messages are serialised. That makes their shape a contract: version them as carefully as an API, and keep them small.
+
+      ```csharp
+      public sealed record Deposit(decimal Amount);
+      public sealed record Withdraw(decimal Amount, IActorRef ReplyTo);
+      ```
+
+      #### How it relates
+      - Sent with **Tell** or **Ask**; queued in the **Mailbox**; ordering per sender is covered under **Message ordering**.
+
+  - term: Mailbox
+    short: The queue in front of each actor. Senders enqueue; the actor dequeues one message at a time.
+    see: [ Turn-based concurrency, Bounded mailbox, Dead letters ]
+    detail: |
+      The mailbox decouples senders from the receiver: sending is a cheap enqueue, and the actor drains the queue at its own speed. The runtime schedules an actor onto a thread only when its mailbox has work, so idle actors cost no CPU.
+
+      #### Common variants
+      | Mailbox | Use |
+      | --- | --- |
+      | unbounded FIFO | the default in Akka / Akka.NET and Erlang |
+      | bounded | backpressure, protect memory |
+      | priority | control messages before work (`Stop` first) |
+      | stash | defer messages the current behaviour cannot handle yet |
+
+      A mailbox that grows without stopping means the actor is slower than its senders. That is a capacity problem the queue hides until memory runs out — watch mailbox depth as a metric.
+
+      #### How it relates
+      - Its single consumer creates **Turn-based concurrency**; its limits are discussed under **Bounded mailbox**.
+
+  - term: Turn-based concurrency
+    short: An actor processes one message completely before starting the next, so its state needs no locks.
+    see: [ Mailbox, Reentrancy, Actor ]
+    detail: |
+      Inside a turn, code is effectively single-threaded: check-then-act, read-modify-write and multi-field invariants are all safe. Across actors everything runs in parallel, so throughput scales with the number of actors, not with locks.
+
+      The flip side: one actor is one sequential bottleneck. If one actor gets 50% of the traffic (a global counter, a single "manager"), it caps the whole system at one core's speed — split it, or shard by key.
+
+      #### Common values
+      | Handler time | One actor's max throughput |
+      | --- | --- |
+      | 10 µs | ~100,000 msg/s |
+      | 1 ms | ~1,000 msg/s |
+      | 50 ms (DB call) | ~20 msg/s |
+
+      With `async` handlers the guarantee depends on the runtime: Orleans keeps a grain's turn exclusive across `await` by default; Akka.NET `ReceiveAsync` suspends the mailbox until the task completes.
+
+      #### How it relates
+      - Relaxed deliberately by **Reentrancy**.
+
+  - term: Tell
+    short: Fire-and-forget send. The sender continues immediately and expects no reply.
+    see: [ Ask, Message, Message ordering ]
+    detail: |
+      Tell is the native operation of the model and the one to prefer: it never blocks, never times out, and creates no hidden state in the sender. If a reply is needed, the receiver sends a separate message back to an address included in the request.
+
+      ```csharp
+      account.Tell(new Deposit(50m));                 // Akka.NET
+      ```
+
+      ```python
+      account_ref.tell({"op": "deposit", "amount": 50})   # Pykka
+      ```
+
+      Tell is at-most-once by default in Akka and Orleans: if the receiver's node dies with the message in its mailbox, it is gone. Reliability on top is your job — acknowledgements, retries, and **Persistent actor** journals.
+
+      #### How it relates
+      - The building block under **Ask**; see also Idempotency once you add retries.
+
+  - term: Ask
+    short: Send and get a future for the reply, with a timeout. Convenient at the edges, a trap inside actor chains.
+    see: [ Tell, Reentrancy, Turn-based concurrency ]
+    detail: |
+      Ask creates a temporary reply address and returns a `Task` / future that completes when a reply arrives or the timeout expires. It is the natural bridge from HTTP controllers into the actor world.
+
+      ```csharp
+      bool ok = await account.Ask<bool>(new Withdraw(120m), TimeSpan.FromSeconds(2));
+      ```
+
+      Inside actors, use it sparingly:
+
+      - An actor awaiting an ask is not processing its mailbox; long chains of asks turn a concurrent system back into synchronous RPC with extra steps.
+      - **A asks B, B asks A** with non-reentrant actors is a deadlock until the timeouts fire.
+      - A timeout does not mean the work did not happen — only that the reply was late.
+
+      #### Common values
+      | Context | Timeout |
+      | --- | --- |
+      | in-process | 1–5 s |
+      | cross-node | 5–30 s (Orleans default response timeout: 30 s) |
+
+  - term: Actor reference
+    short: The address you send to. It hides where the actor runs and whether it has restarted.
+    see: [ Location transparency, Virtual actor, Supervision ]
+    detail: |
+      You never hold an actor object, only a reference: `IActorRef` in Akka.NET, a PID in Erlang, a grain reference in Orleans. The reference stays valid across restarts — a supervisor can replace the instance behind it and senders never notice.
+
+      Paths make addresses readable and hierarchical: `akka://shop/user/orders/order-42`. Orleans goes further: the reference **is** the identity (`IAccountGrain` + key `"42"`), so any node can construct it without lookup.
+
+      #### How it relates
+      - The mechanism behind **Location transparency**; for grains, see **Virtual actor**.
+
+  - term: Supervision
+    short: Every actor has a parent that decides what happens when it fails — resume, restart, stop or escalate.
+    see: [ Let it crash, Actor reference, Persistent actor ]
+    detail: |
+      Failure handling is moved out of business code into the structure of the system. A parent supervises its children with a strategy and a restart budget.
+
+      #### Directives
+      | Directive | Effect |
+      | --- | --- |
+      | Resume | keep state, continue with next message |
+      | Restart | new instance, fresh state, same address |
+      | Stop | terminate the child permanently |
+      | Escalate | fail the parent, let its parent decide |
+
+      #### Strategies
+      | Strategy | Restarts |
+      | --- | --- |
+      | one-for-one | only the failed child |
+      | all-for-one / one_for_all | all siblings (they share an invariant) |
+      | rest_for_one (Erlang) | the child and those started after it |
+
+      Restart budgets prevent loops: Erlang's default is 1 restart in 5 seconds before the supervisor itself gives up; Akka.NET's `OneForOneStrategy` takes `maxNrOfRetries` and `withinTimeRange`. Add exponential backoff for children that depend on external resources.
+
+      #### How it relates
+      - The structural half of **Let it crash**. Restart only restores state if the actor is a **Persistent actor**.
+
+  - term: Let it crash
+    short: Write the happy path and let unexpected errors kill the actor, instead of defensive code everywhere. The supervisor restores a known-good state.
+    see: [ Supervision, Persistent actor, Dead letters ]
+    detail: |
+      The Erlang philosophy: an error you did not anticipate cannot be handled correctly by the code that hit it, because that code's state is already suspect. Crashing discards the suspect state; restarting from a known-good one is a general recovery for every unknown fault.
+
+      It is **not** "ignore errors":
+
+      - Expected errors are still handled in code — an insufficient balance is a reply, not a crash.
+      - Crashes must be logged and counted; a supervisor that restarts silently hides a bug forever.
+      - The state you restart from must be correct — rebuilt from storage, not from the crashed instance.
+
+      #### How it relates
+      - Needs **Supervision** to be safe and a **Persistent actor** journal to be lossless. The message that caused the crash goes to **Dead letters**, not back into the mailbox.
+
+  - term: Location transparency
+    short: Sending to a local or remote actor looks the same, so actors can be spread across a cluster without changing code.
+    see: [ Actor reference, Cluster sharding, Virtual actor ]
+    detail: |
+      Because actors only communicate by asynchronous messages, the runtime is free to put the receiver anywhere: same thread, another core, another machine. Your code already assumes nothing about latency or shared memory.
+
+      Transparent does not mean free. A remote send adds serialisation and a network hop, can be lost with a node, and turns a microsecond into a millisecond. Keep chatty actor pairs close (or merge them), and design messages to be coarse.
+
+      #### Common values
+      | Hop | Typical latency |
+      | --- | --- |
+      | same node | ~1 µs |
+      | same data centre | 0.3–1 ms |
+      | cross-region | 30–150 ms |
+
+      #### How it relates
+      - Enables **Cluster sharding** and **Virtual actor** placement. See also CAP & PACELC for what a partition does to an actor cluster.
+
+  - term: Virtual actor
+    short: "Orleans' model: an actor (grain) always exists logically, is activated on first call and collected when idle. You never create or destroy it."
+    see: [ Activation and passivation, Actor reference, Cluster sharding ]
+    anim:
+      key: virtual
+      title: A grain call, from cold to collected and back
+      svg: actor-model/virtual.svg
+      alt: A virtual actor activated on demand on silo-2, collected when idle and later reactivated on silo-1
+      steps:
+        - say: "`GetGrain<IAccountGrain>(\"42\")` returns instantly. It allocates nothing on the cluster: a grain reference is just a typed id."
+          show: [ va-msg ]
+          hl: [ va-cl ]
+        - say: "On the first call the runtime asks the grain directory where `account:42` lives. Nowhere — it is not active."
+          unhl: [ va-cl ]
+          hl: [ va-dir ]
+          text:
+            va-dirt: "account:42 → not active"
+        - say: "Placement picks a silo (here silo-2) and registers the activation. Concurrent first calls agree on one place: at most one activation per grain."
+          hl: [ va-s2 ]
+          text:
+            va-dirt: "account:42 → silo-2"
+            va-s2t: activating…
+        - say: "`OnActivateAsync` runs and the persistent state is read from grain storage."
+          unhl: [ va-dir ]
+          hl: [ va-db ]
+          text:
+            va-s2t: account:42 active
+            va-s2t2: balance = 100
+        - say: "Now the call executes. The grain writes its new state back with `WriteStateAsync`."
+          move: { va-msg: [ 215, 84 ] }
+          text:
+            va-s2t2: balance = 150
+            va-dbt: "{ balance: 150 }"
+        - say: "No calls for the collection age (15 minutes by default). The grain is deactivated and its memory freed; its state is safe in storage."
+          hide: [ va-msg ]
+          unhl: [ va-db, va-s2 ]
+          text:
+            va-s2t: collected (idle)
+            va-s2t2: "\u00a0"
+            va-dirt: "account:42 → not active"
+        - say: "Later a call arrives and the grain is activated on silo-1 instead. The caller wrote the same line of code and never knew."
+          show: [ va-msg2 ]
+          hl: [ va-s1 ]
+          text:
+            va-dirt: "account:42 → silo-1"
+            va-s1t: account:42 active
+            va-s1t2: balance = 150
+            va-v: "no create, no stop, no supervisor tree: the runtime owns the lifecycle"
+    detail: |
+      Classic actors must be created, tracked and stopped, and someone must know where they are. Virtual actors drop all of that: every grain id names an actor that always "exists", and the runtime materialises it wherever and whenever it is called.
+
+      ::anim virtual::
+
+      What you give up is control: no supervision trees, no explicit placement by default, and the runtime decides when to deactivate. What you get is a programming model close to ordinary objects with async methods, which is why Orleans grains feel like plain C# interfaces.
+
+      #### Common values (Orleans)
+      | Setting | Default |
+      | --- | --- |
+      | `CollectionAge` (idle before collection) | 15 minutes |
+      | `CollectionQuantum` (scan interval) | 1 minute |
+      | reentrancy | off — one turn at a time |
+
+      Dapr actors and Proto.Actor's virtual actors follow the same idea.
+
+  - term: Activation and passivation
+    short: Loading an actor into memory when it is needed and unloading it when idle, so millions of logical actors fit in a cluster.
+    see: [ Virtual actor, Persistent actor, Cluster sharding ]
+    detail: |
+      Most entities are cold most of the time: a user is active for minutes a day, a device reports once a minute. Keeping every actor resident wastes memory; activating on demand and passivating when idle keeps only the hot set in RAM.
+
+      The cost is cold-start latency: the first message after passivation pays for loading state. For actors that must answer fast, extend their lifetime (`[CollectionAgeLimit]` in Orleans, a longer passivation timeout in Akka Cluster Sharding) or keep them warm with periodic calls.
+
+      #### Common values
+      | Runtime | Default idle timeout |
+      | --- | --- |
+      | Orleans | 15 min |
+      | Akka Cluster Sharding | 2 min (`passivate-idle-entity-after`) |
+      | Dapr actors | 60 min (`actorIdleTimeout`) |
+
+      #### How it relates
+      - Safe only if the actor is a **Persistent actor** or its state is cheap to rebuild.
+
+  - term: Persistent actor
+    short: An actor that saves its state — as snapshots or an event journal — so restarts, passivation and node moves lose nothing.
+    see: [ Let it crash, Activation and passivation, Supervision ]
+    detail: |
+      An in-memory actor's state dies with it. Persistence makes the actor's identity outlive any single incarnation.
+
+      #### Two styles
+      | Style | How | Seen in |
+      | --- | --- | --- |
+      | state-based | write whole state after changes | Orleans `IPersistentState<T>` |
+      | event-sourced | append events, replay on start, snapshot occasionally | Akka.Persistence, Orleans `JournaledGrain` |
+
+      Event-sourced actors are an Event store with one stream per actor, and the actor's single-writer guarantee removes most concurrency conflicts on the stream.
+
+      Persist **before** acting on the outside world or replying, or a crash after the reply loses a change the caller believes happened.
+
+      #### How it relates
+      - What makes **Let it crash** lossless and **Activation and passivation** invisible to callers.
+
+  - term: Reentrancy
+    short: Letting an actor start another message while an earlier one is awaiting. Removes ask deadlocks, reintroduces interleaving.
+    see: [ Turn-based concurrency, Ask ]
+    detail: |
+      With a non-reentrant actor, `await`ing a call to another actor blocks its mailbox until the reply comes. If that other actor calls back, both wait for each other — a deadlock that ends only with timeouts.
+
+      Making the actor reentrant lets other messages run during the `await`. The deadlock disappears, but the guarantee "my state does not change during my handler" is gone: after an `await`, re-check anything you read before it.
+
+      ```csharp
+      [Reentrant]                    // Orleans: whole grain
+      public sealed class ChatRoomGrain : Grain, IChatRoomGrain { /* ... */ }
+
+      [AlwaysInterleave]             // Orleans: one safe read-only method
+      Task<int> GetMemberCount();
+      ```
+
+      #### Rule of thumb
+      - Prefer **tell** and replies over cyclic asks.
+      - Mark only side-effect-free methods (`GetBalance`) as interleaving.
+
+  - term: Bounded mailbox
+    short: A mailbox with a capacity limit, so a slow actor pushes back on senders instead of exhausting memory.
+    see: [ Mailbox, Dead letters ]
+    detail: |
+      Unbounded mailboxes are the default because they never block a sender. They also turn a slow consumer into an out-of-memory crash, minutes later, far from the cause.
+
+      A bounded mailbox chooses a policy when full: block the sender (dangerous inside other actors), drop the message to **Dead letters**, or fail the send. In Akka Streams and Akka.NET Streams, demand-based Backpressure replaces mailbox limits for data pipelines.
+
+      ```csharp
+      // a hand-rolled actor with System.Threading.Channels
+      var mailbox = Channel.CreateBounded<IAccountMsg>(new BoundedChannelOptions(1_000)
+      {
+          SingleReader = true,
+          FullMode = BoundedChannelFullMode.Wait   // or DropWrite to shed load
+      });
+      ```
+
+      #### Common values
+      | Workload | Capacity |
+      | --- | --- |
+      | interactive commands | 100–1,000 |
+      | telemetry ingestion | 1,000–10,000, drop oldest |
+
+  - term: Dead letters
+    short: Where messages go when they cannot be delivered — the actor is stopped, the mailbox is full, or a crash consumed them.
+    see: [ Mailbox, Let it crash, Bounded mailbox ]
+    detail: |
+      Akka and Akka.NET publish undeliverable messages to a `DeadLetters` actor and log them; you can subscribe to the event stream to count or store them. Some dead letters are normal (a reply to an actor that already stopped); a sudden spike usually means an actor is crash-looping or a mailbox is full.
+
+      Dead letters are not durable and not retried. If a message matters, its sender needs acknowledgements and retries, or it must come from a durable source — a journal, a queue, an outbox table.
+
+      #### How it relates
+      - The actor-local cousin of a Dead-letter queue, without its durability.
+
+  - term: Cluster sharding
+    short: Distributing entity actors across nodes by id, so each id has exactly one live actor in the cluster and moves on rebalance.
+    see: [ Location transparency, Virtual actor, Activation and passivation ]
+    detail: |
+      Akka Cluster Sharding hashes an entity id to a shard, and a coordinator assigns shards to nodes. Messages go through a local shard region that routes them to the right node; when nodes join or leave, shards are handed off and their entities restart elsewhere.
+
+      The single-writer guarantee is what makes this valuable: `order-42` lives in one place, so its state needs no distributed locks. During a network partition, a split-brain resolver must stop one side, or two copies of `order-42` may both accept writes.
+
+      #### Common values
+      | Setting | Rule of thumb |
+      | --- | --- |
+      | number of shards | ~10× the maximum node count |
+      | entities per shard | thousands, passivated when idle |
+
+      #### How it relates
+      - The explicit, configured version of what **Virtual actor** placement does automatically. Similar to Consistent hashing for assigning keys to nodes.
+
+  - term: Message ordering
+    short: Messages from one sender to one receiver arrive in send order. Nothing is promised across different senders.
+    see: [ Tell, Message, Mailbox ]
+    detail: |
+      Akka, Akka.NET and Erlang guarantee per sender–receiver pair ordering: if A sends `m1` then `m2` to B, B never sees `m2` before `m1` (it may see neither, if they are lost). If A and C both send to B, their messages interleave arbitrarily.
+
+      Consequences:
+
+      - Don't assume a request sent through an intermediary arrives after one sent directly.
+      - Causal chains (A → B → C plus A → C) can arrive at C "out of order".
+      - Orleans does not guarantee ordering by default either; add sequence numbers when order matters.
+
+      #### How it relates
+      - With **Tell** semantics at-most-once, the full guarantee is "in order, possibly with gaps" — add sequence numbers and acknowledgements when you need more.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Code patterns
+  note: write one by hand once. then use a runtime, and never write one by hand again.
+  groups:
+    - group: The idea, hand-rolled
+      items:
+        - lang: csharp
+          code: |-
+            public interface IAccountMsg { }
+            public sealed record Deposit(decimal Amount) : IAccountMsg;
+            public sealed record Withdraw(decimal Amount, TaskCompletionSource<bool> Reply) : IAccountMsg;
+
+            public sealed class AccountActor
+            {
+                private readonly Channel<IAccountMsg> _mailbox = Channel.CreateBounded<IAccountMsg>(
+                    new BoundedChannelOptions(1_000) { SingleReader = true });
+                private decimal _balance;                      // only RunAsync touches this
+
+                public AccountActor() => _ = Task.Run(RunAsync);
+
+                public ValueTask Tell(IAccountMsg msg) => _mailbox.Writer.WriteAsync(msg);
+
+                public async Task<bool> WithdrawAsync(decimal amount)   // ask = tell + reply + timeout
+                {
+                    var reply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    await Tell(new Withdraw(amount, reply));
+                    return await reply.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                }
+
+                private async Task RunAsync()
+                {
+                    await foreach (var msg in _mailbox.Reader.ReadAllAsync())
+                    {
+                        switch (msg)                           // one message at a time
+                        {
+                            case Deposit(var amount):
+                                _balance += amount;
+                                break;
+                            case Withdraw(var amount, var reply):
+                                var ok = _balance >= amount;
+                                if (ok) _balance -= amount;
+                                reply.SetResult(ok);
+                                break;
+                        }
+                    }
+                }
+            }
+          what: "C#: a mailbox is a single-reader `Channel`, the actor is the loop draining it. No lock, because only the loop sees `_balance`."
+        - lang: python
+          code: |-
+            @dataclass
+            class Deposit:
+                amount: Decimal
+
+            @dataclass
+            class Withdraw:
+                amount: Decimal
+                reply: asyncio.Future[bool]
+
+            class AccountActor:
+                def __init__(self) -> None:
+                    self._mailbox: asyncio.Queue[Deposit | Withdraw] = asyncio.Queue(maxsize=1000)
+                    self._balance = Decimal(0)
+                    self._task = asyncio.create_task(self._run())
+
+                async def tell(self, msg: Deposit | Withdraw) -> None:
+                    await self._mailbox.put(msg)
+
+                async def withdraw(self, amount: Decimal, timeout: float = 2.0) -> bool:
+                    reply = asyncio.get_running_loop().create_future()
+                    await self.tell(Withdraw(amount, reply))
                     return await asyncio.wait_for(asyncio.shield(reply), timeout)
-
-                async def _run(self) -> None:
-                    while True:
-                        match await self._mailbox.get():
-                            case Deposit(amount):
-                                self._balance += amount
-                            case Withdraw(amount, reply):
-                                ok = self._balance >= amount
-                                if ok:
-                                    self._balance -= amount
-                                reply.set_result(ok)
-          what: "Python: an `asyncio.Queue` as mailbox, structural pattern matching as the behaviour."
-    - group: Orleans — virtual actors (C#)
-      items:
-        - lang: csharp
-          code: |-
-            public interface IAccountGrain : IGrainWithStringKey
-            {
-                Task Deposit(decimal amount);
-                Task<bool> Withdraw(decimal amount);
-            }
-
-            public sealed class AccountGrain(
-                [PersistentState("account", "accounts")] IPersistentState<AccountState> state)
-                : Grain, IAccountGrain
-            {
-                public async Task Deposit(decimal amount)
-                {
-                    state.State.Balance += amount;
-                    await state.WriteStateAsync();
-                }
-
-                public async Task<bool> Withdraw(decimal amount)
-                {
-                    if (state.State.Balance < amount) return false;
-                    state.State.Balance -= amount;
-                    await state.WriteStateAsync();         // persist before replying
-                    return true;
-                }
-            }
-
-            [GenerateSerializer]
-            public sealed class AccountState
-            {
-                [Id(0)] public decimal Balance { get; set; }
-            }
-          what: "A grain is an interface plus a class. Turns are non-reentrant by default, so the check and the update in `Withdraw` cannot interleave."
-        - lang: csharp
-          code: |-
-            var builder = Host.CreateApplicationBuilder(args);
-            builder.UseOrleans(silo => silo
-                .UseLocalhostClustering()
-                .AddMemoryGrainStorage("accounts"));    // swap for Azure Table, ADO.NET, Cosmos…
-            using var host = builder.Build();
-            await host.StartAsync();
-
-            var grains = host.Services.GetRequiredService<IGrainFactory>();
-            var account = grains.GetGrain<IAccountGrain>("42");   // never "new": just an id
-            await account.Deposit(50m);
-          what: "Host a silo and call a grain. Activation, placement and collection are the runtime's job."
-    - group: Akka.NET — classic actors and supervision (C#)
-      items:
-        - lang: csharp
-          code: |-
-            public sealed record AddItem(string OrderId, string Sku);
-            public sealed record ItemAdded(string Sku, int Count);
-
-            public sealed class OrderActor : ReceiveActor
-            {
-                private readonly List<string> _items = [];
-
-                public OrderActor()
-                {
-                    Receive<AddItem>(msg =>
-                    {
-                        ArgumentException.ThrowIfNullOrEmpty(msg.Sku);   // let it crash
-                        _items.Add(msg.Sku);
-                        Sender.Tell(new ItemAdded(msg.Sku, _items.Count));
-                    });
-                }
-            }
-
-            public sealed class OrdersSupervisor : ReceiveActor
-            {
-                public OrdersSupervisor()
-                {
-                    Receive<AddItem>(msg =>
-                    {
-                        var child = Context.Child(msg.OrderId);
-                        if (child.IsNobody())
-                            child = Context.ActorOf(Props.Create<OrderActor>(), msg.OrderId);
-                        child.Forward(msg);
-                    });
-                }
-
-                protected override SupervisorStrategy SupervisorStrategy() =>
-                    new OneForOneStrategy(
-                        maxNrOfRetries: 3,
-                        withinTimeRange: TimeSpan.FromMinutes(1),
-                        localOnlyDecider: ex => ex is ArgumentException
-                            ? Directive.Restart
-                            : Directive.Escalate);
-            }
-          what: "One child per order, created on demand, restarted on bad input, escalated on anything unexpected."
-        - lang: csharp
-          code: |-
-            var system = ActorSystem.Create("shop");
-            var orders = system.ActorOf(Props.Create<OrdersSupervisor>(), "orders");
-
-            orders.Tell(new AddItem("order-42", "sku-1"));                        // tell
-            var added = await orders.Ask<ItemAdded>(
-                new AddItem("order-42", "sku-2"), TimeSpan.FromSeconds(2));       // ask
-          what: "Tell for commands, ask at the edge where an HTTP request needs the answer."
-    - group: Python runtimes
-      items:
-        - lang: python
-          code: |-
-            import ray
-
-            @ray.remote
-            class Account:
-                def __init__(self) -> None:
-                    self.balance = 0
-
-                def deposit(self, amount: int) -> int:
-                    self.balance += amount
-                    return self.balance
-
-                def withdraw(self, amount: int) -> bool:
-                    if self.balance < amount:
-                        return False
-                    self.balance -= amount
-                    return True
-
-            account = Account.options(name="account:42", get_if_exists=True).remote()
-            ref = account.deposit.remote(50)     # a send: returns a future immediately
-            print(ray.get(ref))                  # waiting on it makes it an ask
-          what: "Ray: a class becomes a remote actor whose methods run one at a time, anywhere in the cluster. Named actors give you a stable address."
-        - lang: python
-          code: |-
-            import pykka
-
-            class Account(pykka.ThreadingActor):
-                def __init__(self) -> None:
-                    super().__init__()
-                    self.balance = 0
-
-                def on_receive(self, message: dict):
-                    match message:
-                        case {"op": "deposit", "amount": amount}:
-                            self.balance += amount
-                        case {"op": "balance"}:
-                            return self.balance          # becomes the ask's reply
-
-            ref = Account.start()
-            ref.tell({"op": "deposit", "amount": 50})
-            print(ref.ask({"op": "balance"}, timeout=2))
-            ref.stop()
-          what: "Pykka: in-process actors on threads, with explicit tell and ask."
-    - group: Where "let it crash" comes from (Elixir)
-      items:
-        - lang: elixir
-          code: |-
-            children = [
-              {Registry, keys: :unique, name: Orders.Registry},
-              {DynamicSupervisor, name: Orders.Supervisor, strategy: :one_for_one,
-               max_restarts: 3, max_seconds: 60}
-            ]
-            Supervisor.start_link(children, strategy: :one_for_one)
-
-            # one GenServer process per order, started on demand
-            DynamicSupervisor.start_child(Orders.Supervisor, {Orders.Order, "order-42"})
-          what: "Shown in Elixir because OTP is the original: supervisors and restart budgets are configuration, not code you write."
-
-prosCons:
-  good:
-    heading: Pros
-    items:
-      - "No locks around actor state: each actor's state is touched by one message at a time."
-      - "Scales out naturally — millions of cheap actors run in parallel across cores and nodes."
-      - "Supervision gives a uniform, structural answer to unexpected failures."
-      - "Location transparency: the same code runs in one process or across a cluster."
-      - "A natural fit for many independent stateful entities: devices, players, accounts, sessions."
-      - "In-memory state per entity gives very low latency without a cache layer."
-  bad:
-    heading: Cons
-    items:
-      - "Delivery is at-most-once by default; reliability takes acknowledgements, journals and idempotency."
-      - "A single hot actor is a sequential bottleneck that no amount of hardware fixes."
-      - "Asynchronous message flows are harder to trace, debug and test than call stacks."
-      - "Ask chains and cyclic calls deadlock or degrade into slow RPC."
-      - "Queries across many actors (\"all accounts over 1,000\") don't fit; you need a separate read model."
-      - "Runtimes are a big commitment: cluster membership, serialisation, versioning and split-brain handling."
-
-useCases:
-  - title: Online game backends
-    body: "A multiplayer game keeps each player, match and lobby as an actor. Millions of players are mostly idle, so virtual actors activate them on login and collect them afterwards. Match state lives in memory for millisecond updates, and losing a node restarts only the affected matches."
-  - title: IoT device twins
-    body: "A utility runs one actor per smart meter. Each actor holds the latest readings, validates sequences and raises alarms. Readings for one meter are naturally serialised; thousands of meters process in parallel, and sharding spreads them across the cluster."
-  - title: Wallets and account balances
-    body: "A fintech service models each wallet as a persistent actor. Debits are checked and applied in a single turn, so double-spend under concurrency is impossible by construction, and every change is journaled as an event."
-  - title: Chat rooms and collaboration sessions
-    body: "Each chat room or shared document is an actor that orders incoming edits and fans them out to connected participants. Ordering per room comes for free from the mailbox."
-  - title: Telecom and messaging infrastructure
-    body: "The original use: Erlang/OTP runs one lightweight process per call or connection, with supervision trees restarting failures in microseconds. The same design powers messaging brokers and chat backends today."
-
-when:
-  note: "many small things, each with its own state, each touched by many callers → actors"
-  good:
-    heading: Use it when…
-    items:
-      - "The domain has many independent, stateful entities (devices, players, accounts, rooms)."
-      - "Each entity sees concurrent requests that must be serialised per entity."
-      - "You want state in memory for low latency, with persistence behind it."
-      - "Failures should be isolated to one entity and recovered automatically."
-      - "The system must scale out across nodes without redesigning concurrency."
-  bad:
-    heading: Avoid it when…
-    items:
-      - "The work is stateless request/response. Use plain services behind a load balancer."
-      - "You mainly query and aggregate across entities. Use a database and **CQRS** read models."
-      - "One global piece of state takes most of the traffic. Rethink the model, or use a database with **optimistic locking**."
-      - "You need long-running, durable workflows with steps and timers. Use **Azure Durable Functions** or a workflow engine (or the saga pattern)."
-      - "A simple producer/consumer pipeline is enough. Use channels or a queue with **backpressure**."
-
-gotchas:
-  note: "an actor that awaits a database call for 50 ms handles 20 messages a second. forever."
-  items:
-    - mistake: "Blocking inside an actor (synchronous I/O, `.Result`, `Thread.Sleep`)."
-      why: "The actor holds its thread and processes nothing else; with many such actors the dispatcher's thread pool starves and the whole system stalls."
-      fix: "Use async handlers the runtime understands, or move blocking work to a dedicated dispatcher and send the result back as a message."
-    - mistake: "Sharing mutable objects in messages."
-      why: "Both actors now hold a reference to the same list; you have reintroduced shared memory, without the locks."
-      fix: "Make every message an immutable record; copy collections at the boundary."
-    - mistake: "Cyclic asks between non-reentrant actors."
-      why: "A awaits B, B awaits A: both mailboxes are blocked until the timeouts fire, then both fail."
-      fix: "Use tell and reply messages, mark read-only methods as interleaving, or restructure so calls flow one way."
-    - mistake: "Relying on unbounded mailboxes."
-      why: "A slow actor quietly accumulates millions of messages until the process runs out of memory, far from the real cause."
-      fix: "Monitor mailbox depth, use bounded mailboxes or stream backpressure, and shed load at the edge."
-    - mistake: "Assuming messages are delivered exactly once."
-      why: "Default delivery is at-most-once: a node crash loses mailbox contents; adding retries then delivers duplicates."
-      fix: "Make side-effecting messages idempotent, acknowledge important ones, and source them from a durable log."
-    - mistake: "One actor for something global (a counter, a scheduler, a \"manager\")."
-      why: "All traffic is serialised through one mailbox on one core; latency grows with load and the actor becomes a single point of failure."
-      fix: "Shard by key, aggregate in per-shard actors, or keep global state in a database built for it."
-    - mistake: "Catching every exception inside the actor."
-      why: "The actor continues with corrupt state, and the supervision tree never learns there is a problem."
-      fix: "Handle expected errors as replies; let unexpected ones crash, and log and count every restart."
-    - mistake: "Ignoring split-brain in a cluster."
-      why: "During a network partition both sides may start the same sharded entity, and two copies of `order-42` accept conflicting writes."
-      fix: "Configure a split-brain resolver (Akka), rely on the runtime's single-activation directory (Orleans), and use optimistic concurrency on persisted state."
-
-alternatives:
-  columns:
-    - Approach
-    - Best for
-    - Complexity
-    - "Cost / license"
-    - "Key difference vs actors"
-  rows:
-    - self: true
-      cells:
-        - "**Actor model** (Orleans, Akka.NET, Akka, Erlang/OTP)"
-        - "many stateful entities, concurrent callers"
-        - "Medium–High"
-        - "Orleans, Akka.NET, Erlang: open source; Akka (JVM): BSL"
-        - "—"
-    - cells:
-        - "**Threads + locks**"
-        - "small, local shared state"
-        - Low → very high
-        - free
-        - "Shared memory guarded by locks; simple at first, deadlock-prone and local-only"
-    - cells:
-        - "**CSP channels** (Go, `System.Threading.Channels`)"
-        - "pipelines, worker pools"
-        - Low–Medium
-        - free
-        - "Anonymous processes communicate over named channels; no identity, supervision or distribution"
-    - cells:
-        - "**Stateless services + database**"
-        - "CRUD, request/response"
-        - Low
-        - "database cost"
-        - "State in the database, concurrency by transactions or optimistic locking; every request pays a round trip"
-    - cells:
-        - "**Durable Entities / workflow engines**"
-        - "durable workflows and entities"
-        - Medium
-        - "consumption pricing / open source"
-        - "Every operation is durably logged; slower, but exactly the reliability actors leave to you"
-    - cells:
-        - "**Dapr actors**"
-        - "polyglot services on Kubernetes"
-        - Medium
-        - "open source"
-        - "Virtual actors behind an HTTP/gRPC sidecar; any language, less control over the runtime"
-    - cells:
-        - "**Kafka partitions as single writer**"
-        - "stream processing per key"
-        - High
-        - "free; real ops cost"
-        - "Ordering per key from the log, not from a mailbox; durable and replayable, higher latency"
-  notes:
-    - "**Pick threads and locks** for a little shared state inside one process."
-    - "**Pick channels** for producer/consumer pipelines where workers have no identity."
-    - "**Pick stateless services and a database** when the work is mostly CRUD and queries."
-    - "**Pick Durable Entities or a workflow engine** when every step must survive crashes and you can accept higher latency."
-    - "**Pick Kafka partitions** when per-key ordering must be durable and replayable, and millisecond latency is not required."
-
-resources:
-  - url: https://learn.microsoft.com/en-us/dotnet/orleans/overview
-    title: Microsoft Orleans documentation
-    why: "virtual actors, grain lifecycle, persistence, reentrancy and deployment for .NET."
-  - url: https://getakka.net/articles/intro/what-are-actors.html
-    title: Akka.NET — What are actors?
-    why: a clear conceptual introduction, then supervision, clustering and persistence in .NET.
-  - url: https://doc.akka.io/libraries/akka-core/current/typed/guide/actors-intro.html
-    title: Akka — Introduction to actors
-    why: "the JVM reference implementation's guide, including message delivery and ordering guarantees."
-  - url: https://www.erlang.org/doc/system/sup_princ.html
-    title: Erlang/OTP — Supervisor behaviour
-    why: "the original supervision model: strategies, restart intensity and child specs."
-  - url: https://docs.ray.io/en/latest/ray-core/actors.html
-    title: Ray — Actors
-    why: "Python actors at cluster scale, with named actors and concurrency options."
+
+                async def _run(self) -> None:
+                    while True:
+                        match await self._mailbox.get():
+                            case Deposit(amount):
+                                self._balance += amount
+                            case Withdraw(amount, reply):
+                                ok = self._balance >= amount
+                                if ok:
+                                    self._balance -= amount
+                                reply.set_result(ok)
+          what: "Python: an `asyncio.Queue` as mailbox, structural pattern matching as the behaviour."
+    - group: Orleans — virtual actors (C#)
+      items:
+        - lang: csharp
+          code: |-
+            public interface IAccountGrain : IGrainWithStringKey
+            {
+                Task Deposit(decimal amount);
+                Task<bool> Withdraw(decimal amount);
+            }
+
+            public sealed class AccountGrain(
+                [PersistentState("account", "accounts")] IPersistentState<AccountState> state)
+                : Grain, IAccountGrain
+            {
+                public async Task Deposit(decimal amount)
+                {
+                    state.State.Balance += amount;
+                    try
+                    {
+                        await state.WriteStateAsync();
+                    }
+                    catch
+                    {
+                        DeactivateOnIdle();
+                        throw;
+                    }
+                }
+
+                public async Task<bool> Withdraw(decimal amount)
+                {
+                    if (state.State.Balance < amount) return false;
+                    state.State.Balance -= amount;
+                    try
+                    {
+                        await state.WriteStateAsync();         // persist before replying
+                    }
+                    catch
+                    {
+                        DeactivateOnIdle();
+                        throw;
+                    }
+                    return true;
+                }
+            }
+
+            [GenerateSerializer]
+            public sealed class AccountState
+            {
+                [Id(0)] public decimal Balance { get; set; }
+            }
+          what: "A grain is an interface plus a class. Turns are non-reentrant by default, so the check and the update in `Withdraw` cannot interleave."
+        - lang: csharp
+          code: |-
+            var builder = Host.CreateApplicationBuilder(args);
+            builder.UseOrleans(silo => silo
+                .UseLocalhostClustering()
+                .AddMemoryGrainStorage("accounts"));    // swap for Azure Table, ADO.NET, Cosmos…
+            using var host = builder.Build();
+            await host.StartAsync();
+
+            var grains = host.Services.GetRequiredService<IGrainFactory>();
+            var account = grains.GetGrain<IAccountGrain>("42");   // never "new": just an id
+            await account.Deposit(50m);
+          what: "Host a silo and call a grain. Activation, placement and collection are the runtime's job."
+    - group: Akka.NET — classic actors and supervision (C#)
+      items:
+        - lang: csharp
+          code: |-
+            public sealed record AddItem(string OrderId, string Sku);
+            public sealed record ItemAdded(string Sku, int Count);
+
+            public sealed class OrderActor : ReceiveActor
+            {
+                private readonly List<string> _items = [];
+
+                public OrderActor()
+                {
+                    Receive<AddItem>(msg =>
+                    {
+                        ArgumentException.ThrowIfNullOrEmpty(msg.Sku);   // let it crash
+                        _items.Add(msg.Sku);
+                        Sender.Tell(new ItemAdded(msg.Sku, _items.Count));
+                    });
+                }
+            }
+
+            public sealed class OrdersSupervisor : ReceiveActor
+            {
+                public OrdersSupervisor()
+                {
+                    Receive<AddItem>(msg =>
+                    {
+                        var child = Context.Child(msg.OrderId);
+                        if (child.IsNobody())
+                            child = Context.ActorOf(Props.Create<OrderActor>(), msg.OrderId);
+                        child.Forward(msg);
+                    });
+                }
+
+                protected override SupervisorStrategy SupervisorStrategy() =>
+                    new OneForOneStrategy(
+                        maxNrOfRetries: 3,
+                        withinTimeRange: TimeSpan.FromMinutes(1),
+                        localOnlyDecider: ex => ex is ArgumentException
+                            ? Directive.Restart
+                            : Directive.Escalate);
+            }
+          what: "One child per order, created on demand, restarted on bad input, escalated on anything unexpected."
+        - lang: csharp
+          code: |-
+            var system = ActorSystem.Create("shop");
+            var orders = system.ActorOf(Props.Create<OrdersSupervisor>(), "orders");
+
+            orders.Tell(new AddItem("order-42", "sku-1"));                        // tell
+            var added = await orders.Ask<ItemAdded>(
+                new AddItem("order-42", "sku-2"), TimeSpan.FromSeconds(2));       // ask
+          what: "Tell for commands, ask at the edge where an HTTP request needs the answer."
+    - group: Python runtimes
+      items:
+        - lang: python
+          code: |-
+            import ray
+
+            @ray.remote
+            class Account:
+                def __init__(self) -> None:
+                    self.balance = 0
+
+                def deposit(self, amount: int) -> int:
+                    self.balance += amount
+                    return self.balance
+
+                def withdraw(self, amount: int) -> bool:
+                    if self.balance < amount:
+                        return False
+                    self.balance -= amount
+                    return True
+
+            account = Account.options(name="account:42", get_if_exists=True).remote()
+            ref = account.deposit.remote(50)     # a send: returns a future immediately
+            print(ray.get(ref))                  # waiting on it makes it an ask
+          what: "Ray: a class becomes a remote actor whose methods run one at a time, anywhere in the cluster. Named actors give you a stable address."
+        - lang: python
+          code: |-
+            import pykka
+
+            class Account(pykka.ThreadingActor):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.balance = 0
+
+                def on_receive(self, message: dict):
+                    match message:
+                        case {"op": "deposit", "amount": amount}:
+                            self.balance += amount
+                        case {"op": "balance"}:
+                            return self.balance          # becomes the ask's reply
+
+            ref = Account.start()
+            ref.tell({"op": "deposit", "amount": 50})
+            print(ref.ask({"op": "balance"}, timeout=2))
+            ref.stop()
+          what: "Pykka: in-process actors on threads, with explicit tell and ask."
+    - group: Where "let it crash" comes from (Elixir)
+      items:
+        - lang: elixir
+          code: |-
+            children = [
+              {Registry, keys: :unique, name: Orders.Registry},
+              {DynamicSupervisor, name: Orders.Supervisor, strategy: :one_for_one,
+               max_restarts: 3, max_seconds: 60}
+            ]
+            Supervisor.start_link(children, strategy: :one_for_one)
+
+            # one GenServer process per order, started on demand
+            DynamicSupervisor.start_child(Orders.Supervisor, {Orders.Order, "order-42"})
+          what: "Shown in Elixir because OTP is the original: supervisors and restart budgets are configuration, not code you write."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - "No locks around actor state: each actor's state is touched by one message at a time."
+      - "Scales out naturally — millions of cheap actors run in parallel across cores and nodes."
+      - "Supervision gives a uniform, structural answer to unexpected failures."
+      - "Location transparency: the same code runs in one process or across a cluster."
+      - "A natural fit for many independent stateful entities: devices, players, accounts, sessions."
+      - "In-memory state per entity gives very low latency without a cache layer."
+  bad:
+    heading: Cons
+    items:
+      - "Delivery is at-most-once by default; reliability takes acknowledgements, journals and idempotency."
+      - "A single hot actor is a sequential bottleneck that no amount of hardware fixes."
+      - "Asynchronous message flows are harder to trace, debug and test than call stacks."
+      - "Ask chains and cyclic calls deadlock or degrade into slow RPC."
+      - "Queries across many actors (\"all accounts over 1,000\") don't fit; you need a separate read model."
+      - "Runtimes are a big commitment: cluster membership, serialisation, versioning and split-brain handling."
+
+useCases:
+  - title: Online game backends
+    body: "A multiplayer game keeps each player, match and lobby as an actor. Millions of players are mostly idle, so virtual actors activate them on login and collect them afterwards. Match state lives in memory for millisecond updates, and losing a node restarts only the affected matches."
+  - title: IoT device twins
+    body: "A utility runs one actor per smart meter. Each actor holds the latest readings, validates sequences and raises alarms. Readings for one meter are naturally serialised; thousands of meters process in parallel, and sharding spreads them across the cluster."
+  - title: Wallets and account balances
+    body: "A fintech service models each wallet as a persistent actor. Debits are checked and applied in a single turn, so double-spend under concurrency is impossible by construction, and every change is journaled as an event."
+  - title: Chat rooms and collaboration sessions
+    body: "Each chat room or shared document is an actor that orders incoming edits and fans them out to connected participants. Ordering per room comes for free from the mailbox."
+  - title: Telecom and messaging infrastructure
+    body: "The original use: Erlang/OTP runs one lightweight process per call or connection, with supervision trees restarting failures in microseconds. The same design powers messaging brokers and chat backends today."
+
+when:
+  note: "many small things, each with its own state, each touched by many callers → actors"
+  good:
+    heading: Use it when…
+    items:
+      - "The domain has many independent, stateful entities (devices, players, accounts, rooms)."
+      - "Each entity sees concurrent requests that must be serialised per entity."
+      - "You want state in memory for low latency, with persistence behind it."
+      - "Failures should be isolated to one entity and recovered automatically."
+      - "The system must scale out across nodes without redesigning concurrency."
+  bad:
+    heading: Avoid it when…
+    items:
+      - "The work is stateless request/response. Use plain services behind a load balancer."
+      - "You mainly query and aggregate across entities. Use a database and **CQRS** read models."
+      - "One global piece of state takes most of the traffic. Rethink the model, or use a database with **optimistic locking**."
+      - "You need long-running, durable workflows with steps and timers. Use **Azure Durable Functions** or a workflow engine (or the saga pattern)."
+      - "A simple producer/consumer pipeline is enough. Use channels or a queue with **backpressure**."
+
+gotchas:
+  note: "an actor that awaits a database call for 50 ms handles 20 messages a second. forever."
+  items:
+    - mistake: "Blocking inside an actor (synchronous I/O, `.Result`, `Thread.Sleep`)."
+      why: "The actor holds its thread and processes nothing else; with many such actors the dispatcher's thread pool starves and the whole system stalls."
+      fix: "Use async handlers the runtime understands, or move blocking work to a dedicated dispatcher and send the result back as a message."
+    - mistake: "Sharing mutable objects in messages."
+      why: "Both actors now hold a reference to the same list; you have reintroduced shared memory, without the locks."
+      fix: "Make every message an immutable record; copy collections at the boundary."
+    - mistake: "Cyclic asks between non-reentrant actors."
+      why: "A awaits B, B awaits A: both mailboxes are blocked until the timeouts fire, then both fail."
+      fix: "Use tell and reply messages, mark read-only methods as interleaving, or restructure so calls flow one way."
+    - mistake: "Relying on unbounded mailboxes."
+      why: "A slow actor quietly accumulates millions of messages until the process runs out of memory, far from the real cause."
+      fix: "Monitor mailbox depth, use bounded mailboxes or stream backpressure, and shed load at the edge."
+    - mistake: "Assuming messages are delivered exactly once."
+      why: "Default delivery is at-most-once: a node crash loses mailbox contents; adding retries then delivers duplicates."
+      fix: "Make side-effecting messages idempotent, acknowledge important ones, and source them from a durable log."
+    - mistake: "One actor for something global (a counter, a scheduler, a \"manager\")."
+      why: "All traffic is serialised through one mailbox on one core; latency grows with load and the actor becomes a single point of failure."
+      fix: "Shard by key, aggregate in per-shard actors, or keep global state in a database built for it."
+    - mistake: "Catching every exception inside the actor."
+      why: "The actor continues with corrupt state, and the supervision tree never learns there is a problem."
+      fix: "Handle expected errors as replies; let unexpected ones crash, and log and count every restart."
+    - mistake: "Ignoring split-brain in a cluster."
+      why: "During a network partition both sides may start the same sharded entity, and two copies of `order-42` accept conflicting writes."
+      fix: "Configure a split-brain resolver (Akka), rely on the runtime's single-activation directory (Orleans), and use optimistic concurrency on persisted state."
+
+alternatives:
+  columns:
+    - Approach
+    - Best for
+    - Complexity
+    - "Cost / license"
+    - "Key difference vs actors"
+  rows:
+    - self: true
+      cells:
+        - "**Actor model** (Orleans, Akka.NET, Akka, Erlang/OTP)"
+        - "many stateful entities, concurrent callers"
+        - "Medium–High"
+        - "Orleans, Akka.NET, Erlang: open source; Akka (JVM): BSL"
+        - "—"
+    - cells:
+        - "**Threads + locks**"
+        - "small, local shared state"
+        - Low → very high
+        - free
+        - "Shared memory guarded by locks; simple at first, deadlock-prone and local-only"
+    - cells:
+        - "**CSP channels** (Go, `System.Threading.Channels`)"
+        - "pipelines, worker pools"
+        - Low–Medium
+        - free
+        - "Anonymous processes communicate over named channels; no identity, supervision or distribution"
+    - cells:
+        - "**Stateless services + database**"
+        - "CRUD, request/response"
+        - Low
+        - "database cost"
+        - "State in the database, concurrency by transactions or optimistic locking; every request pays a round trip"
+    - cells:
+        - "**Durable Entities / workflow engines**"
+        - "durable workflows and entities"
+        - Medium
+        - "consumption pricing / open source"
+        - "Every operation is durably logged; slower, but exactly the reliability actors leave to you"
+    - cells:
+        - "**Dapr actors**"
+        - "polyglot services on Kubernetes"
+        - Medium
+        - "open source"
+        - "Virtual actors behind an HTTP/gRPC sidecar; any language, less control over the runtime"
+    - cells:
+        - "**Kafka partitions as single writer**"
+        - "stream processing per key"
+        - High
+        - "free; real ops cost"
+        - "Ordering per key from the log, not from a mailbox; durable and replayable, higher latency"
+  notes:
+    - "**Pick threads and locks** for a little shared state inside one process."
+    - "**Pick channels** for producer/consumer pipelines where workers have no identity."
+    - "**Pick stateless services and a database** when the work is mostly CRUD and queries."
+    - "**Pick Durable Entities or a workflow engine** when every step must survive crashes and you can accept higher latency."
+    - "**Pick Kafka partitions** when per-key ordering must be durable and replayable, and millisecond latency is not required."
+
+resources:
+  - url: https://learn.microsoft.com/en-us/dotnet/orleans/overview
+    title: Microsoft Orleans documentation
+    why: "virtual actors, grain lifecycle, persistence, reentrancy and deployment for .NET."
+  - url: https://getakka.net/articles/intro/what-are-actors.html
+    title: Akka.NET — What are actors?
+    why: a clear conceptual introduction, then supervision, clustering and persistence in .NET.
+  - url: https://doc.akka.io/libraries/akka-core/current/typed/guide/actors-intro.html
+    title: Akka — Introduction to actors
+    why: "the JVM reference implementation's guide, including message delivery and ordering guarantees."
+  - url: https://www.erlang.org/doc/system/sup_princ.html
+    title: Erlang/OTP — Supervisor behaviour
+    why: "the original supervision model: strategies, restart intensity and child specs."
+  - url: https://docs.ray.io/en/latest/ray-core/actors.html
+    title: Ray — Actors
+    why: "Python actors at cluster scale, with named actors and concurrency options."
