@@ -252,6 +252,7 @@
     panel = document.createElement('aside');
     panel.className = 'term-panel';
     panel.hidden = true;
+    panel.tabIndex = -1;   // clicking plain text focuses the panel, not <body>, so its keys keep working
     panel.setAttribute('role', 'dialog');
     panel.setAttribute('aria-modal', 'true');
     panel.setAttribute('aria-labelledby', 'tp-title');
@@ -285,7 +286,7 @@
       if (e.key === 'Tab') {                            // keep focus inside the dialog
         const f = [...panel.querySelectorAll('button, a[href], [tabindex="0"]')].filter(el => el.offsetParent !== null);
         if (!f.length) return;
-        if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f.at(-1).focus(); }
+        if (e.shiftKey && (document.activeElement === f[0] || document.activeElement === panel)) { e.preventDefault(); f.at(-1).focus(); }
         else if (!e.shiftKey && document.activeElement === f.at(-1)) { e.preventDefault(); f[0].focus(); }
       }
     });
