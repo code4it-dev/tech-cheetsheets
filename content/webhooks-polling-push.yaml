@@ -1,1092 +1,1092 @@
-title: "Webhooks, polling, SSE & SignalR"
-slug: webhooks-polling-push
-tagline: Ask again and again, or get told once. Every real-time feature is a choice between the two.
-asof: "Dec 2026 · ASP.NET Core 10+ (`TypedResults.ServerSentEvents`), ASP.NET Core SignalR, FastAPI 0.135+ (`fastapi.sse`), Standard Webhooks spec"
-description: "Webhooks, polling, SSE & SignalR cheatsheet: how to get an update to a client — short and long polling, signed webhooks with retries and dedup, server-sent events with Last-Event-ID, WebSockets, SignalR hubs and backplanes — and how to choose."
-aliases:
-  - "Webhooks, polling, SSE & SignalR"
-  - webhooks
-  - Webhooks
-  - server-sent events
-  - Server-sent events
-  - Server-Sent Events
-  - SSE
-  - EventSource
-  - long polling
-  - Long polling
-  - short polling
-  - WebSockets
-  - WebSocket
-  - SignalR
-  - ASP.NET Core SignalR
-  - Azure SignalR Service
-keywords:
-  - real-time
-  - push
-  - webhooks
-  - server-sent events
-  - websockets
-  - signalr
-  - long polling
-  - hmac
-  - notifications
-  - streaming
-category: "APIs & integration"
-related:
-  - transactional-event-log
-  - idempotency
-  - retry-backoff-jitter
-  - reverse-proxy
-  - load-balancing
-  - http-caching
-  - fan-out
-  - redis
-
-overview:
-  - "Something changed on the server — order 42 shipped, a build finished, a payment cleared — and someone else needs to know. The client can **ask** (polling), or the server can **tell** (push). Asking is simple and stateless but either wasteful or slow; telling is instant but needs a connection that stays open or an endpoint that someone else calls."
-  - "There are five common shapes. **Short polling** repeats a cheap `GET`. **Long polling** sends a `GET` that the server holds open until there is news. **Server-sent events** (SSE) keep one HTTP response open and stream events down it. **WebSockets** upgrade a connection into a two-way pipe. **Webhooks** flip the roles entirely: the server makes an HTTP `POST` to another server. **SignalR** is a .NET library that wraps WebSockets, SSE and long polling behind one hub API, with groups, reconnects and scale-out."
-  - "The browser-facing options (polling, SSE, WebSockets, SignalR) deliver to a person looking at a screen; webhooks deliver to a machine that is not connected to you at all. The hard parts differ: for open connections it is proxies, load balancers, reconnects and fan-out across servers; for webhooks it is signatures, retries, duplicates and ordering."
-  - "This page compares them side by side. The receiving end of a webhook — store first, reply `202`, process later — is the subject of the Transactional event log page; duplicates in general are covered on Idempotency & deduplication, and retry schedules on Retry, backoff & jitter."
-
-architecture:
-  svg: webhooks-polling-push/architecture.svg
-  alt: An orders service delivering one update five ways - short polling and long polling initiated by a browser, server-sent events and WebSockets pushing to a browser, and a signed webhook POST to a partner server
-  caption: "Pull: the client opens a request each time. Push: one long-lived connection (SSE, WebSockets, SignalR) or a call to the other side's endpoint (webhooks)."
-
-howItWorks:
-  - md: "The first animation follows one event — `order 42 shipped` at t = 4 s — to four browser clients at once, including a dropped stream that resumes without losing anything. The second follows the same event to a partner's server as a webhook, through a timeout, a retry and a duplicate."
-  - note: a short poll is late by half its interval on average. every time, forever.
-  - anim:
-      id: anim-deliver
-      title: 1 · One update, four ways to the browser
-      svg: webhooks-polling-push/anim-deliver.svg
-      alt: Timeline of order 42 shipped reaching a short poller late, a long poller and a WebSocket instantly, and an SSE stream that drops and resumes with Last-Event-ID
-      steps:
-        - say: "At t = 0 four clients start following order 42. The short poller sends `GET /orders/42` with `If-None-Match` and gets `304 Not Modified` — no body, a few bytes. The long poller asks for changes `after=c17` and the server <em>holds</em> the request. The `EventSource` opens one streaming response, and the WebSocket upgrades with `101` and stays open."
-          show: [ dl-sp1, dl-lp1, dl-sb1, dl-wopen, dl-wb ]
-        - say: "At t = 4 s the order ships. The change feed records it at cursor `c18`. Nothing has been sent yet — what happens next depends entirely on how each client is connected."
-          show: [ dl-ev ]
-        - say: "The long poll was already waiting, so the server completes it right away: `200` with the change and the new cursor `c18`. Latency is just the network round trip."
-          show: [ dl-lp2 ]
-          hl: [ dl-l2 ]
-        - say: "The client immediately sends the next request, `after=c18`. The cursor is what makes this safe: anything that happens between the response and the next request is still returned by the next call, in order, exactly once."
-          show: [ dl-lp3 ]
-        - say: "The SSE stream simply writes an event on the open response: `id: 18`, `event: order`, `data: {…shipped…}`. No new request, no headers, a few dozen bytes."
-          show: [ dl-se18 ]
-          unhl: [ dl-l2 ]
-          hl: [ dl-l3 ]
-        - say: "The WebSocket gets a frame too — with SignalR it arrives as a call to the client method `OrderUpdated`. Because the pipe is full duplex, the client can answer on the same socket (`ack 18`) without opening anything new."
-          show: [ dl-wpush, dl-wack ]
-          unhl: [ dl-l3 ]
-          hl: [ dl-l4 ]
-        - say: "At t = 8 s the SSE connection drops — a proxy idle timeout, a phone switching networks. Half a second later a tracking number is added to the order as event `19`, while this client is not connected."
-          show: [ dl-sdrop ]
-          unhl: [ dl-l4 ]
-          hl: [ dl-l3 ]
-        - say: "`EventSource` reconnects by itself after the `retry:` delay the server sent (1 s here) and adds the header `Last-Event-ID: 18` — the id of the last event it saw."
-          show: [ dl-sre, dl-sb2 ]
-        - say: "The server replays everything after 18 before going live again, so event `19` arrives late but not lost. That only works if the server keeps a short history addressable by id; an in-memory broadcast cannot do it."
-          show: [ dl-se19 ]
-        - say: "At t = 10 s the short poller finally asks again and gets `200` — 6 s after the event. With a 10 s interval the average delay is 5 s, and halving it doubles the request rate for every client, changed or not."
-          show: [ dl-sp2, dl-splag ]
-          unhl: [ dl-l3 ]
-          hl: [ dl-l1 ]
-          text:
-            dl-v: "short poll: 6 s late · long poll, SSE, WebSocket: instant · SSE resumed with no gap"
-          fill:
-            dl-verd: "#e3eedc"
-            dl-v: "#2f6b3f"
-
-  - heading: Webhooks, server to server
-    id: webhook-delivery
-  - md: "A webhook is a push to someone who is not connected to you: the provider calls an HTTPS endpoint the receiver registered. The provider owns retries; the receiver owns proving the call is genuine, ignoring duplicates and answering fast. Every serious provider documents **at-least-once** delivery and **no ordering guarantee**."
-  - note: verify, dedup, store, 2xx. do the actual work after you have answered.
-  - anim:
-      id: anim-webhook
-      title: 2 · A webhook delivery, with a timeout, a retry and a duplicate
-      svg: webhooks-polling-push/anim-webhook.svg
-      alt: A signed webhook times out, is retried with backoff, passes HMAC, timestamp and event-id checks, is acknowledged in 20 ms and processed by a worker; a later duplicate is answered without work
-      steps:
-        - say: "The shop platform emits `evt_7Q`, type `order.shipped`. The body is thin — `{id, type, order_id: 42}` — and it is signed: `v1 = HMAC-SHA256(secret, \"evt_7Q.\" + timestamp + \".\" + body)`, sent in the `webhook-id`, `webhook-timestamp` and `webhook-signature` headers."
-          show: [ wh-m1 ]
-          hl: [ wh-prov ]
-          text:
-            wh-provt2: "signed v1=9f3a…"
-        - say: "Attempt #1 lands during a deploy and gets no answer before the sender's timeout. From the sender's side a timeout is indistinguishable from \"received but slow\", so it must retry — and the receiver may well get the same event twice."
-          move: { wh-m1: [ 250, 0 ] }
-          unhl: [ wh-prov ]
-          hl: [ wh-recv ]
-          text:
-            wh-recvt: deploy in progress
-            wh-recvt2: no answer
-            wh-r1: "#1 0 s     timeout"
-          fill:
-            wh-r1: "#c53b3b"
-        - say: "The provider schedules attempt #2 with exponential backoff plus jitter, so a receiver that was down is not hit by every queued delivery at the same instant. The event id stays the same on every attempt; the timestamp and signature are fresh."
-          hide: [ wh-m1 ]
-          show: [ wh-m2 ]
-          unhl: [ wh-recv ]
-          hl: [ wh-prov ]
-          text:
-            wh-provt2: next try in ~30 s
-            wh-recvt: waiting
-            wh-recvt2: " "
-        - say: "Attempt #2 arrives. The receiver reads the **raw bytes** of the body and recomputes the HMAC with the shared secret, comparing in constant time. Parsing and re-serialising the JSON first would change whitespace or key order and break the signature."
-          move: { wh-m2: [ 250, 0 ] }
-          unhl: [ wh-prov ]
-          hl: [ wh-chk ]
-          text:
-            wh-provt2: waiting for 2xx
-            wh-c1: "1 HMAC(raw body) ✓"
-          fill:
-            wh-c1: "#2f6b3f"
-        - say: "Then the timestamp: it is part of the signed string, so it cannot be altered, and a request older than the tolerance (5 minutes is a common choice) is rejected. That stops an attacker who captured a valid request from replaying it next week."
-          text:
-            wh-c2: "2 timestamp ≤ 5 min ✓"
-          fill:
-            wh-c2: "#2f6b3f"
-        - say: "Finally the event id. `evt_7Q` has not been seen, so it is inserted under a unique key and the raw payload goes onto a queue — the same insert both records the id and claims the work."
-          show: [ wh-st2 ]
-          unhl: [ wh-chk ]
-          hl: [ wh-store ]
-          text:
-            wh-c3: "3 event id unseen ✓"
-            wh-recvt: stored, enqueued
-            wh-qt: evt_7Q
-          fill:
-            wh-c3: "#2f6b3f"
-        - say: "The endpoint replies `202` in 20 ms. Nothing slow happened inside the request, so the sender's timeout is never at risk again. This is the store-first door described on the Transactional event log page."
-          hide: [ wh-m2 ]
-          unhl: [ wh-store ]
-          hl: [ wh-recv ]
-          text:
-            wh-recvt2: 202 in 20 ms
-            wh-r2: "#2 +30 s   202"
-            wh-provt2: delivered
-          fill:
-            wh-r2: "#2f6b3f"
-        - say: "A worker picks up `evt_7Q`. The payload was thin, so it calls `GET /orders/42` on the shop API and acts on the **current** state — which also makes out-of-order or stale events harmless."
-          unhl: [ wh-recv ]
-          hl: [ wh-ord, wh-q ]
-          text:
-            wh-qt: empty
-            wh-qt2: processed 7Q
-            wh-ot: "GET /orders/42 → shipped"
-            wh-ot2: "order 42: shipped, mail sent"
-          fill:
-            wh-ot2: "#2f6b3f"
-        - say: "Hours later the provider sends `evt_7Q` again — its own worker crashed before recording the `202`. The signature and timestamp are valid, but the id is already in the table: answer `200` and do nothing."
-          show: [ wh-m3 ]
-          move: { wh-m3: [ 250, 0 ] }
-          unhl: [ wh-ord, wh-q ]
-          hl: [ wh-chk ]
-          text:
-            wh-c3: "3 event id seen → 200"
-            wh-r3: "#3 resend  200"
-            wh-recvt2: "200, no work"
-          fill:
-            wh-c3: "#c53b3b"
-        - say: "Answer `2xx` for duplicates, never `409` — any non-2xx tells the provider to keep retrying. The receiver is correct no matter how many times, or in which order, the event arrives."
-          unhl: [ wh-chk ]
-          text:
-            wh-v: "verify the bytes, check the clock, dedup by id, answer fast, work later"
-          fill:
-            wh-verd: "#e3eedc"
-            wh-v: "#2f6b3f"
-
-  - heading: Choosing between them
-    id: choosing
-  - table:
-      columns: [ Approach, Direction, Typical latency, Infra cost, Browser support, Through proxies and firewalls, Best for ]
-      rows:
-        - cells:
-            - "**Short polling**"
-            - client pulls
-            - interval ÷ 2 on average
-            - "one request per client per interval, changed or not"
-            - everywhere
-            - "everywhere — plain requests"
-            - "slow-changing data, few clients, a quick first version"
-        - cells:
-            - "**Long polling**"
-            - client pulls, server holds
-            - one round trip
-            - "a parked request per client; a new request after every event"
-            - everywhere
-            - "good, if the hold is below proxy idle timeouts"
-            - "fallback transport, restrictive networks, simple change feeds"
-        - cells:
-            - "**Webhooks**"
-            - server → server
-            - seconds (plus retries)
-            - "an outbound delivery queue; a public endpoint on the receiver"
-            - "n/a — needs a server"
-            - "receiver must be reachable from the internet"
-            - "integrations between companies: payments, SaaS events"
-        - cells:
-            - "**Server-sent events**"
-            - server → client
-            - instant
-            - "one open response per client; plain HTTP"
-            - "all modern browsers (`EventSource`)"
-            - "good; turn proxy buffering off"
-            - "feeds, notifications, progress, LLM token streams"
-        - cells:
-            - "**WebSockets**"
-            - both ways
-            - instant
-            - "one open socket per client; upgrade-aware proxies and LBs"
-            - all modern browsers
-            - "usually; some corporate proxies break the upgrade"
-            - "chat, collaboration, games, high-rate two-way traffic"
-        - cells:
-            - "**SignalR**"
-            - both ways (RPC style)
-            - instant
-            - "as WebSockets, plus a backplane or Azure SignalR Service to scale out"
-            - "JS, .NET, Java, Swift clients"
-            - "best of the three — falls back to SSE, then long polling"
-            - ".NET apps that want groups, reconnects and fallback for free"
-  - md: |-
-      #### Fan-out and scale
-      Pull scales like any HTTP API: stateless, cacheable (an `ETag` makes an unchanged poll a `304`), easy to load-balance. Push moves the cost to **open connections** — memory per socket, file descriptors, idle timeouts on every hop — and to **fan-out**: one event may need to reach 10,000 connections spread over 20 servers. That needs a backplane (Redis pub/sub or a managed service) so any server can publish to clients connected to another, and some way to know who is online (presence). The same write-time-versus-read-time trade-off is the subject of Fan-out on write vs fan-out on read; slow consumers on a busy socket are a Backpressure problem.
-
-concepts:
-  - term: Short polling
-    short: The client repeats a plain request on a timer. Simple and stateless; average latency is half the interval and most requests return nothing new.
-    see: [ Long polling, Connections per server, HTTP caching ]
-    detail: |
-      Every client asks "anything new?" every N seconds. The server needs no state about clients, any instance can answer, and caches and CDNs work normally.
-
-      The costs are arithmetic. With interval `T`, an event waits `T/2` on average and up to `T`. Requests per second is `clients ÷ T`, regardless of whether anything changed: 50,000 open tabs polling every 5 s is 10,000 req/s of mostly-empty answers.
-
-      #### Make it cheap
-      - Return an `ETag` (a version or hash) and let the client send `If-None-Match`; an unchanged resource becomes `304 Not Modified` with no body. See HTTP caching.
-      - Serve the version check from a cache, not the database.
-      - Add jitter to the interval so clients that started together do not poll in lockstep.
-      - Honour `Retry-After` and back off when the tab is hidden (`document.visibilityState`).
-
-      #### Common values
-      | Use | Interval |
-      | --- | --- |
-      | dashboard tiles | 15–60 s |
-      | job status after submit | 1–5 s, backing off |
-      | partner sync without webhooks | 1–15 min |
-
-  - term: Long polling
-    short: The client sends a request that the server holds open until there is news or a timeout; the client then immediately asks again, passing a cursor.
-    see: [ Short polling, Transport negotiation, Heartbeats ]
-    detail: |
-      Long polling turns waiting into latency of one round trip, using nothing but ordinary HTTP. The server parks the request; when an event arrives, or the hold time expires, it answers (`200` with changes, or `204`/empty on timeout) and the client re-polls at once.
-
-      #### The cursor is the important part
-      Between one response and the next request there is a gap. If the client asks "what's new?" it can miss events in that gap or see them twice. If it asks "what happened **after c18**?", the server returns everything since then, in order. The cursor is a sequence number or an opaque token from a change feed — the same idea as Kafka offsets or SSE event ids.
-
-      #### Common values
-      | Setting | Typical |
-      | --- | --- |
-      | server hold time | 20–60 s, below every proxy's idle timeout |
-      | client timeout | hold time + 10 s |
-      | SignalR `LongPolling.PollTimeout` | 90 s (default) |
-      | after a network error | back off with jitter, keep the cursor |
-
-      #### How it relates
-      - It is the last-resort transport of SignalR's **Transport negotiation**.
-      - Each parked request still occupies a connection and, on thread-per-request servers, a thread; async servers handle it fine.
-
-  - term: Webhooks
-    short: The provider makes an HTTP POST to a URL the receiver registered whenever an event happens. Server to server, at-least-once, unordered.
-    see: [ Webhook signature, Delivery retries, Dedup by event id, Thin webhooks, Transactional event log (ingestion outbox) ]
-    detail: |
-      Webhooks invert the integration: instead of a partner polling your API, they register `https://partner.example/hooks/orders` and you call it. The receiver needs a public HTTPS endpoint; the provider needs a durable delivery queue.
-
-      #### The contract to assume, whatever the docs say
-      - **At-least-once**: retries after timeouts mean duplicates. Deduplicate by event id.
-      - **No ordering**: a retry of event 1 can arrive after event 2. Use a sequence or `updated_at`, or fetch current state.
-      - **Fast acknowledgement**: answer `2xx` within seconds; senders commonly time out after 10–30 s and retry.
-      - **Authenticity is your job**: anyone can POST to a public URL. Verify the signature.
-
-      #### Receiver checklist
-      1. Read the raw body; verify signature and timestamp.
-      2. Store the event id and payload atomically in one durable inbox row under a unique key; an existing row means it was already accepted.
-      3. Only after that transaction commits, answer `2xx` (`200` for a duplicate).
-      4. Process asynchronously, idempotently.
-
-      Step 3 is the whole of the Transactional event log page.
-
-  - term: Webhook signature
-    short: "An HMAC over the timestamp, the event id and the raw body, sent in a header, so the receiver can prove the call came from the provider and was not replayed."
-    see: [ Webhooks, Dedup by event id, Endpoint verification ]
-    detail: |
-      Provider and receiver share a secret. The provider computes `HMAC-SHA256(secret, signed_content)` and sends it; the receiver recomputes and compares. In the Standard Webhooks spec the signed content is `msg_id.timestamp.payload` and the header looks like `webhook-signature: v1,<base64>`; Stripe and GitHub use their own header names but the same idea.
-
-      #### Three details that matter
-      - **Raw bytes**: compute over the body exactly as received. Deserialising and re-serialising JSON changes spacing and key order.
-      - **Constant-time compare**: `CryptographicOperations.FixedTimeEquals` in .NET, `hmac.compare_digest` in Python. A normal `==` leaks how many leading bytes matched.
-      - **Timestamp in the signed string**: reject requests outside a tolerance window to stop replays. Stripe's libraries default to 5 minutes.
-
-      #### Rotation
-      Allow several signatures in one header (the spec separates them with spaces) so the provider can sign with old and new secrets during a rotation, and the receiver accepts either.
-
-      Asymmetric signatures (Ed25519, the spec's `v2a`) let receivers verify with a public key, so a leaked receiver config cannot forge events.
-
-  - term: Dedup by event id
-    short: The receiver records each event id under a unique key and treats a repeat as already done. The id is the provider's, stable across retries.
-    see: [ Webhooks, Delivery retries, Idempotency & deduplication ]
-    detail: |
-      Duplicates are normal: a timeout, a lost response, a provider crash before it recorded success. The fix is to make the *effect* happen once, not the delivery.
-
-      ```sql
-      INSERT INTO webhook_inbox (source, event_id, payload, received_at)
-      VALUES ('shop', 'evt_7Q', $1, now())
-      ON CONFLICT (source, event_id) DO NOTHING;   -- 0 rows = duplicate → 200
-      ```
-
-      Scope the key by source (two providers can both send `evt_1`). Keep the ids for at least the provider's retry window — days, not minutes — and if you dedup in Redis with a TTL, remember the TTL is your guarantee.
-
-      Answer duplicates with `200` (or `202`), never `409` or `400`: any non-2xx is read as "try again".
-
-      #### How it relates
-      - The general theory — idempotency keys, dedup windows, the inbox pattern — is on Idempotency & deduplication.
-      - Dedup at the door does not protect side effects inside your processor; those need their own idempotency.
-
-  - term: Delivery retries
-    short: When the receiver fails or times out, the provider tries again on a growing schedule for hours or days, then gives up and alerts.
-    see: [ Webhooks, Dedup by event id, Thin webhooks ]
-    detail: |
-      Retries are a property of the provider's delivery system: a durable queue of pending deliveries with `next_attempt_at`, not an in-memory retry loop around `HttpClient`. Only `2xx` counts as delivered.
-
-      #### Typical policies
-      | Provider / spec | Behaviour |
-      | --- | --- |
-      | Standard Webhooks (recommendation) | exponential backoff with jitter over about three days |
-      | Stripe (live mode) | retries for up to three days |
-      | GitHub | no automatic redelivery; redeliver manually or via API |
-
-      #### Status codes a good sender treats specially
-      - `410 Gone`: disable the endpoint.
-      - `429`, `502`, `504`: slow down; honour `Retry-After`.
-      - `3xx`: a failure — do not follow redirects silently.
-
-      Retries reorder events: attempt #3 of event 1 can land after event 2. Never assume arrival order equals event order.
-
-      Schedules, jitter and retry storms in general: Retry, backoff & jitter.
-
-  - term: Thin webhooks
-    short: The payload carries only an id and type; the receiver calls the provider's API for the current state. Smaller, safer and immune to ordering problems.
-    see: [ Webhooks, Delivery retries, Dedup by event id ]
-    detail: |
-      A **fat** webhook carries the whole object (`order` with lines, address, status). A **thin** one carries `{ "id": "evt_7Q", "type": "order.shipped", "order_id": 42 }` and the receiver fetches `GET /orders/42`.
-
-      #### Why thin is often better
-      - **Ordering stops mattering**: you always act on the latest state, so a late `order.updated` cannot overwrite a newer one.
-      - **Less sensitive data in flight** and in your logs; access goes through the API's normal authorisation.
-      - **Schema evolution** happens in the API, not in N payload versions.
-
-      #### The cost
-      One extra API call per event, and a dependency on the provider's API being up — and its rate limits. A middle ground is thin-plus: id, type and the few fields almost every consumer needs.
-
-      Thin events pair naturally with **Dedup by event id** and with "fetch then upsert" processors that are idempotent by construction.
-
-  - term: Endpoint verification
-    short: Before sending real events, the provider proves the URL belongs to someone who wants them, usually by sending a challenge the endpoint must echo.
-    see: [ Webhooks, Webhook signature ]
-    detail: |
-      Without it, anyone could register a victim's URL and turn the provider into a traffic cannon. Verification also confirms the receiver holds the right secret.
-
-      #### Real examples
-      | Provider | Mechanism |
-      | --- | --- |
-      | Slack Events API | `url_verification` event; reply with its `challenge` value |
-      | Microsoft Graph change notifications | `validationToken` query parameter; reply `200` with it as `text/plain` |
-      | Standard Webhooks | optional endpoint-verification extension |
-
-      Handle the challenge before your signature and dedup logic, keep it fast, and never echo arbitrary input into an HTML response.
-
-      Production checklist for the receiving side as a whole: HTTPS only, signature verified, timestamp checked, ids deduplicated, `2xx` in milliseconds, failures visible on a dashboard.
-
-  - term: Server-sent events
-    short: One long-lived HTTP response with `Content-Type text/event-stream`, on which the server writes events as text. One-way, auto-reconnecting, plain HTTP.
-    see: [ Last-Event-ID, Heartbeats, WebSockets, Reverse proxy ]
-    detail: |
-      The client sends an ordinary `GET`; the server answers `200` with `Content-Type: text/event-stream` and never finishes the body. Each event is a few `field: value` lines followed by a blank line:
-
-      ```
-      id: 18
-      event: order
-      data: {"orderId":42,"status":"shipped"}
-
-      ```
-
-      In the browser, `EventSource` parses the stream, dispatches events by name, and **reconnects on its own**. Because it is plain HTTP, cookies, CORS and HTTP/2 work as usual. Only text, only server → client: client messages go over normal requests.
-
-      #### Connection limits
-      | Protocol | Limit |
-      | --- | --- |
-      | HTTP/1.1 | 6 connections per browser + domain, across all tabs |
-      | HTTP/2 | streams negotiated per connection (MDN: defaults to 100) |
-
-      Over HTTP/1.1, a seventh tab with an open stream stalls everything else on that origin. Serve SSE over HTTP/2 or share one stream across tabs.
-
-      #### Operational must-haves
-      Turn proxy buffering off (`X-Accel-Buffering: no`, see Reverse proxy), disable response compression on the route, and send a periodic comment or heartbeat so idle timeouts do not cut the stream.
-
-  - term: Last-Event-ID
-    short: The header `EventSource` adds when it reconnects, carrying the id of the last event it received, so the server can replay what was missed.
-    see: [ Server-sent events, Long polling ]
-    detail: |
-      Each event may carry `id: <value>`. The browser remembers the last one; after a drop it waits the `retry:` interval (milliseconds, set by the server) and reconnects with `Last-Event-ID: 18`. The server should then send everything after 18 before switching to live events.
-
-      #### For this to work
-      - Ids must be ordered positions in a history — a sequence number, a log offset — not random GUIDs.
-      - The server needs that history for at least the longest expected disconnection (a table, a Redis Stream, a broker topic). A pure in-memory broadcast cannot replay.
-      - If the id is too old, send a "reset" event and let the client reload full state.
-
-      #### Fields at a glance
-      | Field | Meaning |
-      | --- | --- |
-      | `id:` | sets the last event id |
-      | `event:` | event name for `addEventListener` |
-      | `data:` | payload; several lines are joined with `\n` |
-      | `retry:` | reconnection delay in ms |
-      | `: text` | comment, ignored (handy as heartbeat) |
-
-      It is the same cursor idea as in **Long polling**, carried by the protocol.
-
-  - term: WebSockets
-    short: An HTTP request that upgrades (`101 Switching Protocols`) into a persistent, full-duplex, message-framed TCP pipe between client and server.
-    see: [ Heartbeats, Sticky sessions, Server-sent events, SignalR hub ]
-    detail: |
-      The client sends `GET` with `Upgrade: websocket` and `Connection: Upgrade`; the server replies `101` and from then on both sides exchange **frames** — text, binary, ping/pong, close — in either direction at any time. Standardised in RFC 6455.
-
-      #### What you get
-      Lowest per-message overhead, true two-way traffic, binary payloads. What you do *not* get: request/response semantics, reconnects, message ids, routing to "all users following order 42". You build those, or use SignalR.
-
-      #### What every hop must do
-      | Component | Requirement |
-      | --- | --- |
-      | reverse proxy | forward `Upgrade`/`Connection`, long read timeout |
-      | load balancer | support upgrades; idle timeout above heartbeat |
-      | servers | async I/O; memory per socket |
-      | scale-out | the socket lives on one server — route by connection |
-
-      Corporate proxies that only understand HTTP sometimes break the upgrade; `wss://` (TLS) gets through far more often than `ws://`.
-
-      #### How it relates
-      - Choose **Server-sent events** if traffic is one-way; they are simpler to run.
-      - gRPC offers bidirectional streaming over HTTP/2 for service-to-service traffic.
-
-  - term: Heartbeats
-    short: Small periodic messages on an idle connection that keep proxies from closing it and let each side detect a dead peer quickly.
-    see: [ WebSockets, Server-sent events, SignalR hub ]
-    detail: |
-      A TCP connection can die silently: a phone loses signal, a NAT forgets the mapping. Without traffic nobody notices for minutes. And every proxy and load balancer on the path has an idle timeout that will cut a quiet connection.
-
-      #### Typical mechanisms
-      | Transport | Heartbeat |
-      | --- | --- |
-      | WebSocket | ping/pong control frames (server side) or app-level ping messages |
-      | SSE | a comment line `: ping` every 15–30 s |
-      | SignalR | server `KeepAliveInterval` 15 s; client considers server gone after 30 s |
-      | Python `websockets` | `ping_interval` 20 s, `ping_timeout` 20 s (defaults) |
-
-      The browser's WebSocket API cannot send ping frames from JavaScript, so browser apps that need client-side liveness checks send a small app-level message.
-
-      Rule of thumb: heartbeat interval well below the shortest idle timeout on the path, and a timeout of about twice the interval before declaring the peer dead.
-
-  - term: SignalR hub
-    short: ASP.NET Core's real-time abstraction. Clients and server call each other's methods by name over a persistent connection; SignalR handles transports, protocol and reconnects.
-    see: [ Transport negotiation, SignalR groups, Backplane, Heartbeats ]
-    detail: |
-      A hub is a class deriving from `Hub` (or `Hub<IClient>` for a strongly typed client interface). Clients invoke hub methods (`Follow(42)`); the server invokes client methods (`OrderUpdated(update)`) on one connection, a user, a group or everyone. Outside the hub — a background service, a message handler — inject `IHubContext<THub>` and send the same way.
-
-      #### Protocols
-      | Hub protocol | Notes |
-      | --- | --- |
-      | JSON (default) | readable; text frames |
-      | MessagePack | binary, smaller; add `Microsoft.AspNetCore.SignalR.Protocols.MessagePack` and call `AddMessagePackProtocol()` on both sides |
-
-      #### Defaults worth knowing
-      | Option | Default |
-      | --- | --- |
-      | server `KeepAliveInterval` | 15 s |
-      | server `ClientTimeoutInterval` | 30 s |
-      | client `WithAutomaticReconnect()` | retries after 0, 2, 10, 30 s, then stops |
-      | stateful reconnect | opt-in, .NET 8+ (`AllowStatefulReconnects`) |
-
-      Hub instances are transient: one per call. Do not store state on the hub; use a service or the connection's `Context.Items`.
-
-      Clients exist for JavaScript, .NET, Java and Swift; Python has only community clients.
-
-  - term: Transport negotiation
-    short: "A SignalR client first calls `/negotiate`, then picks the best transport both sides support: WebSockets, then server-sent events, then long polling."
-    see: [ SignalR hub, Long polling, Server-sent events, Sticky sessions ]
-    detail: |
-      `POST /hubs/orders/negotiate` returns a connection token and the transports the server allows. The client tries them in order of preference and falls back if one fails — useful behind proxies that block upgrades.
-
-      | Transport | Direction on the wire | Notes |
-      | --- | --- | --- |
-      | WebSockets | full duplex | preferred; best latency and memory |
-      | Server-sent events | server → client | client-to-server messages go as separate POSTs |
-      | Long polling | repeated GETs + POSTs | always works; `PollTimeout` 90 s |
-
-      #### Consequences
-      - Negotiate and connect are **separate HTTP requests**, so on a farm they must reach the same server: **Sticky sessions**, unless you use Azure SignalR Service or WebSockets only with `SkipNegotiation`.
-      - Restricting transports (`HttpTransportType.WebSockets`) removes the fallback: fine inside your own network, risky on the open internet.
-
-  - term: SignalR groups
-    short: Named sets of connections (e.g. `order-42`) that a server can broadcast to. Membership is per connection, in memory, and is lost on reconnect.
-    see: [ SignalR hub, Backplane, Connections per server ]
-    detail: |
-      `Groups.AddToGroupAsync(Context.ConnectionId, "order-42")` adds a connection; `Clients.Group("order-42").OrderUpdated(...)` sends to all members. Groups are cheap and created on first use.
-
-      #### The traps
-      - **Reconnect = new connection id.** After `Reconnected` fires, the client must re-join its groups (and fetch anything missed). Stateful reconnect softens short drops but is opt-in.
-      - **Authorise the join.** A `Follow(orderId)` hub method must check the caller may see that order; group names are not secrets.
-      - **Groups are per server.** Without a **Backplane**, a send reaches only members connected to the server that sent it.
-      - **No membership query.** SignalR does not tell you who is in a group; track presence yourself if you need it.
-
-      For one user on several devices, `Clients.User(userId)` targets all their connections (based on the authenticated user id).
-
-  - term: Sticky sessions
-    short: The load balancer routes every request of one connection to the same server. Required for SignalR negotiate-then-connect and long polling on a farm.
-    see: [ Transport negotiation, Backplane, L4 vs L7 load balancing ]
-    detail: |
-      SignalR needs the same process to handle all HTTP requests for a connection: the negotiate call, then the WebSocket — or, for SSE and long polling, a stream of separate requests. Round-robin would send them to servers that have never heard of the connection.
-
-      #### When you can skip them
-      | Setup | Sticky needed? |
-      | --- | --- |
-      | single server | no |
-      | Azure SignalR Service | no (the service handles it) |
-      | WebSockets only + `SkipNegotiation` | no |
-      | anything else, including a Redis backplane | yes |
-
-      Configure it at the balancer (cookie affinity such as App Service "ARR Affinity", or source-IP hashing). The price: uneven load after scale-out, because existing connections stay where they are; new servers only fill as clients reconnect.
-
-      More on affinity and its trade-offs: L4 vs L7 load balancing.
-
-  - term: Backplane
-    short: A pub/sub channel between app servers so a message sent on one server reaches clients connected to any server. Redis or Azure SignalR Service for SignalR.
-    see: [ SignalR groups, Sticky sessions, Connections per server, Redis ]
-    detail: |
-      Each server only knows its own connections. A backplane forwards every broadcast or group send to all servers, and each delivers to its local members.
-
-      ::anim backplane::
-
-      #### Options for SignalR
-      | Option | Notes |
-      | --- | --- |
-      | Redis (`Microsoft.AspNetCore.SignalR.StackExchangeRedis`) | self-hosted farms; keep Redis in the same data center; sticky sessions still required |
-      | Azure SignalR Service | holds the client connections itself; app servers keep a few connections to it; no sticky sessions |
-
-      ```csharp
-      builder.Services.AddSignalR()
-          .AddStackExchangeRedis(redisConnection, o =>
-              o.Configuration.ChannelPrefix = RedisChannel.Literal("shop"));
-      ```
-
-      Use a channel prefix per app if several apps share one Redis. Redis pub/sub is fire-and-forget: a server that is briefly disconnected misses messages, so clients still need a catch-up path after reconnecting.
-    anim:
-      key: backplane
-      title: A group send, without and with a backplane
-      svg: webhooks-polling-push/anim-backplane.svg
-      alt: Alice on server 1 and Bob on server 2 follow order 42; a group send from server 1 reaches only Alice until a Redis backplane forwards it to server 2
-      steps:
-        - say: "Alice's tab is connected to server 1, Bob's phone to server 2. Both called `Follow(42)`, so each server has a local group `order-42` — with one member each."
-          hl: [ bp-s1, bp-s2 ]
-        - say: "A handler on server 1 learns that order 42 shipped and calls `Clients.Group(\"order-42\").OrderUpdated(…)`."
-          show: [ bp-msg ]
-          unhl: [ bp-s2 ]
-        - say: "Without a backplane, server 1 delivers to the members it knows: Alice. Bob is connected and in the group — just on the other server — and receives nothing. No error anywhere."
-          unhl: [ bp-s1 ]
-          hl: [ bp-bob ]
-          text:
-            bp-at: "OrderUpdated ✓"
-            bp-bt: nothing arrives
-          fill:
-            bp-at: "#2f6b3f"
-            bp-bt: "#c53b3b"
-        - say: "Add a Redis backplane. Server 1 now publishes the group send to a Redis channel instead of only delivering it locally."
-          show: [ bp-redis ]
-          move: { bp-msg: [ 145, 78 ] }
-          unhl: [ bp-bob ]
-          text:
-            bp-bt: connected
-          fill:
-            bp-bt: "#5f6f66"
-        - say: "Every server is subscribed. Server 2 receives the message and delivers it to its local members of `order-42`: Bob gets the update too."
-          show: [ bp-msg2 ]
-          hl: [ bp-bob ]
-          text:
-            bp-bt: "OrderUpdated ✓"
-          fill:
-            bp-bt: "#2f6b3f"
-        - say: "Azure SignalR Service goes one step further: clients connect to the service, which holds every connection and does the fan-out, so app servers no longer need sticky sessions or a backplane."
-          unhl: [ bp-bob ]
-          text:
-            bp-v: "one publish, every server, every member: that is what a backplane buys"
-          fill:
-            bp-verd: "#e3eedc"
-            bp-v: "#2f6b3f"
-
-  - term: Connections per server
-    short: Push holds a connection per client for hours. Capacity is bounded by memory, file descriptors and idle timeouts, not by request rate.
-    see: [ Backplane, SignalR groups, Heartbeats ]
-    detail: |
-      A polling API is sized by requests per second; a push service by **concurrent connections** and **fan-out per event**. A mostly idle WebSocket costs little CPU but holds buffers, TLS state and a socket.
-
-      #### What to plan for
-      - **OS and runtime limits**: file descriptors (`ulimit -n`), ephemeral ports on proxies, Kestrel connection limits.
-      - **Reconnect storms**: a deploy or a network blip drops thousands of clients at once; jittered reconnect delays keep them from returning in the same second.
-      - **Graceful drain**: on shutdown, tell clients to reconnect elsewhere rather than killing sockets.
-      - **Fan-out cost**: one event to 10,000 members is 10,000 writes; slow clients need bounded send buffers, or they eat memory (a Backpressure problem).
-      - **Presence**: "who is online" is a separate store (often Redis with TTL'd keys refreshed by heartbeats), because connections come and go across servers.
-
-      #### Common values
-      | Measure | Watch |
-      | --- | --- |
-      | concurrent connections per instance | alert before your load-tested ceiling |
-      | reconnects per minute | spikes = network or deploy trouble |
-      | outbound queue per connection | growing = slow client |
-
-      Measure your own ceiling with a load test; published "connections per server" figures vary by orders of magnitude with message size and rate.
-
-commands:
-  heading: Essential code patterns
-  tocLabel: Code patterns
-  note: every push channel needs a catch-up path. the connection will drop.
-  groups:
-    - group: Short and long polling
-      items:
-        - lang: csharp
-          code: |-
-            app.MapGet("/orders/{id:int}", async (int id, HttpContext ctx, OrdersDb db) =>
-            {
-                var order = await db.Orders.FindAsync(id);
-                if (order is null) return Results.NotFound();
-
-                var etag = $"\"{order.Version}\"";
-                if (ctx.Request.Headers.IfNoneMatch == etag)
-                    return Results.StatusCode(StatusCodes.Status304NotModified);  // no body
-
-                ctx.Response.Headers.ETag = etag;
-                return Results.Ok(order);
-            });
-          what: "Short-poll endpoint with an `ETag`: an unchanged order costs a `304` with no body. Serve the version from a cache to make it cheaper still."
-        - lang: csharp
-          code: |-
-            var http = new HttpClient { Timeout = TimeSpan.FromSeconds(40) };   // > server hold (30 s)
-            var cursor = "c17";
-
-            while (!ct.IsCancellationRequested)
-            {
-                try
-                {
-                    using var resp = await http.GetAsync(
-                        $"https://api.example/orders/42/changes?after={cursor}&wait=30", ct);
-                    if (resp.StatusCode == HttpStatusCode.NoContent) continue;    // timed out: ask again
-
-                    resp.EnsureSuccessStatusCode();
-                    var page = await resp.Content.ReadFromJsonAsync<ChangePage>(ct);
-                    foreach (var change in page!.Changes) Apply(change);
-                    cursor = page.Next;                                            // never skip, never repeat
-                }
+title: "Webhooks, polling, SSE & SignalR"
+slug: webhooks-polling-push
+tagline: Ask again and again, or get told once. Every real-time feature is a choice between the two.
+asof: "Dec 2026 · ASP.NET Core 10+ (`TypedResults.ServerSentEvents`), ASP.NET Core SignalR, FastAPI 0.135+ (`fastapi.sse`), Standard Webhooks spec"
+description: "Webhooks, polling, SSE & SignalR cheatsheet: how to get an update to a client — short and long polling, signed webhooks with retries and dedup, server-sent events with Last-Event-ID, WebSockets, SignalR hubs and backplanes — and how to choose."
+aliases:
+  - "Webhooks, polling, SSE & SignalR"
+  - webhooks
+  - Webhooks
+  - server-sent events
+  - Server-sent events
+  - Server-Sent Events
+  - SSE
+  - EventSource
+  - long polling
+  - Long polling
+  - short polling
+  - WebSockets
+  - WebSocket
+  - SignalR
+  - ASP.NET Core SignalR
+  - Azure SignalR Service
+keywords:
+  - real-time
+  - push
+  - webhooks
+  - server-sent events
+  - websockets
+  - signalr
+  - long polling
+  - hmac
+  - notifications
+  - streaming
+category: "APIs & integration"
+related:
+  - transactional-event-log
+  - idempotency
+  - retry-backoff-jitter
+  - reverse-proxy
+  - load-balancing
+  - http-caching
+  - fan-out
+  - redis
+
+overview:
+  - "Something changed on the server — order 42 shipped, a build finished, a payment cleared — and someone else needs to know. The client can **ask** (polling), or the server can **tell** (push). Asking is simple and stateless but either wasteful or slow; telling is instant but needs a connection that stays open or an endpoint that someone else calls."
+  - "There are five common shapes. **Short polling** repeats a cheap `GET`. **Long polling** sends a `GET` that the server holds open until there is news. **Server-sent events** (SSE) keep one HTTP response open and stream events down it. **WebSockets** upgrade a connection into a two-way pipe. **Webhooks** flip the roles entirely: the server makes an HTTP `POST` to another server. **SignalR** is a .NET library that wraps WebSockets, SSE and long polling behind one hub API, with groups, reconnects and scale-out."
+  - "The browser-facing options (polling, SSE, WebSockets, SignalR) deliver to a person looking at a screen; webhooks deliver to a machine that is not connected to you at all. The hard parts differ: for open connections it is proxies, load balancers, reconnects and fan-out across servers; for webhooks it is signatures, retries, duplicates and ordering."
+  - "This page compares them side by side. The receiving end of a webhook — store first, reply `202`, process later — is the subject of the Transactional event log page; duplicates in general are covered on Idempotency & deduplication, and retry schedules on Retry, backoff & jitter."
+
+architecture:
+  svg: webhooks-polling-push/architecture.svg
+  alt: An orders service delivering one update five ways - short polling and long polling initiated by a browser, server-sent events and WebSockets pushing to a browser, and a signed webhook POST to a partner server
+  caption: "Pull: the client opens a request each time. Push: one long-lived connection (SSE, WebSockets, SignalR) or a call to the other side's endpoint (webhooks)."
+
+howItWorks:
+  - md: "The first animation follows one event — `order 42 shipped` at t = 4 s — to four browser clients at once, including a dropped stream that resumes without losing anything. The second follows the same event to a partner's server as a webhook, through a timeout, a retry and a duplicate."
+  - note: a short poll is late by half its interval on average. every time, forever.
+  - anim:
+      id: anim-deliver
+      title: 1 · One update, four ways to the browser
+      svg: webhooks-polling-push/anim-deliver.svg
+      alt: Timeline of order 42 shipped reaching a short poller late, a long poller and a WebSocket instantly, and an SSE stream that drops and resumes with Last-Event-ID
+      steps:
+        - say: "At t = 0 four clients start following order 42. The short poller sends `GET /orders/42` with `If-None-Match` and gets `304 Not Modified` — no body, a few bytes. The long poller asks for changes `after=c17` and the server <em>holds</em> the request. The `EventSource` opens one streaming response, and the WebSocket upgrades with `101` and stays open."
+          show: [ dl-sp1, dl-lp1, dl-sb1, dl-wopen, dl-wb ]
+        - say: "At t = 4 s the order ships. The change feed records it at cursor `c18`. Nothing has been sent yet — what happens next depends entirely on how each client is connected."
+          show: [ dl-ev ]
+        - say: "The long poll was already waiting, so the server completes it right away: `200` with the change and the new cursor `c18`. Latency is just the network round trip."
+          show: [ dl-lp2 ]
+          hl: [ dl-l2 ]
+        - say: "The client immediately sends the next request, `after=c18`. The cursor is what makes this safe: anything that happens between the response and the next request is still returned by the next call, in order, exactly once."
+          show: [ dl-lp3 ]
+        - say: "The SSE stream simply writes an event on the open response: `id: 18`, `event: order`, `data: {…shipped…}`. No new request, no headers, a few dozen bytes."
+          show: [ dl-se18 ]
+          unhl: [ dl-l2 ]
+          hl: [ dl-l3 ]
+        - say: "The WebSocket gets a frame too — with SignalR it arrives as a call to the client method `OrderUpdated`. Because the pipe is full duplex, the client can answer on the same socket (`ack 18`) without opening anything new."
+          show: [ dl-wpush, dl-wack ]
+          unhl: [ dl-l3 ]
+          hl: [ dl-l4 ]
+        - say: "At t = 8 s the SSE connection drops — a proxy idle timeout, a phone switching networks. Half a second later a tracking number is added to the order as event `19`, while this client is not connected."
+          show: [ dl-sdrop ]
+          unhl: [ dl-l4 ]
+          hl: [ dl-l3 ]
+        - say: "`EventSource` reconnects by itself after the `retry:` delay the server sent (1 s here) and adds the header `Last-Event-ID: 18` — the id of the last event it saw."
+          show: [ dl-sre, dl-sb2 ]
+        - say: "The server replays everything after 18 before going live again, so event `19` arrives late but not lost. That only works if the server keeps a short history addressable by id; an in-memory broadcast cannot do it."
+          show: [ dl-se19 ]
+        - say: "At t = 10 s the short poller finally asks again and gets `200` — 6 s after the event. With a 10 s interval the average delay is 5 s, and halving it doubles the request rate for every client, changed or not."
+          show: [ dl-sp2, dl-splag ]
+          unhl: [ dl-l3 ]
+          hl: [ dl-l1 ]
+          text:
+            dl-v: "short poll: 6 s late · long poll, SSE, WebSocket: instant · SSE resumed with no gap"
+          fill:
+            dl-verd: "#e3eedc"
+            dl-v: "#2f6b3f"
+
+  - heading: Webhooks, server to server
+    id: webhook-delivery
+  - md: "A webhook is a push to someone who is not connected to you: the provider calls an HTTPS endpoint the receiver registered. The provider owns retries; the receiver owns proving the call is genuine, ignoring duplicates and answering fast. Every serious provider documents **at-least-once** delivery and **no ordering guarantee**."
+  - note: verify, dedup, store, 2xx. do the actual work after you have answered.
+  - anim:
+      id: anim-webhook
+      title: 2 · A webhook delivery, with a timeout, a retry and a duplicate
+      svg: webhooks-polling-push/anim-webhook.svg
+      alt: A signed webhook times out, is retried with backoff, passes HMAC, timestamp and event-id checks, is acknowledged in 20 ms and processed by a worker; a later duplicate is answered without work
+      steps:
+        - say: "The shop platform emits `evt_7Q`, type `order.shipped`. The body is thin — `{id, type, order_id: 42}` — and it is signed: `v1 = HMAC-SHA256(secret, \"evt_7Q.\" + timestamp + \".\" + body)`, sent in the `webhook-id`, `webhook-timestamp` and `webhook-signature` headers."
+          show: [ wh-m1 ]
+          hl: [ wh-prov ]
+          text:
+            wh-provt2: "signed v1=9f3a…"
+        - say: "Attempt #1 lands during a deploy and gets no answer before the sender's timeout. From the sender's side a timeout is indistinguishable from \"received but slow\", so it must retry — and the receiver may well get the same event twice."
+          move: { wh-m1: [ 250, 0 ] }
+          unhl: [ wh-prov ]
+          hl: [ wh-recv ]
+          text:
+            wh-recvt: deploy in progress
+            wh-recvt2: no answer
+            wh-r1: "#1 0 s     timeout"
+          fill:
+            wh-r1: "#c53b3b"
+        - say: "The provider schedules attempt #2 with exponential backoff plus jitter, so a receiver that was down is not hit by every queued delivery at the same instant. The event id stays the same on every attempt; the timestamp and signature are fresh."
+          hide: [ wh-m1 ]
+          show: [ wh-m2 ]
+          unhl: [ wh-recv ]
+          hl: [ wh-prov ]
+          text:
+            wh-provt2: next try in ~30 s
+            wh-recvt: waiting
+            wh-recvt2: " "
+        - say: "Attempt #2 arrives. The receiver reads the **raw bytes** of the body and recomputes the HMAC with the shared secret, comparing in constant time. Parsing and re-serialising the JSON first would change whitespace or key order and break the signature."
+          move: { wh-m2: [ 250, 0 ] }
+          unhl: [ wh-prov ]
+          hl: [ wh-chk ]
+          text:
+            wh-provt2: waiting for 2xx
+            wh-c1: "1 HMAC(raw body) ✓"
+          fill:
+            wh-c1: "#2f6b3f"
+        - say: "Then the timestamp: it is part of the signed string, so it cannot be altered, and a request older than the tolerance (5 minutes is a common choice) is rejected. That stops an attacker who captured a valid request from replaying it next week."
+          text:
+            wh-c2: "2 timestamp ≤ 5 min ✓"
+          fill:
+            wh-c2: "#2f6b3f"
+        - say: "Finally the event id. `evt_7Q` has not been seen, so it is inserted under a unique key and the raw payload goes onto a queue — the same insert both records the id and claims the work."
+          show: [ wh-st2 ]
+          unhl: [ wh-chk ]
+          hl: [ wh-store ]
+          text:
+            wh-c3: "3 event id unseen ✓"
+            wh-recvt: stored, enqueued
+            wh-qt: evt_7Q
+          fill:
+            wh-c3: "#2f6b3f"
+        - say: "The endpoint replies `202` in 20 ms. Nothing slow happened inside the request, so the sender's timeout is never at risk again. This is the store-first door described on the Transactional event log page."
+          hide: [ wh-m2 ]
+          unhl: [ wh-store ]
+          hl: [ wh-recv ]
+          text:
+            wh-recvt2: 202 in 20 ms
+            wh-r2: "#2 +30 s   202"
+            wh-provt2: delivered
+          fill:
+            wh-r2: "#2f6b3f"
+        - say: "A worker picks up `evt_7Q`. The payload was thin, so it calls `GET /orders/42` on the shop API and acts on the **current** state — which also makes out-of-order or stale events harmless."
+          unhl: [ wh-recv ]
+          hl: [ wh-ord, wh-q ]
+          text:
+            wh-qt: empty
+            wh-qt2: processed 7Q
+            wh-ot: "GET /orders/42 → shipped"
+            wh-ot2: "order 42: shipped, mail sent"
+          fill:
+            wh-ot2: "#2f6b3f"
+        - say: "Hours later the provider sends `evt_7Q` again — its own worker crashed before recording the `202`. The signature and timestamp are valid, but the id is already in the table: answer `200` and do nothing."
+          show: [ wh-m3 ]
+          move: { wh-m3: [ 250, 0 ] }
+          unhl: [ wh-ord, wh-q ]
+          hl: [ wh-chk ]
+          text:
+            wh-c3: "3 event id seen → 200"
+            wh-r3: "#3 resend  200"
+            wh-recvt2: "200, no work"
+          fill:
+            wh-c3: "#c53b3b"
+        - say: "Answer `2xx` for duplicates, never `409` — any non-2xx tells the provider to keep retrying. The receiver is correct no matter how many times, or in which order, the event arrives."
+          unhl: [ wh-chk ]
+          text:
+            wh-v: "verify the bytes, check the clock, dedup by id, answer fast, work later"
+          fill:
+            wh-verd: "#e3eedc"
+            wh-v: "#2f6b3f"
+
+  - heading: Choosing between them
+    id: choosing
+  - table:
+      columns: [ Approach, Direction, Typical latency, Infra cost, Browser support, Through proxies and firewalls, Best for ]
+      rows:
+        - cells:
+            - "**Short polling**"
+            - client pulls
+            - interval ÷ 2 on average
+            - "one request per client per interval, changed or not"
+            - everywhere
+            - "everywhere — plain requests"
+            - "slow-changing data, few clients, a quick first version"
+        - cells:
+            - "**Long polling**"
+            - client pulls, server holds
+            - one round trip
+            - "a parked request per client; a new request after every event"
+            - everywhere
+            - "good, if the hold is below proxy idle timeouts"
+            - "fallback transport, restrictive networks, simple change feeds"
+        - cells:
+            - "**Webhooks**"
+            - server → server
+            - seconds (plus retries)
+            - "an outbound delivery queue; a public endpoint on the receiver"
+            - "n/a — needs a server"
+            - "receiver must be reachable from the internet"
+            - "integrations between companies: payments, SaaS events"
+        - cells:
+            - "**Server-sent events**"
+            - server → client
+            - instant
+            - "one open response per client; plain HTTP"
+            - "all modern browsers (`EventSource`)"
+            - "good; turn proxy buffering off"
+            - "feeds, notifications, progress, LLM token streams"
+        - cells:
+            - "**WebSockets**"
+            - both ways
+            - instant
+            - "one open socket per client; upgrade-aware proxies and LBs"
+            - all modern browsers
+            - "usually; some corporate proxies break the upgrade"
+            - "chat, collaboration, games, high-rate two-way traffic"
+        - cells:
+            - "**SignalR**"
+            - both ways (RPC style)
+            - instant
+            - "as WebSockets, plus a backplane or Azure SignalR Service to scale out"
+            - "JS, .NET, Java, Swift clients"
+            - "best of the three — falls back to SSE, then long polling"
+            - ".NET apps that want groups, reconnects and fallback for free"
+  - md: |-
+      #### Fan-out and scale
+      Pull scales like any HTTP API: stateless, cacheable (an `ETag` makes an unchanged poll a `304`), easy to load-balance. Push moves the cost to **open connections** — memory per socket, file descriptors, idle timeouts on every hop — and to **fan-out**: one event may need to reach 10,000 connections spread over 20 servers. That needs a backplane (Redis pub/sub or a managed service) so any server can publish to clients connected to another, and some way to know who is online (presence). The same write-time-versus-read-time trade-off is the subject of Fan-out on write vs fan-out on read; slow consumers on a busy socket are a Backpressure problem.
+
+concepts:
+  - term: Short polling
+    short: The client repeats a plain request on a timer. Simple and stateless; average latency is half the interval and most requests return nothing new.
+    see: [ Long polling, Connections per server, HTTP caching ]
+    detail: |
+      Every client asks "anything new?" every N seconds. The server needs no state about clients, any instance can answer, and caches and CDNs work normally.
+
+      The costs are arithmetic. With interval `T`, an event waits `T/2` on average and up to `T`. Requests per second is `clients ÷ T`, regardless of whether anything changed: 50,000 open tabs polling every 5 s is 10,000 req/s of mostly-empty answers.
+
+      #### Make it cheap
+      - Return an `ETag` (a version or hash) and let the client send `If-None-Match`; an unchanged resource becomes `304 Not Modified` with no body. See HTTP caching.
+      - Serve the version check from a cache, not the database.
+      - Add jitter to the interval so clients that started together do not poll in lockstep.
+      - Honour `Retry-After` and back off when the tab is hidden (`document.visibilityState`).
+
+      #### Common values
+      | Use | Interval |
+      | --- | --- |
+      | dashboard tiles | 15–60 s |
+      | job status after submit | 1–5 s, backing off |
+      | partner sync without webhooks | 1–15 min |
+
+  - term: Long polling
+    short: The client sends a request that the server holds open until there is news or a timeout; the client then immediately asks again, passing a cursor.
+    see: [ Short polling, Transport negotiation, Heartbeats ]
+    detail: |
+      Long polling turns waiting into latency of one round trip, using nothing but ordinary HTTP. The server parks the request; when an event arrives, or the hold time expires, it answers (`200` with changes, or `204`/empty on timeout) and the client re-polls at once.
+
+      #### The cursor is the important part
+      Between one response and the next request there is a gap. If the client asks "what's new?" it can miss events in that gap or see them twice. If it asks "what happened **after c18**?", the server returns everything since then, in order. The cursor is a sequence number or an opaque token from a change feed — the same idea as Kafka offsets or SSE event ids.
+
+      #### Common values
+      | Setting | Typical |
+      | --- | --- |
+      | server hold time | 20–60 s, below every proxy's idle timeout |
+      | client timeout | hold time + 10 s |
+      | SignalR `LongPolling.PollTimeout` | 90 s (default) |
+      | after a network error | back off with jitter, keep the cursor |
+
+      #### How it relates
+      - It is the last-resort transport of SignalR's **Transport negotiation**.
+      - Each parked request still occupies a connection and, on thread-per-request servers, a thread; async servers handle it fine.
+
+  - term: Webhooks
+    short: The provider makes an HTTP POST to a URL the receiver registered whenever an event happens. Server to server, at-least-once, unordered.
+    see: [ Webhook signature, Delivery retries, Dedup by event id, Thin webhooks, Transactional event log (ingestion outbox) ]
+    detail: |
+      Webhooks invert the integration: instead of a partner polling your API, they register `https://partner.example/hooks/orders` and you call it. The receiver needs a public HTTPS endpoint; the provider needs a durable delivery queue.
+
+      #### The contract to assume, whatever the docs say
+      - **At-least-once**: retries after timeouts mean duplicates. Deduplicate by event id.
+      - **No ordering**: a retry of event 1 can arrive after event 2. Use a sequence or `updated_at`, or fetch current state.
+      - **Fast acknowledgement**: answer `2xx` within seconds; senders commonly time out after 10–30 s and retry.
+      - **Authenticity is your job**: anyone can POST to a public URL. Verify the signature.
+
+      #### Receiver checklist
+      1. Read the raw body; verify signature and timestamp.
+      2. Store the event id and payload atomically in one durable inbox row under a unique key; an existing row means it was already accepted.
+      3. Only after that transaction commits, answer `2xx` (`200` for a duplicate).
+      4. Process asynchronously, idempotently.
+
+      Step 3 is the whole of the Transactional event log page.
+
+  - term: Webhook signature
+    short: "An HMAC over the timestamp, the event id and the raw body, sent in a header, so the receiver can prove the call came from the provider and was not replayed."
+    see: [ Webhooks, Dedup by event id, Endpoint verification ]
+    detail: |
+      Provider and receiver share a secret. The provider computes `HMAC-SHA256(secret, signed_content)` and sends it; the receiver recomputes and compares. In the Standard Webhooks spec the signed content is `msg_id.timestamp.payload` and the header looks like `webhook-signature: v1,<base64>`; Stripe and GitHub use their own header names but the same idea.
+
+      #### Three details that matter
+      - **Raw bytes**: compute over the body exactly as received. Deserialising and re-serialising JSON changes spacing and key order.
+      - **Constant-time compare**: `CryptographicOperations.FixedTimeEquals` in .NET, `hmac.compare_digest` in Python. A normal `==` leaks how many leading bytes matched.
+      - **Timestamp in the signed string**: reject requests outside a tolerance window to stop replays. Stripe's libraries default to 5 minutes.
+
+      #### Rotation
+      Allow several signatures in one header (the spec separates them with spaces) so the provider can sign with old and new secrets during a rotation, and the receiver accepts either.
+
+      Asymmetric signatures (Ed25519, the spec's `v2a`) let receivers verify with a public key, so a leaked receiver config cannot forge events.
+
+  - term: Dedup by event id
+    short: The receiver records each event id under a unique key and treats a repeat as already done. The id is the provider's, stable across retries.
+    see: [ Webhooks, Delivery retries, Idempotency & deduplication ]
+    detail: |
+      Duplicates are normal: a timeout, a lost response, a provider crash before it recorded success. The fix is to make the *effect* happen once, not the delivery.
+
+      ```sql
+      INSERT INTO webhook_inbox (source, event_id, payload, received_at)
+      VALUES ('shop', 'evt_7Q', $1, now())
+      ON CONFLICT (source, event_id) DO NOTHING;   -- 0 rows = duplicate → 200
+      ```
+
+      Scope the key by source (two providers can both send `evt_1`). Keep the ids for at least the provider's retry window — days, not minutes — and if you dedup in Redis with a TTL, remember the TTL is your guarantee.
+
+      Answer duplicates with `200` (or `202`), never `409` or `400`: any non-2xx is read as "try again".
+
+      #### How it relates
+      - The general theory — idempotency keys, dedup windows, the inbox pattern — is on Idempotency & deduplication.
+      - Dedup at the door does not protect side effects inside your processor; those need their own idempotency.
+
+  - term: Delivery retries
+    short: When the receiver fails or times out, the provider tries again on a growing schedule for hours or days, then gives up and alerts.
+    see: [ Webhooks, Dedup by event id, Thin webhooks ]
+    detail: |
+      Retries are a property of the provider's delivery system: a durable queue of pending deliveries with `next_attempt_at`, not an in-memory retry loop around `HttpClient`. Only `2xx` counts as delivered.
+
+      #### Typical policies
+      | Provider / spec | Behaviour |
+      | --- | --- |
+      | Standard Webhooks (recommendation) | exponential backoff with jitter over about three days |
+      | Stripe (live mode) | retries for up to three days |
+      | GitHub | no automatic redelivery; redeliver manually or via API |
+
+      #### Status codes a good sender treats specially
+      - `410 Gone`: disable the endpoint.
+      - `429`, `502`, `504`: slow down; honour `Retry-After`.
+      - `3xx`: a failure — do not follow redirects silently.
+
+      Retries reorder events: attempt #3 of event 1 can land after event 2. Never assume arrival order equals event order.
+
+      Schedules, jitter and retry storms in general: Retry, backoff & jitter.
+
+  - term: Thin webhooks
+    short: The payload carries only an id and type; the receiver calls the provider's API for the current state. Smaller, safer and immune to ordering problems.
+    see: [ Webhooks, Delivery retries, Dedup by event id ]
+    detail: |
+      A **fat** webhook carries the whole object (`order` with lines, address, status). A **thin** one carries `{ "id": "evt_7Q", "type": "order.shipped", "order_id": 42 }` and the receiver fetches `GET /orders/42`.
+
+      #### Why thin is often better
+      - **Ordering stops mattering**: you always act on the latest state, so a late `order.updated` cannot overwrite a newer one.
+      - **Less sensitive data in flight** and in your logs; access goes through the API's normal authorisation.
+      - **Schema evolution** happens in the API, not in N payload versions.
+
+      #### The cost
+      One extra API call per event, and a dependency on the provider's API being up — and its rate limits. A middle ground is thin-plus: id, type and the few fields almost every consumer needs.
+
+      Thin events pair naturally with **Dedup by event id** and with "fetch then upsert" processors that are idempotent by construction.
+
+  - term: Endpoint verification
+    short: Before sending real events, the provider proves the URL belongs to someone who wants them, usually by sending a challenge the endpoint must echo.
+    see: [ Webhooks, Webhook signature ]
+    detail: |
+      Without it, anyone could register a victim's URL and turn the provider into a traffic cannon. Verification also confirms the receiver holds the right secret.
+
+      #### Real examples
+      | Provider | Mechanism |
+      | --- | --- |
+      | Slack Events API | `url_verification` event; reply with its `challenge` value |
+      | Microsoft Graph change notifications | `validationToken` query parameter; reply `200` with it as `text/plain` |
+      | Standard Webhooks | optional endpoint-verification extension |
+
+      Handle the challenge before your signature and dedup logic, keep it fast, and never echo arbitrary input into an HTML response.
+
+      Production checklist for the receiving side as a whole: HTTPS only, signature verified, timestamp checked, ids deduplicated, `2xx` in milliseconds, failures visible on a dashboard.
+
+  - term: Server-sent events
+    short: One long-lived HTTP response with `Content-Type text/event-stream`, on which the server writes events as text. One-way, auto-reconnecting, plain HTTP.
+    see: [ Last-Event-ID, Heartbeats, WebSockets, Reverse proxy ]
+    detail: |
+      The client sends an ordinary `GET`; the server answers `200` with `Content-Type: text/event-stream` and never finishes the body. Each event is a few `field: value` lines followed by a blank line:
+
+      ```
+      id: 18
+      event: order
+      data: {"orderId":42,"status":"shipped"}
+
+      ```
+
+      In the browser, `EventSource` parses the stream, dispatches events by name, and **reconnects on its own**. Because it is plain HTTP, cookies, CORS and HTTP/2 work as usual. Only text, only server → client: client messages go over normal requests.
+
+      #### Connection limits
+      | Protocol | Limit |
+      | --- | --- |
+      | HTTP/1.1 | 6 connections per browser + domain, across all tabs |
+      | HTTP/2 | streams negotiated per connection (MDN: defaults to 100) |
+
+      Over HTTP/1.1, a seventh tab with an open stream stalls everything else on that origin. Serve SSE over HTTP/2 or share one stream across tabs.
+
+      #### Operational must-haves
+      Turn proxy buffering off (`X-Accel-Buffering: no`, see Reverse proxy), disable response compression on the route, and send a periodic comment or heartbeat so idle timeouts do not cut the stream.
+
+  - term: Last-Event-ID
+    short: The header `EventSource` adds when it reconnects, carrying the id of the last event it received, so the server can replay what was missed.
+    see: [ Server-sent events, Long polling ]
+    detail: |
+      Each event may carry `id: <value>`. The browser remembers the last one; after a drop it waits the `retry:` interval (milliseconds, set by the server) and reconnects with `Last-Event-ID: 18`. The server should then send everything after 18 before switching to live events.
+
+      #### For this to work
+      - Ids must be ordered positions in a history — a sequence number, a log offset — not random GUIDs.
+      - The server needs that history for at least the longest expected disconnection (a table, a Redis Stream, a broker topic). A pure in-memory broadcast cannot replay.
+      - If the id is too old, send a "reset" event and let the client reload full state.
+
+      #### Fields at a glance
+      | Field | Meaning |
+      | --- | --- |
+      | `id:` | sets the last event id |
+      | `event:` | event name for `addEventListener` |
+      | `data:` | payload; several lines are joined with `\n` |
+      | `retry:` | reconnection delay in ms |
+      | `: text` | comment, ignored (handy as heartbeat) |
+
+      It is the same cursor idea as in **Long polling**, carried by the protocol.
+
+  - term: WebSockets
+    short: An HTTP request that upgrades (`101 Switching Protocols`) into a persistent, full-duplex, message-framed TCP pipe between client and server.
+    see: [ Heartbeats, Sticky sessions, Server-sent events, SignalR hub ]
+    detail: |
+      The client sends `GET` with `Upgrade: websocket` and `Connection: Upgrade`; the server replies `101` and from then on both sides exchange **frames** — text, binary, ping/pong, close — in either direction at any time. Standardised in RFC 6455.
+
+      #### What you get
+      Lowest per-message overhead, true two-way traffic, binary payloads. What you do *not* get: request/response semantics, reconnects, message ids, routing to "all users following order 42". You build those, or use SignalR.
+
+      #### What every hop must do
+      | Component | Requirement |
+      | --- | --- |
+      | reverse proxy | forward `Upgrade`/`Connection`, long read timeout |
+      | load balancer | support upgrades; idle timeout above heartbeat |
+      | servers | async I/O; memory per socket |
+      | scale-out | the socket lives on one server — route by connection |
+
+      Corporate proxies that only understand HTTP sometimes break the upgrade; `wss://` (TLS) gets through far more often than `ws://`.
+
+      #### How it relates
+      - Choose **Server-sent events** if traffic is one-way; they are simpler to run.
+      - gRPC offers bidirectional streaming over HTTP/2 for service-to-service traffic.
+
+  - term: Heartbeats
+    short: Small periodic messages on an idle connection that keep proxies from closing it and let each side detect a dead peer quickly.
+    see: [ WebSockets, Server-sent events, SignalR hub ]
+    detail: |
+      A TCP connection can die silently: a phone loses signal, a NAT forgets the mapping. Without traffic nobody notices for minutes. And every proxy and load balancer on the path has an idle timeout that will cut a quiet connection.
+
+      #### Typical mechanisms
+      | Transport | Heartbeat |
+      | --- | --- |
+      | WebSocket | ping/pong control frames (server side) or app-level ping messages |
+      | SSE | a comment line `: ping` every 15–30 s |
+      | SignalR | server `KeepAliveInterval` 15 s; client considers server gone after 30 s |
+      | Python `websockets` | `ping_interval` 20 s, `ping_timeout` 20 s (defaults) |
+
+      The browser's WebSocket API cannot send ping frames from JavaScript, so browser apps that need client-side liveness checks send a small app-level message.
+
+      Rule of thumb: heartbeat interval well below the shortest idle timeout on the path, and a timeout of about twice the interval before declaring the peer dead.
+
+  - term: SignalR hub
+    short: ASP.NET Core's real-time abstraction. Clients and server call each other's methods by name over a persistent connection; SignalR handles transports, protocol and reconnects.
+    see: [ Transport negotiation, SignalR groups, Backplane, Heartbeats ]
+    detail: |
+      A hub is a class deriving from `Hub` (or `Hub<IClient>` for a strongly typed client interface). Clients invoke hub methods (`Follow(42)`); the server invokes client methods (`OrderUpdated(update)`) on one connection, a user, a group or everyone. Outside the hub — a background service, a message handler — inject `IHubContext<THub>` and send the same way.
+
+      #### Protocols
+      | Hub protocol | Notes |
+      | --- | --- |
+      | JSON (default) | readable; text frames |
+      | MessagePack | binary, smaller; add `Microsoft.AspNetCore.SignalR.Protocols.MessagePack` and call `AddMessagePackProtocol()` on both sides |
+
+      #### Defaults worth knowing
+      | Option | Default |
+      | --- | --- |
+      | server `KeepAliveInterval` | 15 s |
+      | server `ClientTimeoutInterval` | 30 s |
+      | client `WithAutomaticReconnect()` | retries after 0, 2, 10, 30 s, then stops |
+      | stateful reconnect | opt-in, .NET 8+ (`AllowStatefulReconnects`) |
+
+      Hub instances are transient: one per call. Do not store state on the hub; use a service or the connection's `Context.Items`.
+
+      Clients exist for JavaScript, .NET, Java and Swift; Python has only community clients.
+
+  - term: Transport negotiation
+    short: "A SignalR client first calls `/negotiate`, then picks the best transport both sides support: WebSockets, then server-sent events, then long polling."
+    see: [ SignalR hub, Long polling, Server-sent events, Sticky sessions ]
+    detail: |
+      `POST /hubs/orders/negotiate` returns a connection token and the transports the server allows. The client tries them in order of preference and falls back if one fails — useful behind proxies that block upgrades.
+
+      | Transport | Direction on the wire | Notes |
+      | --- | --- | --- |
+      | WebSockets | full duplex | preferred; best latency and memory |
+      | Server-sent events | server → client | client-to-server messages go as separate POSTs |
+      | Long polling | repeated GETs + POSTs | always works; `PollTimeout` 90 s |
+
+      #### Consequences
+      - Negotiate and connect are **separate HTTP requests**, so on a farm they must reach the same server: **Sticky sessions**, unless you use Azure SignalR Service or WebSockets only with `SkipNegotiation`.
+      - Restricting transports (`HttpTransportType.WebSockets`) removes the fallback: fine inside your own network, risky on the open internet.
+
+  - term: SignalR groups
+    short: Named sets of connections (e.g. `order-42`) that a server can broadcast to. Membership is per connection, in memory, and is lost on reconnect.
+    see: [ SignalR hub, Backplane, Connections per server ]
+    detail: |
+      `Groups.AddToGroupAsync(Context.ConnectionId, "order-42")` adds a connection; `Clients.Group("order-42").OrderUpdated(...)` sends to all members. Groups are cheap and created on first use.
+
+      #### The traps
+      - **Reconnect = new connection id.** After `Reconnected` fires, the client must re-join its groups (and fetch anything missed). Stateful reconnect softens short drops but is opt-in.
+      - **Authorise the join.** A `Follow(orderId)` hub method must check the caller may see that order; group names are not secrets.
+      - **Groups are per server.** Without a **Backplane**, a send reaches only members connected to the server that sent it.
+      - **No membership query.** SignalR does not tell you who is in a group; track presence yourself if you need it.
+
+      For one user on several devices, `Clients.User(userId)` targets all their connections (based on the authenticated user id).
+
+  - term: Sticky sessions
+    short: The load balancer routes every request of one connection to the same server. Required for SignalR negotiate-then-connect and long polling on a farm.
+    see: [ Transport negotiation, Backplane, L4 vs L7 load balancing ]
+    detail: |
+      SignalR needs the same process to handle all HTTP requests for a connection: the negotiate call, then the WebSocket — or, for SSE and long polling, a stream of separate requests. Round-robin would send them to servers that have never heard of the connection.
+
+      #### When you can skip them
+      | Setup | Sticky needed? |
+      | --- | --- |
+      | single server | no |
+      | Azure SignalR Service | no (the service handles it) |
+      | WebSockets only + `SkipNegotiation` | no |
+      | anything else, including a Redis backplane | yes |
+
+      Configure it at the balancer (cookie affinity such as App Service "ARR Affinity", or source-IP hashing). The price: uneven load after scale-out, because existing connections stay where they are; new servers only fill as clients reconnect.
+
+      More on affinity and its trade-offs: L4 vs L7 load balancing.
+
+  - term: Backplane
+    short: A pub/sub channel between app servers so a message sent on one server reaches clients connected to any server. Redis or Azure SignalR Service for SignalR.
+    see: [ SignalR groups, Sticky sessions, Connections per server, Redis ]
+    detail: |
+      Each server only knows its own connections. A backplane forwards every broadcast or group send to all servers, and each delivers to its local members.
+
+      ::anim backplane::
+
+      #### Options for SignalR
+      | Option | Notes |
+      | --- | --- |
+      | Redis (`Microsoft.AspNetCore.SignalR.StackExchangeRedis`) | self-hosted farms; keep Redis in the same data center; sticky sessions still required |
+      | Azure SignalR Service | holds the client connections itself; app servers keep a few connections to it; no sticky sessions |
+
+      ```csharp
+      builder.Services.AddSignalR()
+          .AddStackExchangeRedis(redisConnection, o =>
+              o.Configuration.ChannelPrefix = RedisChannel.Literal("shop"));
+      ```
+
+      Use a channel prefix per app if several apps share one Redis. Redis pub/sub is fire-and-forget: a server that is briefly disconnected misses messages, so clients still need a catch-up path after reconnecting.
+    anim:
+      key: backplane
+      title: A group send, without and with a backplane
+      svg: webhooks-polling-push/anim-backplane.svg
+      alt: Alice on server 1 and Bob on server 2 follow order 42; a group send from server 1 reaches only Alice until a Redis backplane forwards it to server 2
+      steps:
+        - say: "Alice's tab is connected to server 1, Bob's phone to server 2. Both called `Follow(42)`, so each server has a local group `order-42` — with one member each."
+          hl: [ bp-s1, bp-s2 ]
+        - say: "A handler on server 1 learns that order 42 shipped and calls `Clients.Group(\"order-42\").OrderUpdated(…)`."
+          show: [ bp-msg ]
+          unhl: [ bp-s2 ]
+        - say: "Without a backplane, server 1 delivers to the members it knows: Alice. Bob is connected and in the group — just on the other server — and receives nothing. No error anywhere."
+          unhl: [ bp-s1 ]
+          hl: [ bp-bob ]
+          text:
+            bp-at: "OrderUpdated ✓"
+            bp-bt: nothing arrives
+          fill:
+            bp-at: "#2f6b3f"
+            bp-bt: "#c53b3b"
+        - say: "Add a Redis backplane. Server 1 now publishes the group send to a Redis channel instead of only delivering it locally."
+          show: [ bp-redis ]
+          move: { bp-msg: [ 145, 78 ] }
+          unhl: [ bp-bob ]
+          text:
+            bp-bt: connected
+          fill:
+            bp-bt: "#5f6f66"
+        - say: "Every server is subscribed. Server 2 receives the message and delivers it to its local members of `order-42`: Bob gets the update too."
+          show: [ bp-msg2 ]
+          hl: [ bp-bob ]
+          text:
+            bp-bt: "OrderUpdated ✓"
+          fill:
+            bp-bt: "#2f6b3f"
+        - say: "Azure SignalR Service goes one step further: clients connect to the service, which holds every connection and does the fan-out, so app servers no longer need sticky sessions or a backplane."
+          unhl: [ bp-bob ]
+          text:
+            bp-v: "one publish, every server, every member: that is what a backplane buys"
+          fill:
+            bp-verd: "#e3eedc"
+            bp-v: "#2f6b3f"
+
+  - term: Connections per server
+    short: Push holds a connection per client for hours. Capacity is bounded by memory, file descriptors and idle timeouts, not by request rate.
+    see: [ Backplane, SignalR groups, Heartbeats ]
+    detail: |
+      A polling API is sized by requests per second; a push service by **concurrent connections** and **fan-out per event**. A mostly idle WebSocket costs little CPU but holds buffers, TLS state and a socket.
+
+      #### What to plan for
+      - **OS and runtime limits**: file descriptors (`ulimit -n`), ephemeral ports on proxies, Kestrel connection limits.
+      - **Reconnect storms**: a deploy or a network blip drops thousands of clients at once; jittered reconnect delays keep them from returning in the same second.
+      - **Graceful drain**: on shutdown, tell clients to reconnect elsewhere rather than killing sockets.
+      - **Fan-out cost**: one event to 10,000 members is 10,000 writes; slow clients need bounded send buffers, or they eat memory (a Backpressure problem).
+      - **Presence**: "who is online" is a separate store (often Redis with TTL'd keys refreshed by heartbeats), because connections come and go across servers.
+
+      #### Common values
+      | Measure | Watch |
+      | --- | --- |
+      | concurrent connections per instance | alert before your load-tested ceiling |
+      | reconnects per minute | spikes = network or deploy trouble |
+      | outbound queue per connection | growing = slow client |
+
+      Measure your own ceiling with a load test; published "connections per server" figures vary by orders of magnitude with message size and rate.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Code patterns
+  note: every push channel needs a catch-up path. the connection will drop.
+  groups:
+    - group: Short and long polling
+      items:
+        - lang: csharp
+          code: |-
+            app.MapGet("/orders/{id:int}", async (int id, HttpContext ctx, OrdersDb db) =>
+            {
+                var order = await db.Orders.FindAsync(id);
+                if (order is null) return Results.NotFound();
+
+                var etag = $"\"{order.Version}\"";
+                if (ctx.Request.Headers.IfNoneMatch == etag)
+                    return Results.StatusCode(StatusCodes.Status304NotModified);  // no body
+
+                ctx.Response.Headers.ETag = etag;
+                return Results.Ok(order);
+            });
+          what: "Short-poll endpoint with an `ETag`: an unchanged order costs a `304` with no body. Serve the version from a cache to make it cheaper still."
+        - lang: csharp
+          code: |-
+            var http = new HttpClient { Timeout = TimeSpan.FromSeconds(40) };   // > server hold (30 s)
+            var cursor = "c17";
+
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    using var resp = await http.GetAsync(
+                        $"https://api.example/orders/42/changes?after={cursor}&wait=30", ct);
+                    if (resp.StatusCode == HttpStatusCode.NoContent) continue;    // timed out: ask again
+
+                    resp.EnsureSuccessStatusCode();
+                    var page = await resp.Content.ReadFromJsonAsync<ChangePage>(ct);
+                    foreach (var change in page!.Changes) Apply(change);
+                    cursor = page.Next;                                            // never skip, never repeat
+                }
                 catch (Exception ex) when (ex is HttpRequestException ||
                     (ex is OperationCanceledException && !ct.IsCancellationRequested))
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(2 + Random.Shared.NextDouble()), ct);
-                }
-            }
-          what: "C# long-poll client. The cursor survives errors, so a reconnect resumes exactly where it stopped."
-        - lang: python
-          code: |-
-            async def follow_changes(order_id: int, cursor: str) -> None:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(40.0)) as client:
-                    while True:
-                        try:
-                            r = await client.get(
-                                f"https://api.example/orders/{order_id}/changes",
-                                params={"after": cursor, "wait": 30},
-                            )
-                        except httpx.TransportError:
-                            await asyncio.sleep(2 + random.random())   # back off, keep the cursor
-                            continue
-                        if r.status_code == 204:                      # held 30 s, nothing new
-                            continue
-                        r.raise_for_status()
-                        page = r.json()
-                        for change in page["changes"]:
-                            apply(change)
-                        cursor = page["next"]
-          what: "Python equivalent with `httpx`; the read timeout must be longer than the server's hold time."
-    - group: Server-sent events
-      items:
-        - lang: csharp
-          code: |-
-            app.MapGet("/orders/{id:int}/events",
-                (int id, HttpRequest req, IOrderFeed feed, CancellationToken ct) =>
-            {
-                long after = long.TryParse(req.Headers["Last-Event-ID"], out var last) ? last : 0;
-                return TypedResults.ServerSentEvents(Stream(id, after, feed, ct));
-            });
-
-            static async IAsyncEnumerable<SseItem<OrderEvent>> Stream(
-                int orderId, long after, IOrderFeed feed,
-                [EnumeratorCancellation] CancellationToken ct)
-            {
-                await foreach (var e in feed.ReadAsync(orderId, after, ct))  // replay missed, then live
-                    yield return new SseItem<OrderEvent>(e, eventType: "order")
-                    {
-                        EventId = e.Sequence.ToString(),
-                        ReconnectionInterval = TimeSpan.FromSeconds(1),
-                    };
-            }
-          what: "ASP.NET Core 10 SSE. Return the stream through `TypedResults.ServerSentEvents`; returning the `IAsyncEnumerable` directly serialises it as JSON instead."
-        - lang: python
-          code: |-
-            from fastapi.sse import EventSourceResponse, ServerSentEvent
-
-            @app.get("/orders/{order_id}/events", response_class=EventSourceResponse)
-            async def order_events(
-                order_id: int,
-                last_event_id: Annotated[int | None, Header()] = None,
-            ) -> AsyncIterable[ServerSentEvent]:
-                async for e in feed.read(order_id, after=last_event_id or 0):  # replay, then live
-                    yield ServerSentEvent(data=e, event="order", id=str(e.sequence), retry=1000)
-          what: "FastAPI 0.135+ built-in SSE: JSON-encodes `data`, sends a keep-alive ping every 15 s and sets `X-Accel-Buffering: no`. On older versions, use `StreamingResponse` with `media_type=\"text/event-stream\"`."
-        - lang: javascript
-          code: |-
-            const es = new EventSource("/orders/42/events");      // reconnects by itself
-
-            es.addEventListener("order", (e) => {
-              const update = JSON.parse(e.data);
-              render(update);                                      // e.lastEventId === "18"
-            });
-
-            es.onerror = () => console.warn("stream dropped; the browser will retry");
-          what: "The browser side. JavaScript is here because `EventSource` is the point: reconnect and `Last-Event-ID` come for free."
-        - code: |-
-            HTTP/1.1 200 OK
-            Content-Type: text/event-stream
-            Cache-Control: no-cache
-
-            retry: 1000
-
-            id: 18
-            event: order
-            data: {"orderId":42,"status":"shipped"}
-
-            : ping
-
-            id: 19
-            event: order
-            data: {"orderId":42,"tracking":"1Z999"}
-          what: "What is actually on the wire. A blank line ends each event; a line starting with `:` is a comment, useful as a heartbeat."
-    - group: SignalR
-      items:
-        - lang: csharp
-          code: |-
-            public interface IOrderClient
-            {
-                Task OrderUpdated(OrderUpdate update);
-            }
-
-            [Authorize]
-            public sealed class OrdersHub(IOrderAccess access) : Hub<IOrderClient>
-            {
-                public async Task Follow(int orderId)
-                {
-                    if (!await access.CanSeeAsync(Context.UserIdentifier, orderId))
-                        throw new HubException("Not your order.");
-                    await Groups.AddToGroupAsync(Context.ConnectionId, $"order-{orderId}");
-                }
-
-                public Task Unfollow(int orderId) =>
-                    Groups.RemoveFromGroupAsync(Context.ConnectionId, $"order-{orderId}");
-            }
-
-            // Program.cs
-            builder.Services.AddSignalR()
-                .AddMessagePackProtocol()                                 // optional, binary
-                .AddStackExchangeRedis(builder.Configuration.GetConnectionString("redis")!);
-            app.MapHub<OrdersHub>("/hubs/orders");
-          what: "A strongly typed hub with an authorised group join, MessagePack and a Redis backplane."
-        - lang: csharp
-          code: |-
-            public sealed class OrderShippedHandler(IHubContext<OrdersHub, IOrderClient> hub)
-            {
-                public Task HandleAsync(OrderShipped e) =>
-                    hub.Clients.Group($"order-{e.OrderId}")
-                       .OrderUpdated(new OrderUpdate(e.OrderId, "shipped", e.Sequence));
-            }
-          what: "Push from outside the hub — a message consumer or background service — through `IHubContext`."
-        - lang: csharp
-          code: |-
-            var connection = new HubConnectionBuilder()
-                .WithUrl("https://shop.example/hubs/orders")
-                .WithAutomaticReconnect()                  // 0, 2, 10, 30 s, then gives up
-                .AddMessagePackProtocol()
-                .Build();
-
-            connection.On<OrderUpdate>("OrderUpdated", u => Console.WriteLine($"{u.OrderId}: {u.Status}"));
-
-            // a reconnect is a NEW connection id: groups are gone, events may have been missed
-            connection.Reconnected += async _ =>
-            {
-                await connection.InvokeAsync("Follow", 42);
-                await RefreshOrderAsync(42);
-            };
-
-            await connection.StartAsync();
-            await connection.InvokeAsync("Follow", 42);
-          what: ".NET client. Re-join groups and re-read state after every reconnect; also handle `Closed` for when the retries run out."
-    - group: WebSockets in Python
-      items:
-        - lang: python
-          code: |-
-            import asyncio, json
-            from websockets.asyncio.client import connect
-            from websockets.exceptions import ConnectionClosed
-
-            async def follow(order_id: int) -> None:
-                # iterating over connect() reconnects with exponential backoff
-                async for ws in connect("wss://shop.example/ws", ping_interval=20, ping_timeout=20):
-                    try:
-                        await ws.send(json.dumps({"op": "follow", "orderId": order_id}))
-                        async for raw in ws:
-                            update = json.loads(raw)
-                            print(update["status"])
-                    except ConnectionClosed:
-                        continue            # re-subscribe on the next connection
-          what: "Raw WebSockets with the `websockets` library: you get pings and reconnects, and you re-subscribe yourself. There is no official Python SignalR client."
-    - group: Webhooks
-      items:
-        - lang: csharp
-          code: |-
-            public sealed class WebhookSender(HttpClient http, byte[] secret)
-            {
-                public Task<HttpResponseMessage> SendAsync(
-                    Uri url, string eventId, byte[] body, CancellationToken ct)
-                {
-                    var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
-                    var mac = HMACSHA256.HashData(secret, [.. Encoding.UTF8.GetBytes($"{eventId}.{ts}."), .. body]);
-
-                    var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = new ByteArrayContent(body) };
-                    req.Content.Headers.ContentType = new("application/json");
-                    req.Headers.Add("webhook-id", eventId);                 // same on every retry
-                    req.Headers.Add("webhook-timestamp", ts);               // per attempt
-                    req.Headers.Add("webhook-signature", $"v1,{Convert.ToBase64String(mac)}");
-                    return http.SendAsync(req, ct);
-                }
-            }
-          what: "Sender, Standard Webhooks style. Call it from a durable delivery queue with `next_attempt_at`, not from a request handler."
-        - lang: csharp
-          code: |-
-            app.MapPost("/hooks/orders", async (HttpRequest req, IWebhookInbox inbox, WebhookSecret secret) =>
-            {
-                using var ms = new MemoryStream();
-                await req.Body.CopyToAsync(ms);
-                byte[] body = ms.ToArray();                               // raw bytes, not re-serialised JSON
-
-                string id = req.Headers["webhook-id"].ToString();
-                string ts = req.Headers["webhook-timestamp"].ToString();
-                string sigs = req.Headers["webhook-signature"].ToString(); // "v1,abc= v1,def="
-
-                if (!long.TryParse(ts, out var unix) ||
-                    Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - unix) > 300)
-                    return Results.Unauthorized();                        // stale: possible replay
-
-                byte[] expected = HMACSHA256.HashData(secret.Key, [.. Encoding.UTF8.GetBytes($"{id}.{ts}."), .. body]);
-                if (!sigs.Split(' ').Any(s => Matches(s, expected)))
-                    return Results.Unauthorized();
-
-                return await inbox.TryStoreAsync(id, body)                // unique key on id
-                    ? Results.Accepted()                                  // new: processed later
-                    : Results.Ok();                                       // duplicate: already have it
-            });
-
-            static bool Matches(string candidate, byte[] expected)
-            {
-                Span<byte> buf = stackalloc byte[64];
-                return candidate.StartsWith("v1,")
-                    && Convert.TryFromBase64String(candidate[3..], buf, out int n)
-                    && CryptographicOperations.FixedTimeEquals(buf[..n], expected);
-            }
-          what: "C# receiver: timestamp window, HMAC over the raw body, constant-time compare, dedup by id, fast `2xx`."
-        - lang: python
-          code: |-
-            def verify(headers: Mapping[str, str], body: bytes, key: bytes, tolerance: int = 300) -> bool:
-                msg_id = headers.get("webhook-id", "")
-                ts = headers.get("webhook-timestamp", "")
-                sigs = headers.get("webhook-signature", "")
-                if not ts.isdigit() or abs(time.time() - int(ts)) > tolerance:
-                    return False
-                mac = hmac.new(key, f"{msg_id}.{ts}.".encode() + body, hashlib.sha256).digest()
-                expected = base64.b64encode(mac).decode()
-                return any(
-                    hmac.compare_digest(expected, s.removeprefix("v1,"))
-                    for s in sigs.split() if s.startswith("v1,")
-                )
-
-            @app.post("/hooks/orders")
-            async def order_hook(request: Request) -> Response:
-                body = await request.body()                        # raw bytes
-                if not verify(request.headers, body, SECRET):
-                    raise HTTPException(status_code=401)
-                is_new = await inbox.try_store(request.headers["webhook-id"], body)
-                return Response(status_code=202 if is_new else 200)
-          what: "Python receiver with FastAPI and `hmac.compare_digest`. The Standard Webhooks project publishes libraries that wrap the same steps."
-
-prosCons:
-  good:
-    heading: "Push (SSE, WebSockets, SignalR, webhooks)"
-    items:
-      - "Latency is the network round trip, not half a polling interval."
-      - "No wasted requests: traffic is proportional to events, not to clients × time."
-      - "SSE is just HTTP: cookies, CORS, HTTP/2 and auto-reconnect with `Last-Event-ID` come built in."
-      - "WebSockets and SignalR give two-way, low-overhead messaging for chat, collaboration and games."
-      - "SignalR adds transport fallback, groups, reconnects and a backplane without custom protocol work."
-      - "Webhooks let other companies react to your events without polling your API."
-  bad:
-    heading: What push costs you
-    items:
-      - "Long-lived connections are state: memory per client, sticky routing, graceful drain on every deploy."
-      - "Every proxy, load balancer and CDN on the path must allow streaming or upgrades and long idle timeouts."
-      - "Connections drop; every client needs a catch-up path (cursor, `Last-Event-ID`, re-fetch) or it silently misses events."
-      - "Scaling out needs a backplane so a send on one server reaches clients on another."
-      - "Webhooks are at-least-once and unordered, need signatures, retries and dedup, and a public endpoint on the receiver."
-      - "Harder to debug than a request you can replay with `curl`."
-
-useCases:
-  - title: Order tracking page
-    body: "An online shop shows \"preparing → shipped → out for delivery\". Updates are rare and one-way, so the page opens an SSE stream per order over HTTP/2; event ids are positions in the order's change table, so a phone that drops off the network catches up with `Last-Event-ID` when it comes back."
-  - title: Live collaboration dashboard
-    body: "An internal ops tool shows warehouse picks updating in real time and lets supervisors reassign work from the same screen. The .NET team uses a SignalR hub with one group per warehouse, MessagePack for the busy feeds and Azure SignalR Service so App Service instances scale without sticky sessions."
-  - title: Partner integration
-    body: "A logistics provider tells forty retailers when parcels move. Retailers register webhook URLs; deliveries are signed with HMAC, retried with backoff for days and carry only an event id and parcel id. Each retailer stores the event first, replies 202, and fetches the parcel from the API — so retries and reordering never corrupt their data."
-  - title: Job status after an upload
-    body: "A document converter takes 5–60 s per file. The upload returns `202` and a status URL; the web client long-polls it with a cursor, while API customers can register a webhook instead. Both read from the same job-event table, so neither path can see a state the other cannot."
-  - title: Streaming AI responses
-    body: "A chat feature streams model tokens as they are generated. SSE is the natural fit — one-way, text, plain HTTP — as long as the reverse proxy's buffering is switched off for that route."
-
-when:
-  note: "one-way to a browser? SSE. two-way? WebSockets or SignalR. another company's server? a webhook."
-  good:
-    heading: Use push when…
-    items:
-      - "Users notice delay: notifications, live status, chat, collaborative editing, dashboards that must be current."
-      - "Many clients watch data that rarely changes, so polling would be mostly empty answers."
-      - "Another organisation's system must react to your events (payments, shipping, SaaS integrations): webhooks."
-      - "You are on .NET and want groups, reconnects and transport fallback without writing them: SignalR."
-      - "The stream is one-way text to a browser: SSE, the simplest push there is."
-  bad:
-    heading: Avoid push when…
-    items:
-      - "Data changes every few minutes and a few seconds of delay is fine. Use **short polling** with an `ETag`."
-      - "The receiver cannot expose a public endpoint (a desktop app, a customer behind a firewall). Let them poll or **long-poll** a change feed."
-      - "Services inside your own platform need a durable stream of events. Use a broker such as **Kafka**, or **gRPC** streaming."
-      - "Mobile apps must be woken while closed. Use the platform push services (APNs, FCM) rather than a socket."
-      - "You cannot run sticky sessions or a backplane and need fan-out across many servers. Use a managed service (Azure SignalR Service, Azure Web PubSub) or SSE behind a shared event store."
-
-gotchas:
-  note: the stream works on localhost and arrives all at once in production. it's always the proxy.
-  items:
-    - mistake: "SSE or streaming responses behind a buffering proxy."
-      why: "Nginx and similar proxies buffer upstream responses by default, so events arrive in one lump when the connection ends — or never, if it does not."
-      fix: "Turn buffering off for the route (`proxy_buffering off` or `X-Accel-Buffering: no`), disable compression there, raise read timeouts. See Reverse proxy."
-    - mistake: "Verifying the webhook signature over parsed JSON, or with `==`."
-      why: "Re-serialised JSON differs from the bytes that were signed, so valid calls fail; a normal string compare leaks timing information."
-      fix: "Read the raw body before any model binding, compute the HMAC over it, and compare with `FixedTimeEquals` / `hmac.compare_digest`."
-    - mistake: "Doing the real work inside the webhook request."
-      why: "Slow handlers hit the sender's timeout, which triggers retries, which add load, which makes handlers slower — and duplicates pile up."
-      fix: "Verify, dedup, store, return `2xx` in milliseconds, process asynchronously. The full pattern is the Transactional event log."
-    - mistake: "Assuming webhooks arrive once and in order."
-      why: "Retries create duplicates and reorder events, so an old `order.updated` can overwrite a newer state."
-      fix: "Dedup by event id; compare a sequence or `updated_at` before applying, or use thin events and fetch the current state."
-    - mistake: "Treating a SignalR reconnect as a resume."
-      why: "Automatic reconnect creates a new connection id: group memberships are gone and messages sent during the gap are lost."
-      fix: "On `Reconnected`, re-join groups and re-fetch state; consider stateful reconnect for short drops."
-    - mistake: "Scaling out a SignalR or WebSocket app like a stateless API."
-      why: "Without sticky sessions negotiate and connect land on different servers; without a backplane group sends reach only one server's clients. Both fail silently."
-      fix: "Enable affinity and add a Redis backplane, or use Azure SignalR Service, and test with two instances before production."
-    - mistake: "Opening an SSE stream per tab over HTTP/1.1."
-      why: "Browsers allow 6 connections per domain across all tabs; the seventh stream — and every normal request after it — waits."
-      fix: "Serve SSE over HTTP/2, or share one stream between tabs (a `SharedWorker` or `BroadcastChannel`)."
-    - mistake: "Every client polling or reconnecting on the same schedule."
-      why: "After a deploy or outage, thousands of clients return in the same second — a thundering herd on the server you just restarted."
-      fix: "Add random jitter to polling intervals and reconnect delays, and back off exponentially on repeated failures."
-
-alternatives:
-  columns: [ Approach, Best for, Complexity, "Cost / license", "Key difference vs the options on this page" ]
-  rows:
-    - self: true
-      cells:
-        - "**Polling, SSE, WebSockets, SignalR, webhooks**"
-        - "getting updates to browsers, apps and partner servers"
-        - Low to medium
-        - "free; SignalR is open source, Azure SignalR Service is paid"
-        - "—"
-    - cells:
-        - "**gRPC streaming**"
-        - "service-to-service streams with typed contracts"
-        - Medium
-        - free
-        - "HTTP/2 server, client or bidirectional streams with protobuf; browsers need gRPC-Web"
-    - cells:
-        - "**GraphQL subscriptions**"
-        - "clients that already use GraphQL"
-        - Medium
-        - free
-        - "The client selects the shape of each pushed event; runs over WebSockets or SSE underneath"
-    - cells:
-        - "**MQTT**"
-        - "IoT devices on unreliable networks"
-        - Medium
-        - "free brokers / managed"
-        - "Lightweight pub/sub protocol with topics, QoS levels and retained messages via a broker"
-    - cells:
-        - "**Mobile push (APNs, FCM)**"
-        - "waking apps that are closed"
-        - Low
-        - free
-        - "Delivered by the OS vendor, best effort, small payloads; no open connection from your server"
-    - cells:
-        - "**Azure Web PubSub**"
-        - "managed WebSocket fan-out for any stack"
-        - Low
-        - "pay per unit / message"
-        - "Plain WebSockets or MQTT with groups, without the SignalR protocol or a .NET server"
-    - cells:
-        - "**Message broker (Kafka, Service Bus)**"
-        - "durable event streams between your own services"
-        - Medium to high
-        - "free / managed"
-        - "Consumers pull at their own pace from a durable log; not reachable from browsers"
-  notes:
-    - "**Pick gRPC streaming** when both ends are your services and you want typed contracts and HTTP/2 flow control."
-    - "**Pick GraphQL subscriptions** when the client already speaks GraphQL and wants to choose the fields of each update."
-    - "**Pick MQTT** for constrained devices and flaky links that need QoS and retained messages."
-    - "**Pick APNs/FCM** to reach a mobile app that is not running; use a socket only while it is in the foreground."
-    - "**Pick Azure Web PubSub** for managed WebSocket fan-out when the server is not ASP.NET Core."
-    - "**Pick a broker** between your own services; turn its events into webhooks or SSE only at the edge."
-
-resources:
-  - url: https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events
-    title: MDN — Server-sent events
-    why: "The event-stream format, `EventSource`, reconnection and the HTTP/1.1 connection limit."
-  - url: https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API
-    title: MDN — The WebSocket API
-    why: "Browser WebSocket API reference and guides on writing clients and servers."
-  - url: https://learn.microsoft.com/aspnet/core/signalr/introduction
-    title: Overview of ASP.NET Core SignalR
-    why: "Hubs, transports, protocols — the entry point to the SignalR docs."
-  - url: https://learn.microsoft.com/aspnet/core/signalr/scale
-    title: ASP.NET Core SignalR hosting and scaling
-    why: "Sticky sessions, Redis backplane versus Azure SignalR Service, connection resources."
-  - url: https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md
-    title: Standard Webhooks specification
-    why: "Headers, signing scheme, retry schedule, idempotency and thin-versus-full payload guidance in one document."
-  - url: https://datatracker.ietf.org/doc/html/rfc6455
-    title: RFC 6455 — The WebSocket Protocol
-    why: "The upgrade handshake, framing and ping/pong control frames."
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2 + Random.Shared.NextDouble()), ct);
+                }
+            }
+          what: "C# long-poll client. The cursor survives errors, so a reconnect resumes exactly where it stopped."
+        - lang: python
+          code: |-
+            async def follow_changes(order_id: int, cursor: str) -> None:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(40.0)) as client:
+                    while True:
+                        try:
+                            r = await client.get(
+                                f"https://api.example/orders/{order_id}/changes",
+                                params={"after": cursor, "wait": 30},
+                            )
+                        except httpx.TransportError:
+                            await asyncio.sleep(2 + random.random())   # back off, keep the cursor
+                            continue
+                        if r.status_code == 204:                      # held 30 s, nothing new
+                            continue
+                        r.raise_for_status()
+                        page = r.json()
+                        for change in page["changes"]:
+                            apply(change)
+                        cursor = page["next"]
+          what: "Python equivalent with `httpx`; the read timeout must be longer than the server's hold time."
+    - group: Server-sent events
+      items:
+        - lang: csharp
+          code: |-
+            app.MapGet("/orders/{id:int}/events",
+                (int id, HttpRequest req, IOrderFeed feed, CancellationToken ct) =>
+            {
+                long after = long.TryParse(req.Headers["Last-Event-ID"], out var last) ? last : 0;
+                return TypedResults.ServerSentEvents(Stream(id, after, feed, ct));
+            });
+
+            static async IAsyncEnumerable<SseItem<OrderEvent>> Stream(
+                int orderId, long after, IOrderFeed feed,
+                [EnumeratorCancellation] CancellationToken ct)
+            {
+                await foreach (var e in feed.ReadAsync(orderId, after, ct))  // replay missed, then live
+                    yield return new SseItem<OrderEvent>(e, eventType: "order")
+                    {
+                        EventId = e.Sequence.ToString(),
+                        ReconnectionInterval = TimeSpan.FromSeconds(1),
+                    };
+            }
+          what: "ASP.NET Core 10 SSE. Return the stream through `TypedResults.ServerSentEvents`; returning the `IAsyncEnumerable` directly serialises it as JSON instead."
+        - lang: python
+          code: |-
+            from fastapi.sse import EventSourceResponse, ServerSentEvent
+
+            @app.get("/orders/{order_id}/events", response_class=EventSourceResponse)
+            async def order_events(
+                order_id: int,
+                last_event_id: Annotated[int | None, Header()] = None,
+            ) -> AsyncIterable[ServerSentEvent]:
+                async for e in feed.read(order_id, after=last_event_id or 0):  # replay, then live
+                    yield ServerSentEvent(data=e, event="order", id=str(e.sequence), retry=1000)
+          what: "FastAPI 0.135+ built-in SSE: JSON-encodes `data`, sends a keep-alive ping every 15 s and sets `X-Accel-Buffering: no`. On older versions, use `StreamingResponse` with `media_type=\"text/event-stream\"`."
+        - lang: javascript
+          code: |-
+            const es = new EventSource("/orders/42/events");      // reconnects by itself
+
+            es.addEventListener("order", (e) => {
+              const update = JSON.parse(e.data);
+              render(update);                                      // e.lastEventId === "18"
+            });
+
+            es.onerror = () => console.warn("stream dropped; the browser will retry");
+          what: "The browser side. JavaScript is here because `EventSource` is the point: reconnect and `Last-Event-ID` come for free."
+        - code: |-
+            HTTP/1.1 200 OK
+            Content-Type: text/event-stream
+            Cache-Control: no-cache
+
+            retry: 1000
+
+            id: 18
+            event: order
+            data: {"orderId":42,"status":"shipped"}
+
+            : ping
+
+            id: 19
+            event: order
+            data: {"orderId":42,"tracking":"1Z999"}
+          what: "What is actually on the wire. A blank line ends each event; a line starting with `:` is a comment, useful as a heartbeat."
+    - group: SignalR
+      items:
+        - lang: csharp
+          code: |-
+            public interface IOrderClient
+            {
+                Task OrderUpdated(OrderUpdate update);
+            }
+
+            [Authorize]
+            public sealed class OrdersHub(IOrderAccess access) : Hub<IOrderClient>
+            {
+                public async Task Follow(int orderId)
+                {
+                    if (!await access.CanSeeAsync(Context.UserIdentifier, orderId))
+                        throw new HubException("Not your order.");
+                    await Groups.AddToGroupAsync(Context.ConnectionId, $"order-{orderId}");
+                }
+
+                public Task Unfollow(int orderId) =>
+                    Groups.RemoveFromGroupAsync(Context.ConnectionId, $"order-{orderId}");
+            }
+
+            // Program.cs
+            builder.Services.AddSignalR()
+                .AddMessagePackProtocol()                                 // optional, binary
+                .AddStackExchangeRedis(builder.Configuration.GetConnectionString("redis")!);
+            app.MapHub<OrdersHub>("/hubs/orders");
+          what: "A strongly typed hub with an authorised group join, MessagePack and a Redis backplane."
+        - lang: csharp
+          code: |-
+            public sealed class OrderShippedHandler(IHubContext<OrdersHub, IOrderClient> hub)
+            {
+                public Task HandleAsync(OrderShipped e) =>
+                    hub.Clients.Group($"order-{e.OrderId}")
+                       .OrderUpdated(new OrderUpdate(e.OrderId, "shipped", e.Sequence));
+            }
+          what: "Push from outside the hub — a message consumer or background service — through `IHubContext`."
+        - lang: csharp
+          code: |-
+            var connection = new HubConnectionBuilder()
+                .WithUrl("https://shop.example/hubs/orders")
+                .WithAutomaticReconnect()                  // 0, 2, 10, 30 s, then gives up
+                .AddMessagePackProtocol()
+                .Build();
+
+            connection.On<OrderUpdate>("OrderUpdated", u => Console.WriteLine($"{u.OrderId}: {u.Status}"));
+
+            // a reconnect is a NEW connection id: groups are gone, events may have been missed
+            connection.Reconnected += async _ =>
+            {
+                await connection.InvokeAsync("Follow", 42);
+                await RefreshOrderAsync(42);
+            };
+
+            await connection.StartAsync();
+            await connection.InvokeAsync("Follow", 42);
+          what: ".NET client. Re-join groups and re-read state after every reconnect; also handle `Closed` for when the retries run out."
+    - group: WebSockets in Python
+      items:
+        - lang: python
+          code: |-
+            import asyncio, json
+            from websockets.asyncio.client import connect
+            from websockets.exceptions import ConnectionClosed
+
+            async def follow(order_id: int) -> None:
+                # iterating over connect() reconnects with exponential backoff
+                async for ws in connect("wss://shop.example/ws", ping_interval=20, ping_timeout=20):
+                    try:
+                        await ws.send(json.dumps({"op": "follow", "orderId": order_id}))
+                        async for raw in ws:
+                            update = json.loads(raw)
+                            print(update["status"])
+                    except ConnectionClosed:
+                        continue            # re-subscribe on the next connection
+          what: "Raw WebSockets with the `websockets` library: you get pings and reconnects, and you re-subscribe yourself. There is no official Python SignalR client."
+    - group: Webhooks
+      items:
+        - lang: csharp
+          code: |-
+            public sealed class WebhookSender(HttpClient http, byte[] secret)
+            {
+                public Task<HttpResponseMessage> SendAsync(
+                    Uri url, string eventId, byte[] body, CancellationToken ct)
+                {
+                    var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+                    var mac = HMACSHA256.HashData(secret, [.. Encoding.UTF8.GetBytes($"{eventId}.{ts}."), .. body]);
+
+                    var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = new ByteArrayContent(body) };
+                    req.Content.Headers.ContentType = new("application/json");
+                    req.Headers.Add("webhook-id", eventId);                 // same on every retry
+                    req.Headers.Add("webhook-timestamp", ts);               // per attempt
+                    req.Headers.Add("webhook-signature", $"v1,{Convert.ToBase64String(mac)}");
+                    return http.SendAsync(req, ct);
+                }
+            }
+          what: "Sender, Standard Webhooks style. Call it from a durable delivery queue with `next_attempt_at`, not from a request handler."
+        - lang: csharp
+          code: |-
+            app.MapPost("/hooks/orders", async (HttpRequest req, IWebhookInbox inbox, WebhookSecret secret) =>
+            {
+                using var ms = new MemoryStream();
+                await req.Body.CopyToAsync(ms);
+                byte[] body = ms.ToArray();                               // raw bytes, not re-serialised JSON
+
+                string id = req.Headers["webhook-id"].ToString();
+                string ts = req.Headers["webhook-timestamp"].ToString();
+                string sigs = req.Headers["webhook-signature"].ToString(); // "v1,abc= v1,def="
+
+                if (!long.TryParse(ts, out var unix) ||
+                    Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - unix) > 300)
+                    return Results.Unauthorized();                        // stale: possible replay
+
+                byte[] expected = HMACSHA256.HashData(secret.Key, [.. Encoding.UTF8.GetBytes($"{id}.{ts}."), .. body]);
+                if (!sigs.Split(' ').Any(s => Matches(s, expected)))
+                    return Results.Unauthorized();
+
+                return await inbox.TryStoreAsync(id, body)                // unique key on id
+                    ? Results.Accepted()                                  // new: processed later
+                    : Results.Ok();                                       // duplicate: already have it
+            });
+
+            static bool Matches(string candidate, byte[] expected)
+            {
+                Span<byte> buf = stackalloc byte[64];
+                return candidate.StartsWith("v1,")
+                    && Convert.TryFromBase64String(candidate[3..], buf, out int n)
+                    && CryptographicOperations.FixedTimeEquals(buf[..n], expected);
+            }
+          what: "C# receiver: timestamp window, HMAC over the raw body, constant-time compare, dedup by id, fast `2xx`."
+        - lang: python
+          code: |-
+            def verify(headers: Mapping[str, str], body: bytes, key: bytes, tolerance: int = 300) -> bool:
+                msg_id = headers.get("webhook-id", "")
+                ts = headers.get("webhook-timestamp", "")
+                sigs = headers.get("webhook-signature", "")
+                if not ts.isdigit() or abs(time.time() - int(ts)) > tolerance:
+                    return False
+                mac = hmac.new(key, f"{msg_id}.{ts}.".encode() + body, hashlib.sha256).digest()
+                expected = base64.b64encode(mac).decode()
+                return any(
+                    hmac.compare_digest(expected, s.removeprefix("v1,"))
+                    for s in sigs.split() if s.startswith("v1,")
+                )
+
+            @app.post("/hooks/orders")
+            async def order_hook(request: Request) -> Response:
+                body = await request.body()                        # raw bytes
+                if not verify(request.headers, body, SECRET):
+                    raise HTTPException(status_code=401)
+                is_new = await inbox.try_store(request.headers["webhook-id"], body)
+                return Response(status_code=202 if is_new else 200)
+          what: "Python receiver with FastAPI and `hmac.compare_digest`. The Standard Webhooks project publishes libraries that wrap the same steps."
+
+prosCons:
+  good:
+    heading: "Push (SSE, WebSockets, SignalR, webhooks)"
+    items:
+      - "Latency is the network round trip, not half a polling interval."
+      - "No wasted requests: traffic is proportional to events, not to clients × time."
+      - "SSE is just HTTP: cookies, CORS, HTTP/2 and auto-reconnect with `Last-Event-ID` come built in."
+      - "WebSockets and SignalR give two-way, low-overhead messaging for chat, collaboration and games."
+      - "SignalR adds transport fallback, groups, reconnects and a backplane without custom protocol work."
+      - "Webhooks let other companies react to your events without polling your API."
+  bad:
+    heading: What push costs you
+    items:
+      - "Long-lived connections are state: memory per client, sticky routing, graceful drain on every deploy."
+      - "Every proxy, load balancer and CDN on the path must allow streaming or upgrades and long idle timeouts."
+      - "Connections drop; every client needs a catch-up path (cursor, `Last-Event-ID`, re-fetch) or it silently misses events."
+      - "Scaling out needs a backplane so a send on one server reaches clients on another."
+      - "Webhooks are at-least-once and unordered, need signatures, retries and dedup, and a public endpoint on the receiver."
+      - "Harder to debug than a request you can replay with `curl`."
+
+useCases:
+  - title: Order tracking page
+    body: "An online shop shows \"preparing → shipped → out for delivery\". Updates are rare and one-way, so the page opens an SSE stream per order over HTTP/2; event ids are positions in the order's change table, so a phone that drops off the network catches up with `Last-Event-ID` when it comes back."
+  - title: Live collaboration dashboard
+    body: "An internal ops tool shows warehouse picks updating in real time and lets supervisors reassign work from the same screen. The .NET team uses a SignalR hub with one group per warehouse, MessagePack for the busy feeds and Azure SignalR Service so App Service instances scale without sticky sessions."
+  - title: Partner integration
+    body: "A logistics provider tells forty retailers when parcels move. Retailers register webhook URLs; deliveries are signed with HMAC, retried with backoff for days and carry only an event id and parcel id. Each retailer stores the event first, replies 202, and fetches the parcel from the API — so retries and reordering never corrupt their data."
+  - title: Job status after an upload
+    body: "A document converter takes 5–60 s per file. The upload returns `202` and a status URL; the web client long-polls it with a cursor, while API customers can register a webhook instead. Both read from the same job-event table, so neither path can see a state the other cannot."
+  - title: Streaming AI responses
+    body: "A chat feature streams model tokens as they are generated. SSE is the natural fit — one-way, text, plain HTTP — as long as the reverse proxy's buffering is switched off for that route."
+
+when:
+  note: "one-way to a browser? SSE. two-way? WebSockets or SignalR. another company's server? a webhook."
+  good:
+    heading: Use push when…
+    items:
+      - "Users notice delay: notifications, live status, chat, collaborative editing, dashboards that must be current."
+      - "Many clients watch data that rarely changes, so polling would be mostly empty answers."
+      - "Another organisation's system must react to your events (payments, shipping, SaaS integrations): webhooks."
+      - "You are on .NET and want groups, reconnects and transport fallback without writing them: SignalR."
+      - "The stream is one-way text to a browser: SSE, the simplest push there is."
+  bad:
+    heading: Avoid push when…
+    items:
+      - "Data changes every few minutes and a few seconds of delay is fine. Use **short polling** with an `ETag`."
+      - "The receiver cannot expose a public endpoint (a desktop app, a customer behind a firewall). Let them poll or **long-poll** a change feed."
+      - "Services inside your own platform need a durable stream of events. Use a broker such as **Kafka**, or **gRPC** streaming."
+      - "Mobile apps must be woken while closed. Use the platform push services (APNs, FCM) rather than a socket."
+      - "You cannot run sticky sessions or a backplane and need fan-out across many servers. Use a managed service (Azure SignalR Service, Azure Web PubSub) or SSE behind a shared event store."
+
+gotchas:
+  note: the stream works on localhost and arrives all at once in production. it's always the proxy.
+  items:
+    - mistake: "SSE or streaming responses behind a buffering proxy."
+      why: "Nginx and similar proxies buffer upstream responses by default, so events arrive in one lump when the connection ends — or never, if it does not."
+      fix: "Turn buffering off for the route (`proxy_buffering off` or `X-Accel-Buffering: no`), disable compression there, raise read timeouts. See Reverse proxy."
+    - mistake: "Verifying the webhook signature over parsed JSON, or with `==`."
+      why: "Re-serialised JSON differs from the bytes that were signed, so valid calls fail; a normal string compare leaks timing information."
+      fix: "Read the raw body before any model binding, compute the HMAC over it, and compare with `FixedTimeEquals` / `hmac.compare_digest`."
+    - mistake: "Doing the real work inside the webhook request."
+      why: "Slow handlers hit the sender's timeout, which triggers retries, which add load, which makes handlers slower — and duplicates pile up."
+      fix: "Verify, dedup, store, return `2xx` in milliseconds, process asynchronously. The full pattern is the Transactional event log."
+    - mistake: "Assuming webhooks arrive once and in order."
+      why: "Retries create duplicates and reorder events, so an old `order.updated` can overwrite a newer state."
+      fix: "Dedup by event id; compare a sequence or `updated_at` before applying, or use thin events and fetch the current state."
+    - mistake: "Treating a SignalR reconnect as a resume."
+      why: "Automatic reconnect creates a new connection id: group memberships are gone and messages sent during the gap are lost."
+      fix: "On `Reconnected`, re-join groups and re-fetch state; consider stateful reconnect for short drops."
+    - mistake: "Scaling out a SignalR or WebSocket app like a stateless API."
+      why: "Without sticky sessions negotiate and connect land on different servers; without a backplane group sends reach only one server's clients. Both fail silently."
+      fix: "Enable affinity and add a Redis backplane, or use Azure SignalR Service, and test with two instances before production."
+    - mistake: "Opening an SSE stream per tab over HTTP/1.1."
+      why: "Browsers allow 6 connections per domain across all tabs; the seventh stream — and every normal request after it — waits."
+      fix: "Serve SSE over HTTP/2, or share one stream between tabs (a `SharedWorker` or `BroadcastChannel`)."
+    - mistake: "Every client polling or reconnecting on the same schedule."
+      why: "After a deploy or outage, thousands of clients return in the same second — a thundering herd on the server you just restarted."
+      fix: "Add random jitter to polling intervals and reconnect delays, and back off exponentially on repeated failures."
+
+alternatives:
+  columns: [ Approach, Best for, Complexity, "Cost / license", "Key difference vs the options on this page" ]
+  rows:
+    - self: true
+      cells:
+        - "**Polling, SSE, WebSockets, SignalR, webhooks**"
+        - "getting updates to browsers, apps and partner servers"
+        - Low to medium
+        - "free; SignalR is open source, Azure SignalR Service is paid"
+        - "—"
+    - cells:
+        - "**gRPC streaming**"
+        - "service-to-service streams with typed contracts"
+        - Medium
+        - free
+        - "HTTP/2 server, client or bidirectional streams with protobuf; browsers need gRPC-Web"
+    - cells:
+        - "**GraphQL subscriptions**"
+        - "clients that already use GraphQL"
+        - Medium
+        - free
+        - "The client selects the shape of each pushed event; runs over WebSockets or SSE underneath"
+    - cells:
+        - "**MQTT**"
+        - "IoT devices on unreliable networks"
+        - Medium
+        - "free brokers / managed"
+        - "Lightweight pub/sub protocol with topics, QoS levels and retained messages via a broker"
+    - cells:
+        - "**Mobile push (APNs, FCM)**"
+        - "waking apps that are closed"
+        - Low
+        - free
+        - "Delivered by the OS vendor, best effort, small payloads; no open connection from your server"
+    - cells:
+        - "**Azure Web PubSub**"
+        - "managed WebSocket fan-out for any stack"
+        - Low
+        - "pay per unit / message"
+        - "Plain WebSockets or MQTT with groups, without the SignalR protocol or a .NET server"
+    - cells:
+        - "**Message broker (Kafka, Service Bus)**"
+        - "durable event streams between your own services"
+        - Medium to high
+        - "free / managed"
+        - "Consumers pull at their own pace from a durable log; not reachable from browsers"
+  notes:
+    - "**Pick gRPC streaming** when both ends are your services and you want typed contracts and HTTP/2 flow control."
+    - "**Pick GraphQL subscriptions** when the client already speaks GraphQL and wants to choose the fields of each update."
+    - "**Pick MQTT** for constrained devices and flaky links that need QoS and retained messages."
+    - "**Pick APNs/FCM** to reach a mobile app that is not running; use a socket only while it is in the foreground."
+    - "**Pick Azure Web PubSub** for managed WebSocket fan-out when the server is not ASP.NET Core."
+    - "**Pick a broker** between your own services; turn its events into webhooks or SSE only at the edge."
+
+resources:
+  - url: https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events
+    title: MDN — Server-sent events
+    why: "The event-stream format, `EventSource`, reconnection and the HTTP/1.1 connection limit."
+  - url: https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API
+    title: MDN — The WebSocket API
+    why: "Browser WebSocket API reference and guides on writing clients and servers."
+  - url: https://learn.microsoft.com/aspnet/core/signalr/introduction
+    title: Overview of ASP.NET Core SignalR
+    why: "Hubs, transports, protocols — the entry point to the SignalR docs."
+  - url: https://learn.microsoft.com/aspnet/core/signalr/scale
+    title: ASP.NET Core SignalR hosting and scaling
+    why: "Sticky sessions, Redis backplane versus Azure SignalR Service, connection resources."
+  - url: https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md
+    title: Standard Webhooks specification
+    why: "Headers, signing scheme, retry schedule, idempotency and thin-versus-full payload guidance in one document."
+  - url: https://datatracker.ietf.org/doc/html/rfc6455
+    title: RFC 6455 — The WebSocket Protocol
+    why: "The upgrade handshake, framing and ping/pong control frames."
