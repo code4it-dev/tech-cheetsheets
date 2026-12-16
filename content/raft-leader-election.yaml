@@ -1,0 +1,990 @@
+title: "Raft & leader election"
+slug: raft-leader-election
+tagline: One leader per term, a majority for every write, and a random timer to break the ties.
+asof: "Dec 2026 · Raft paper (USENIX ATC 2014) and Ongaro's dissertation; defaults from etcd 3.5 and Kubernetes"
+description: "Raft & leader election cheatsheet: replicated state machines, terms, randomized election timeouts, RequestVote and the up-to-date rule, log replication and commit, membership changes, snapshots, pre-vote, ReadIndex and leases — plus lease-based leader election with etcd and Kubernetes, and why a leader needs a fencing token."
+aliases:
+  - "Raft & leader election"
+  - Raft
+  - Raft consensus
+  - Raft protocol
+  - leader election
+  - Leader election
+  - consensus protocol
+  - consensus algorithm
+  - distributed consensus
+  - replicated state machine
+  - pre-vote
+  - ReadIndex
+keywords:
+  - consensus
+  - raft
+  - leader election
+  - etcd
+  - quorum
+  - replication
+  - distributed systems
+  - fault tolerance
+  - paxos
+  - kraft
+category: "Data & databases"
+related:
+  - optimistic-locking
+  - idempotency
+
+overview:
+  - "Some state must have exactly one answer no matter which server you ask: who leads this Kafka partition, which pod runs the nightly invoice job, the Kubernetes desired state, the balance in a ledger. Keeping that on one machine makes it a single point of failure; copying it to several machines without coordination lets them disagree. **Consensus** is the middle path: a group of servers agrees on one ordered sequence of commands, and keeps working as long as a **majority** of them is up."
+  - "**Raft** (Ongaro and Ousterhout, 2014) is the consensus algorithm most systems pick today because it was designed to be understood. It elects **one leader per term**; the leader appends every command to its log, replicates it to the followers, and declares it **committed** once a majority has it. Every server applies committed entries in the same order to the same deterministic state machine, so they all end in the same state. If the leader goes silent, a follower whose **randomized election timeout** fires first asks for votes and takes over — only if its log is at least as up to date as a majority's, which is what keeps committed data safe."
+  - "Raft runs inside etcd (and therefore Kubernetes), Consul, Kafka's KRaft controllers, CockroachDB, TiKV, RabbitMQ quorum queues and NATS JetStream. Most application developers never implement it: they **use** a Raft-backed store to run a simpler pattern — **lease-based leader election** — so that one instance of their service does the singleton work. That pattern has its own sharp edge: a leader can be paused, lose its lease and keep acting, so anything it writes must carry a **fencing token** that the storage checks."
+  - "This page covers both halves. For the theory of why a minority must stop serving, see CAP & PACELC; for the fencing mechanics on a cache, Cache locks & leases; for systems that choose to keep writing on both sides of a split, Eventual consistency and Last-Write-Wins & CRDTs. Detecting that a node is dead in large clusters (gossip, SWIM) is its own topic, covered in Cluster membership & failure detection."
+
+architecture:
+  svg: raft-leader-election/architecture.svg
+  alt: Clients send commands to the Raft leader, which appends them to its log and replicates them to four followers; a majority of three of five makes an entry committed and it is applied to the state machine
+  caption: "Clients → leader → log → AppendEntries to followers → majority acks → commit → apply to the state machine, in the same order on every server."
+
+howItWorks:
+  - md: "Two animations: how a five-server cluster replaces a dead leader, and how one write becomes durable — including what happens to a leader that is cut off in the minority."
+  - note: the random timer is the whole trick. whoever wakes up first usually wins, before anyone else even asks.
+  - anim:
+      id: anim-election
+      title: 1 · The leader dies, S5 wins term 4
+      svg: raft-leader-election/anim-election.svg
+      alt: Five servers; the term-3 leader crashes, S5's timer fires first, it becomes candidate in term 4, collects three votes, becomes leader and sends heartbeats; the old leader returns and steps down
+      steps:
+        - say: "Term 3, five servers. S1 is the leader and sends empty `AppendEntries` heartbeats; every heartbeat resets the followers' election timers. Then S1's machine dies."
+          hl: [ e-s1 ]
+          fill:
+            e-s1: "#f9e3df"
+          text:
+            e-s1n: S1 · crashed
+            e-s1m: "—"
+            e-v: "S1 is gone. Nobody is told; the followers only notice the silence"
+        - say: "Heartbeats stop. Each follower's timer runs down from a value picked **at random** in a range (150–300 ms in the paper; etcd defaults to 1000 ms). Randomness is what stops all four from starting elections at the same instant and splitting the vote."
+          unhl: [ e-s1 ]
+          text:
+            e-s2m: timeout in 212 ms
+            e-s3m: timeout in 287 ms
+            e-s4m: timeout in 251 ms
+            e-s5m: timeout in 163 ms
+            e-v: "four timers, four random deadlines: the shortest one wins the race to ask"
+        - say: "S5's timer fires first. It increments the term to 4, becomes a **candidate**, votes for itself and persists `currentTerm = 4, votedFor = S5` to disk before sending anything."
+          hl: [ e-s5 ]
+          text:
+            e-s5n: S5 · candidate
+            e-s5m: term 4 · voted S5
+            e-tallyt: 1 of 5 (need 3)
+            e-v: "a new term starts with a candidate, and every term has at most one leader"
+        - say: "S5 sends `RequestVote(term 4, lastLogIndex 7, lastLogTerm 3)` to everyone, S1 included. Each server grants at most one vote per term, first come, first served."
+          show: [ e-rv ]
+          text:
+            e-v: "RequestVote carries the candidate's last log position: that is how voters judge it"
+        - say: "S4 sees term 4 > 3, adopts term 4, and checks the **up-to-date rule**: the candidate's last entry `7@t3` is at least as recent as its own `6@t3`. It has not voted in term 4 yet, so it grants, and resets its own timer."
+          show: [ e-g4 ]
+          hl: [ e-s4 ]
+          text:
+            e-s4m: term 4 · voted S5
+            e-s2m: timeout in 49 ms
+            e-s3m: timeout in 124 ms
+            e-tallyt: 2 of 5 (need 3)
+        - say: "S2's log is `7@t3`, equal to S5's, so it also grants. Three of five — S5, S4, S2 — is a **majority**. No other candidate can reach three in term 4, because two majorities of five always share a server, and that server votes once."
+          show: [ e-g2 ]
+          unhl: [ e-s4 ]
+          hl: [ e-s2 ]
+          fill:
+            e-tally: "#e3eedc"
+          text:
+            e-s2m: term 4 · voted S5
+            e-tallyt: 3 of 5 · majority
+            e-v: "any two majorities overlap, so two leaders in one term are impossible"
+        - say: "S5 is **leader** for term 4 and immediately sends heartbeats so nobody else times out. S3 had not even voted yet: the heartbeat's higher term makes it adopt term 4 and follow S5."
+          hide: [ e-rv, e-g2, e-g4 ]
+          show: [ e-hb ]
+          unhl: [ e-s2, e-s5 ]
+          fill:
+            e-s5: "#e3eedc"
+          text:
+            e-s5n: S5 · leader
+            e-s5m: term 4
+            e-s2m: term 4 · follows S5
+            e-s3m: term 4 · follows S5
+            e-s4m: term 4 · follows S5
+            e-v: "about 200 ms of unavailability for writes, then service resumes on S5"
+        - say: "S1 reboots, still believing it leads term 3. The first message it sees carries term 4, so it **steps down** at once. Terms are a logical clock: any server that sees a higher term knows it is out of date."
+          hl: [ e-s1 ]
+          text:
+            e-s1n: S1 · follower
+            e-s1m: term 4 · stepped down
+            e-v: "a higher term always wins: stale leaders demote themselves on first contact"
+          fill:
+            e-s1: "#fbfcf8"
+            e-verd: "#e3eedc"
+  - note: committed means "on a majority", not "on the leader". the leader saying OK early is the bug.
+  - anim:
+      id: anim-replicate
+      title: 2 · One write, a majority, and a leader stuck in the minority
+      svg: raft-leader-election/anim-replicate.svg
+      alt: The leader appends SET x=3 at index 7, replicates it, commits after a majority acknowledges and replies; then a partition leaves the old leader unable to commit index 8 until it sees term 5 and steps down
+      steps:
+        - say: "Term 4, S1 leads, indexes 5 and 6 are committed everywhere. A client sends `SET x=3`. Followers would redirect it here: only the leader accepts writes."
+          show: [ r-msg ]
+          hl: [ r-client ]
+          text:
+            r-clt: SET x=3 → S1
+        - say: "S1 appends the command to its own log at **index 7**, tagged with the current term. It is not committed yet, and nothing has been applied: a lone copy on the leader would die with it."
+          move: { r-msg: [ 387, 0 ] }
+          show: [ r-c7-1 ]
+          unhl: [ r-client ]
+          hl: [ r-n1 ]
+          text:
+            r-st1: appended 7 · commit 6
+            r-clt2: waiting…
+        - say: "S1 sends `AppendEntries(term 4, prevLogIndex 6, prevLogTerm 4, entries [7], leaderCommit 6)` to all four followers in parallel. Each follower accepts only if its entry at 6 has term 4 — the **consistency check** that keeps logs identical as a prefix."
+          hide: [ r-msg ]
+          show: [ r-ae, r-c7-2, r-c7-3 ]
+          unhl: [ r-n1 ]
+          text:
+            r-st2: appended 7, fsync
+            r-st3: appended 7, fsync
+            r-st4: slow disk…
+            r-st5: packet lost
+        - say: "S2 and S3 write the entry to disk and acknowledge. With S1's own copy that is **3 of 5**. S4 and S5 do not matter for this write: the leader never waits for the slowest servers."
+          hl: [ r-c7-1, r-c7-2, r-c7-3 ]
+          text:
+            r-st2: ack 7 ✓
+            r-st3: ack 7 ✓
+            r-st1: 7 on 3 of 5 = majority
+        - say: "S1 advances its **commit index** to 7 and applies `x=3` to its state machine. From now on index 7 survives any minority of failures: every future leader must have it."
+          unhl: [ r-c7-1, r-c7-2, r-c7-3 ]
+          fill:
+            r-c7-1b: "#e3eedc"
+          text:
+            r-st1: commit 7 · applied x=3
+        - say: "S1 replies `OK` to the client. The next heartbeat carries `leaderCommit 7`, so followers apply index 7 too; S4 and S5 catch up as soon as they can be reached, the leader retrying with them until they do."
+          hide: [ r-ae ]
+          show: [ r-ok, r-c7-4, r-c7-5 ]
+          move: { r-ok: [ -387, 0 ] }
+          fill:
+            r-c7-2b: "#e3eedc"
+            r-c7-3b: "#e3eedc"
+            r-c7-4b: "#e3eedc"
+            r-c7-5b: "#e3eedc"
+          text:
+            r-clt: "OK: x=3 durable"
+            r-clt2: " "
+            r-st1: commit 7 · next 8
+            r-st2: commit 7
+            r-st3: commit 7
+            r-st4: commit 7
+            r-st5: commit 7
+        - say: "A network partition splits the cluster: S1 and S2 (plus this client) on one side, S3, S4 and S5 on the other. S1 still believes it leads term 4 — nothing has told it otherwise."
+          hide: [ r-ok ]
+          show: [ r-part ]
+          text:
+            r-clt: SET y=9 → S1
+            r-v: "S1 + S2 = 2 of 5 · S3 + S4 + S5 = 3 of 5"
+        - say: "The client writes `SET y=9`. S1 appends it at index 8 and replicates to S2, but **2 of 5 is not a majority**, so index 8 can never be committed here. The client waits; nothing is applied, nothing is acknowledged."
+          show: [ r-msg2, r-c8-1, r-c8-2 ]
+          move: { r-msg2: [ 447, 0 ] }
+          text:
+            r-st1: 8 on 2 of 5 · stuck
+            r-st2: appended 8
+            r-clt2: waiting…
+        - say: "On the majority side S3's timer fires: term 5, votes from S4 and S5, leader. It commits its own entry `z=5` at index 8 with S4 and S5. Writes continue on the side that has the majority."
+          hide: [ r-msg2 ]
+          fill:
+            r-n3: "#e3eedc"
+            r-c8-3b: "#e3eedc"
+            r-c8-4b: "#e3eedc"
+            r-c8-5b: "#e3eedc"
+          show: [ r-c8-3, r-c8-4, r-c8-5 ]
+          text:
+            r-n3t: S3 · leader
+            r-n3m: term 5
+            r-n4m: term 5
+            r-n5m: term 5
+            r-c8-3t: z=5
+            r-c8-3m: t5
+            r-c8-4t: z=5
+            r-c8-4m: t5
+            r-c8-5t: z=5
+            r-c8-5m: t5
+            r-st3: commit 8 · leader t5
+            r-st4: commit 8
+            r-st5: commit 8
+        - say: "The partition heals. S1 receives a message with **term 5**, steps down, and S3's AppendEntries consistency check makes S1 and S2 drop their uncommitted `y=9` and take `z=5`. Nothing committed was lost; the client never got an OK for `y=9`, times out and must retry — idempotently."
+          hide: [ r-part ]
+          fill:
+            r-n1: "#fbfcf8"
+            r-c8-1b: "#e3eedc"
+            r-c8-2b: "#e3eedc"
+            r-verd: "#e3eedc"
+          text:
+            r-n1t: S1 · follower
+            r-n1m: term 5
+            r-n2m: term 5
+            r-c8-1t: z=5
+            r-c8-1m: t5
+            r-c8-2t: z=5
+            r-c8-2m: t5
+            r-st1: commit 8
+            r-st2: commit 8
+            r-clt: timeout → retry
+            r-clt2: " "
+            r-v: "only entries on a majority are promised; the minority's y=9 was never acknowledged"
+
+concepts:
+  - term: Replicated state machine
+    short: Every server runs the same deterministic state machine and applies the same log of commands in the same order, so all replicas end in the same state.
+    see: [ Majority quorum, Commit index, Log compaction ]
+    detail: |
+      The idea predates Raft: if the state machine is **deterministic** (same input, same output, no clocks, no randomness, no local I/O), you do not need to replicate state, only the ordered list of inputs. Consensus is the job of agreeing on that list; applying it is the easy part.
+
+      In etcd the state machine is a key-value store with revisions; in Kafka's KRaft quorum it is the cluster metadata (topics, partitions, leaders); in CockroachDB and TiKV it is one range of a table, with one Raft group per range ("Multi-Raft").
+
+      #### What must be deterministic
+      | Allowed in apply() | Not allowed |
+      | --- | --- |
+      | arithmetic on the command and current state | `DateTime.Now`, `random()` |
+      | timestamps **carried in** the command | calling another service |
+      | a lease expiry computed from the command's time | reading local files or env vars |
+
+      #### How it relates
+      - An entry is applied only after it is committed — see **Commit index**.
+      - The log would grow forever, so the state is periodically snapshotted — see **Log compaction**.
+
+  - term: Majority quorum
+    short: "An operation needs ⌊N/2⌋ + 1 servers. Any two majorities overlap in at least one server, which is what makes a single leader and durable commits possible."
+    see: [ Cluster size, Election restriction, "CAP & PACELC" ]
+    detail: |
+      Raft uses one kind of quorum for everything: a majority of the **voting** members of the current configuration. Elections need a majority of votes; commits need a majority of copies. Because any two majorities share at least one server, a new leader's voters always include someone who holds every committed entry, and two candidates can never both win the same term.
+
+      This is a different tool from the tunable `R + W > N` quorums of Dynamo-style stores described in Eventual consistency: there, any replica accepts writes and the quorum is per request; here, one leader orders everything and the quorum is fixed.
+
+      #### Common values
+      | Servers (N) | Majority | Failures tolerated |
+      | --- | --- | --- |
+      | 1 | 1 | 0 |
+      | 3 | 2 | 1 |
+      | 4 | 3 | 1 |
+      | 5 | 3 | 2 |
+      | 7 | 4 | 3 |
+
+      #### How it relates
+      - Why a minority side must refuse writes is the CP choice explained in CAP & PACELC.
+      - How many servers to run is a latency-versus-durability trade — see **Cluster size**.
+
+  - term: Server roles
+    short: "Each server is a follower, a candidate or the leader. Followers are passive, candidates ask for votes, and the leader handles all client writes."
+    see: [ Term, Election timeout, RequestVote, AppendEntries ]
+    detail: |
+      #### The three roles
+      - **Follower** — the default. Answers RPCs, redirects clients to the leader, and starts an election if it hears nothing for an election timeout.
+      - **Candidate** — increments its term, votes for itself, sends `RequestVote` to all. Becomes leader on a majority, returns to follower if it sees a legitimate leader (an `AppendEntries` with a term ≥ its own), or starts a new election if the timeout passes again.
+      - **Leader** — sends `AppendEntries` (heartbeats when idle), accepts client commands, tracks each follower's `nextIndex` and `matchIndex`, and advances the commit index.
+
+      #### Transitions
+      | From → to | Trigger |
+      | --- | --- |
+      | follower → candidate | election timeout with no heartbeat |
+      | candidate → leader | votes from a majority |
+      | candidate → follower | sees current leader or higher term |
+      | leader → follower | sees a higher term (or fails check-quorum) |
+
+      Many implementations add a fourth, non-voting role — **learner** in etcd, **observer** in ZooKeeper — that receives the log without counting toward the majority; see **Membership change**.
+
+  - term: Term
+    short: A monotonically increasing election number that acts as a logical clock. Each term has at most one leader, and a higher term always wins.
+    see: [ Server roles, RequestVote, Fencing token ]
+    detail: |
+      Time in Raft is divided into terms. Each begins with an election; if it succeeds, one leader serves for the rest of the term; a split vote ends the term with no leader and the next timeout starts a new one.
+
+      Every RPC carries the sender's term. The rules are short and absolute:
+      - Receive a **higher** term → adopt it, clear `votedFor`, become follower.
+      - Receive a **lower** term → reject the request and reply with your own term, so the sender learns it is stale.
+
+      `currentTerm` and `votedFor` must be written to **stable storage before replying** to any RPC. A server that forgets it voted, after a crash, could vote twice in one term and allow two leaders.
+
+      #### How it relates
+      - A term is the built-in **Fencing token** of Raft: a deposed leader's messages carry an old term and are refused.
+      - Every log entry records the term in which it was created; the **Election restriction** compares those.
+
+  - term: Election timeout
+    short: How long a follower waits without hearing from a leader before starting an election. Randomized per server and per election, so that one candidate usually starts well before the others.
+    see: [ AppendEntries, Server roles, Pre-vote, Cluster size ]
+    detail: |
+      If all followers used the same timeout they would all become candidates together, split the vote, time out together again, and repeat. Picking each timeout at random from a range makes it likely that one server starts, wins and sends heartbeats before the next one wakes up.
+
+      The paper gives the timing requirement `broadcastTime ≪ electionTimeout ≪ MTBF`: the timeout must be much longer than a round trip plus disk write, and much shorter than the time between failures.
+
+      #### Common values
+      | System | Heartbeat | Election timeout |
+      | --- | --- | --- |
+      | Raft paper | — | 150–300 ms (randomized) |
+      | etcd (defaults) | 100 ms | 1000 ms |
+      | etcd guidance | ≈ round-trip time | ≥ 10 × round-trip time, max 50 s |
+
+      ```bash
+      # a cross-region etcd cluster with ~50 ms RTT
+      etcd --heartbeat-interval=100 --election-timeout=2500
+      ```
+
+      #### How it relates
+      - Too short, and a GC pause or slow disk triggers needless elections; mitigated by **Pre-vote**. Too long, and failover takes longer — the minimum write outage after a leader crash is roughly one timeout.
+
+  - term: RequestVote
+    short: "The RPC a candidate sends to ask for a vote: its term, its id, and the index and term of its last log entry."
+    see: [ Election restriction, Term, Server roles ]
+    detail: |
+      #### Arguments and reply
+      ```
+      RequestVote(term, candidateId, lastLogIndex, lastLogTerm)
+        → (term, voteGranted)
+      ```
+
+      #### A voter grants the vote only if all hold
+      1. `term ≥ currentTerm` (a higher term is adopted first).
+      2. It has not voted for someone else in this term (`votedFor` is null or the candidate).
+      3. The candidate's log is **at least as up to date** as its own: a higher `lastLogTerm` wins; with equal last terms, the longer log wins.
+
+      Granting a vote also resets the voter's election timer, so it does not immediately compete.
+
+      A **split vote** — two candidates each collecting some votes but neither a majority — simply times out, and a new term with fresh random timeouts usually resolves it within one or two rounds.
+
+      #### How it relates
+      - Rule 3 is the **Election restriction**: the reason a server missing committed entries can never become leader.
+
+  - term: AppendEntries
+    short: "The leader's one replication RPC: new entries plus the index and term of the entry just before them. Sent empty, it is the heartbeat."
+    see: [ Commit index, Election restriction, Election timeout ]
+    detail: |
+      ```
+      AppendEntries(term, leaderId, prevLogIndex, prevLogTerm,
+                    entries[], leaderCommit) → (term, success)
+      ```
+
+      The follower rejects the call if it has no entry at `prevLogIndex` with term `prevLogTerm`. The leader then decrements that follower's `nextIndex` and retries with an earlier position, until they find the point where the logs agree; the follower deletes everything after it and appends the leader's entries. Real implementations skip back by whole terms (the follower returns its conflicting term and first index) instead of one entry at a time.
+
+      The leader tracks `nextIndex` and `matchIndex` per follower; commits are computed from `matchIndex`.
+
+      #### Heartbeats
+      With no entries, the same call is the **heartbeat**: it asserts leadership, carries `leaderCommit`, and resets followers' election timers. A common ratio is one heartbeat per tenth of the election timeout (etcd: 100 ms / 1000 ms). Raft has no other failure detector — followers notice a dead leader only by the silence. Detecting which of many **members** are alive is a different job, covered in Cluster membership & failure detection.
+
+      #### Log matching
+      Because a leader creates at most one entry per index in its term, and a follower appends only when the previous `(index, term)` matches, two logs that agree on one entry agree on the whole prefix before it. The leader never compares whole logs, and never rewrites its own: followers' conflicting suffixes are overwritten to match it. With the **Election restriction**, that is always safe.
+
+      #### Common optimisations
+      - Pipelining and batching: many commands per call, next call before the last ack.
+      - Leader writes to its own disk **in parallel** with sending to followers.
+      - Kafka's KRaft turns it around: followers **fetch** from the leader instead of being pushed to.
+
+  - term: Commit index
+    short: The highest log index known to be stored on a majority. Entries up to it are durable and may be applied to the state machine.
+    see: [ AppendEntries, Election restriction, Linearizable reads ]
+    detail: |
+      The leader sets `commitIndex` to the largest `N` such that a majority of `matchIndex[i] ≥ N` **and** `log[N].term == currentTerm`. It tells followers through `leaderCommit` in the next AppendEntries; each server then applies entries `lastApplied+1 … commitIndex` in order.
+
+      #### The subtle rule: only count current-term entries
+      An entry from an **earlier** term is not committed just because it now sits on a majority: a server that lacks it could still win an election and overwrite it (Figure 8 of the paper). The leader commits old entries only indirectly, by committing a newer entry of its own term on top of them. That is why a new leader immediately appends a **no-op** entry: it commits everything before it and tells the leader where the commit index really is.
+
+      #### Common values
+      | Event | Typical latency |
+      | --- | --- |
+      | commit, same data centre | ~1–5 ms (one RTT + fsync) |
+      | commit, three regions | one RTT to the nearest majority |
+
+  - term: Election restriction
+    short: A candidate wins only if its log is at least as up to date as a majority's, so every new leader already holds every committed entry.
+    see: [ RequestVote, Majority quorum, AppendEntries ]
+    detail: |
+      A committed entry is on a majority; a winning candidate got votes from a majority; the two majorities share at least one server; that server refuses to vote for a candidate whose log is behind its own. So the winner must have the entry. This is the **leader completeness** property, and it is why Raft never has to copy entries *to* a new leader.
+
+      #### Up-to-date, precisely
+      | Candidate last entry | Voter last entry | Grant? |
+      | --- | --- | --- |
+      | `7@t3` | `6@t3` | yes (same term, longer) |
+      | `5@t4` | `7@t3` | yes (higher term wins) |
+      | `6@t3` | `7@t3` | no |
+      | `9@t2` | `4@t3` | no (lower term, length irrelevant) |
+
+      #### How it relates
+      - Paxos variants solve the same problem by letting any server become leader and then transferring missing entries to it; Raft trades that flexibility for simplicity.
+
+  - term: Membership change
+    short: "Adding or removing servers safely: either joint consensus (old and new majorities both required during the switch) or one server at a time."
+    see: [ Majority quorum, Cluster size, Server roles ]
+    detail: |
+      Switching straight from configuration C_old to C_new is unsafe: during the transition, a majority of the old set and a majority of the new set might not overlap, and two leaders could be elected.
+
+      #### Two safe methods
+      - **Joint consensus** (original paper): the leader commits a configuration `C_old,new` in which every decision needs a majority of **both** sets, then commits `C_new`. Allows arbitrary changes in one go.
+      - **Single-server changes** (Ongaro's dissertation): add or remove one voter at a time. Any majority of N and of N±1 overlap, so no joint phase is needed. Most implementations use this. A 2015 fix applies: a new leader must commit an entry of its own term before it starts a change.
+
+      #### In practice
+      New servers join as **non-voting learners**, catch up from a snapshot, then are promoted, so a slow newcomer never counts toward (and stalls) the quorum.
+
+      ```bash
+      etcdctl member add etcd-4 --peer-urls=https://10.0.0.14:2380 --learner
+      etcdctl member promote 8e9e05c52164694d
+      ```
+
+  - term: Log compaction
+    short: "Snapshot the state machine at an index and discard the log before it. Followers that fall too far behind receive the snapshot (InstallSnapshot) instead of entries."
+    see: [ Replicated state machine, AppendEntries, Membership change ]
+    detail: |
+      The log grows with every write, but the state it produces is often small. Each server independently snapshots its applied state (plus the last included index and term, and the configuration) and truncates the log up to that point.
+
+      When the leader no longer has the entries a follower needs, it sends `InstallSnapshot` in chunks; the follower replaces its state and resumes normal replication from the snapshot's index.
+
+      #### Common values
+      | System | Setting |
+      | --- | --- |
+      | etcd | `--snapshot-count` (default 100000 applied entries) |
+      | Consul | `raft_snapshot_threshold`, `raft_snapshot_interval` |
+      | Kafka KRaft | periodic snapshots of the metadata log |
+
+      Snapshotting a large state machine costs CPU, I/O and memory; implementations use copy-on-write or an MVCC store so writes are not blocked meanwhile. etcd additionally needs `etcdctl defrag` to return the space of its own backend file to the OS.
+
+  - term: Pre-vote
+    short: Before incrementing its term, a would-be candidate asks whether peers would vote for it. Peers that recently heard from a leader say no, so a flaky or isolated node cannot depose a healthy leader.
+    see: [ Term, Election timeout, Check-quorum ]
+    anim:
+      key: prevote
+      title: An isolated server rejoins, without and with pre-vote
+      svg: raft-leader-election/prevote.svg
+      alt: A partitioned server keeps incrementing its term and forces the healthy leader to step down when it rejoins; with pre-vote it is refused and rejoins quietly
+      steps:
+        - say: "S3 is cut off. It hears no heartbeats, so its timer fires and it starts an election for term 6. Nobody can answer."
+          hl: [ pv-s3 ]
+          text:
+            pv-s3n: S3 · candidate
+            pv-s3m: term 6 · no votes
+        - say: "It times out again, and again. Every attempt increments the term: 7, 8. Meanwhile S1 and S2 are perfectly healthy in term 5."
+          text:
+            pv-s3m: term 8 · no votes
+        - say: "The link comes back. S3 sends `RequestVote(term 8)` to S1 and S2."
+          hide: [ pv-part ]
+          show: [ pv-rq ]
+        - say: "S1 sees term 8 > 5 and must step down, although nothing was wrong. S3's log is behind, so it cannot win either; the cluster has no leader until another election, in term 9."
+          hl: [ pv-s1 ]
+          fill:
+            pv-s1: "#f9e3df"
+            pv-verd: "#f9e3df"
+          text:
+            pv-s1n: S1 · follower
+            pv-s1m: term 8 · deposed
+            pv-s2m: term 8
+            pv-v: "without pre-vote: one flaky node can take writes down for an election"
+        - say: "Replay with pre-vote. While isolated, S3 runs only a **pre-election** for term 6 and does not touch its real term."
+          hide: [ pv-rq ]
+          show: [ pv-part ]
+          unhl: [ pv-s1 ]
+          fill:
+            pv-s1: "#e3eedc"
+            pv-verd: "#e8ece2"
+          text:
+            pv-s1n: S1 · leader
+            pv-s1m: term 5
+            pv-s2m: term 5
+            pv-s3n: S3 · pre-candidate
+            pv-s3m: term 5 · asks for t6
+            pv-v: "pre-vote: ask \"would you vote for me?\" before bumping the term"
+        - say: "On rejoin, S3's `PreVote(term 6)` reaches S1 and S2. Both heard from the leader within the election timeout, so they refuse. S3's term never moved; it accepts S1's next heartbeat and rejoins as a follower."
+          hide: [ pv-part ]
+          show: [ pv-rq ]
+          unhl: [ pv-s3 ]
+          fill:
+            pv-verd: "#e3eedc"
+          text:
+            pv-rqt: PreVote t6 → refused
+            pv-s3n: S3 · follower
+            pv-s3m: term 5
+            pv-v: "with pre-vote: S3 rejoins quietly, S1 keeps leading term 5"
+    detail: |
+      Described in section 9.6 of Ongaro's dissertation. A server that wants to start an election first sends `PreVote(nextTerm, lastLogIndex, lastLogTerm)`. Peers answer yes only if the candidate's log is up to date **and** they have not heard from a current leader within the minimum election timeout. Only with a majority of yes does the server increment its term and run a real election.
+
+      ::anim prevote::
+
+      #### Where it is on
+      | System | Pre-vote |
+      | --- | --- |
+      | etcd 3.5 | `--pre-vote`, default `true` |
+      | etcd raft library | `Config.PreVote` |
+      | Kafka KRaft | added by KIP-996 (Kafka 4.0) |
+
+      #### How it relates
+      - Its twin on the leader side is **Check-quorum**. Together they handle asymmetric and flapping network links, where one bad link otherwise causes election storms.
+
+  - term: Check-quorum
+    short: A leader that has not heard from a majority within an election timeout steps down on its own, instead of believing it still leads.
+    see: [ Pre-vote, AppendEntries, Leader lease, "Cluster membership & failure detection" ]
+    detail: |
+      Plain Raft lets a leader isolated in a minority keep its title until it sees a higher term. It cannot commit anything, but clients connected to it hang, and it may serve stale reads if it answers them locally. With check-quorum, the leader tracks which followers responded recently; if fewer than a majority did within one election timeout, it becomes a follower, so clients fail fast and look for the real leader.
+
+      Check-quorum is also what makes a **Leader lease** possible: followers that heard from a leader recently refuse to vote (with pre-vote), so a leader that is still in contact with a majority knows no other leader can exist yet.
+
+      #### How it relates
+      - In the replication animation above, S1 in the minority would step down after about one election timeout with check-quorum, instead of waiting for the partition to heal.
+
+  - term: Linearizable reads
+    short: "A read must reflect every write committed before it began. A leader cannot just answer from memory — it may have been deposed — so it confirms leadership first (ReadIndex) or relies on a lease."
+    see: [ Leader lease, Commit index, "CAP & PACELC" ]
+    detail: |
+      A stale leader on the minority side still has a state machine and could answer a `GET` with old data. Three ways to avoid that:
+
+      | Method | Cost per read | Depends on clocks? |
+      | --- | --- | --- |
+      | read goes through the log | a full commit | no |
+      | **ReadIndex** | one heartbeat round to a majority | no |
+      | **Leader lease** | none (local) | yes, bounded drift |
+
+      **ReadIndex**: the leader records its current commit index, sends a heartbeat round, and once a majority confirms it is still leader, it waits until it has applied up to that index and then serves the read. Followers can serve reads too: they ask the leader for the read index and wait to apply up to it.
+
+      ```bash
+      etcdctl get /config/flags                       # linearizable (default)
+      etcdctl get /config/flags --consistency=s       # serializable: local, may be stale
+      ```
+
+      #### How it relates
+      - Linearizability and its cost are discussed in depth on CAP & PACELC.
+
+  - term: Leader lease
+    short: The leader serves reads locally for a period shorter than the election timeout after its last majority contact, trusting that no new leader can be elected sooner.
+    see: [ Linearizable reads, Check-quorum, Lease-based election ]
+    detail: |
+      Record time `t` before sending a heartbeat round. Once a majority acknowledges it, the leader may serve reads only while still inside a conservatively bounded interval starting at `t`: shorter than the minimum election timeout, with allowances for clock-rate drift. Followers reset their timers when they receive the heartbeat, not when its acknowledgement reaches the leader, so delayed acknowledgements must not extend this interval. That makes reads within a valid lease as cheap as a local lookup.
+
+      The catch is in the assumption: it relies on bounded clock **rate** drift and on the leader not being paused (GC, VM migration) between checking the lease and answering. TiKV ("lease read") and CockroachDB (range leases) use leases with careful engineering; etcd uses ReadIndex by default for exactly this reason.
+
+      #### How it relates
+      - Do not confuse it with **Lease-based election**, where the lease is a key in a store rather than a property of the Raft protocol — the pause problem is the same, though.
+
+  - term: Lease-based election
+    short: Application instances compete to create or renew a key with a TTL in a consensus-backed store (etcd, ZooKeeper, a Kubernetes Lease). The holder is the leader until it stops renewing.
+    see: [ Fencing token, Leader lease, Kubernetes ]
+    detail: |
+      This is leader election as most developers meet it: you do not run Raft, you borrow it. Three replicas of a scheduler start; each tries to create `/election/invoice-scheduler` atomically, attached to a lease. One wins, keeps the lease alive, and does the singleton work; the others watch the key and try again when it disappears.
+
+      #### Common values (Kubernetes controllers)
+      | Setting | Default | Meaning |
+      | --- | --- | --- |
+      | lease duration | 15 s | how long others wait after the last renewal |
+      | renew deadline | 10 s | leader gives up if it cannot renew within this |
+      | retry period | 2 s | interval between acquire/renew attempts |
+
+      #### Store-specific mechanics
+      - **etcd**: lease + transaction `create_revision(key) == 0`, or the built-in election API (`Campaign`). Losers watch the key with the next lower revision.
+      - **ZooKeeper**: ephemeral sequential znodes; the lowest sequence leads.
+      - **Kubernetes**: a `coordination.k8s.io/v1` Lease object with `holderIdentity` and `renewTime`, updated with optimistic concurrency.
+
+      #### How it relates
+      - The lease expiring does not stop the old leader's code. Without a **Fencing token**, two instances can act at once.
+
+  - term: Fencing token
+    short: A number that increases with every new leader — Raft's term, etcd's revision, ZooKeeper's zxid — sent with each write so the storage can reject a deposed leader.
+    see: [ Lease-based election, Term, "Cache locks & leases" ]
+    detail: |
+      A leader holding a 15 s lease can stall for 20 s (GC, a frozen VM, a slow disk), lose the lease, and wake up still running its loop. A second instance has meanwhile taken over. Both now write. No amount of checking "am I leader?" helps: the check and the write are separate moments.
+
+      The fix is to make the **resource** enforce it. Each leadership comes with a monotonically increasing token, and each protected write carries it; the store remembers the highest token seen and rejects lower ones.
+
+      | Source | Token |
+      | --- | --- |
+      | Raft internally | the term |
+      | etcd election / lease key | the key's `create_revision` |
+      | ZooKeeper | znode `czxid` / sequence |
+      | your database | a `leader_epoch` column checked in `WHERE` |
+
+      ```sql
+      UPDATE jobs SET status = 'sent', fence = @fence
+      WHERE  id = @id AND fence <= @fence;   -- 0 rows: we were deposed
+      ```
+
+      #### How it relates
+      - The same mechanism for cache rebuild locks, with a Redis implementation, is on Cache locks & leases. A conditional write like this is Optimistic locking applied to leadership.
+
+  - term: Cluster size
+    short: "Odd sizes only: 3 servers tolerate one failure, 5 tolerate two. Each extra voter adds durability but makes every commit wait for one more ack."
+    see: [ Majority quorum, Membership change, Election timeout ]
+    detail: |
+      Write latency is the time to reach the **fastest majority**, and throughput is bounded by the leader's network and disk. Adding voters therefore never speeds up writes; it only adds fault tolerance and replication traffic.
+
+      #### Choosing
+      | Size | Tolerates | Use it for |
+      | --- | --- | --- |
+      | 1 | 0 | dev only |
+      | 3 | 1 | most clusters; one zone down in a 3-zone region |
+      | 4 | 1 | never: same tolerance as 3, larger quorum |
+      | 5 | 2 | survive a failure during maintenance; 5-zone or 3-region setups |
+      | 7+ | 3 | rare; etcd advises against more than 7 voters |
+
+      Spread voters across failure domains: 3 servers in one rack tolerate one disk, not one rack. Across regions, place them so a majority sits close together (e.g. 2 + 2 + 1), otherwise every write pays an ocean round trip.
+
+      Scale **reads** with learners/observers or follower reads, and scale **writes** by sharding into many Raft groups (CockroachDB, TiKV), never by enlarging one group.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Code patterns
+  note: "you will almost never implement Raft. you will use it, through etcd, Consul or a Kubernetes Lease, every week."
+  groups:
+    - group: Inspect a Raft cluster
+      items:
+        - lang: bash
+          code: |-
+            etcdctl --endpoints=$ENDPOINTS endpoint status -w table
+            # columns include IS LEADER, IS LEARNER, RAFT TERM, RAFT INDEX
+            etcdctl --endpoints=$ENDPOINTS member list -w table
+          what: "Which member leads, the current Raft term and index on each, and the voting/learner members. A term that keeps climbing means repeated elections."
+        - lang: bash
+          code: |-
+            etcdctl move-leader 8e9e05c52164694d       # hand leadership over before maintenance
+            etcdctl member add etcd-4 --peer-urls=https://10.0.0.14:2380 --learner
+            etcdctl member promote <member-id>         # voter once it has caught up
+            etcdctl member remove <member-id>
+          what: "Planned leader transfer and one-server-at-a-time membership changes, with a non-voting learner first."
+        - lang: bash
+          code: |-
+            etcdctl snapshot save /backup/etcd-$(date +%F).db
+            consul operator raft list-peers
+            bin/kafka-metadata-quorum.sh --bootstrap-server localhost:9092 describe --status
+          what: "Back up an etcd snapshot; list Consul's Raft voters and leader; show the KRaft controller quorum, leader epoch and high watermark."
+    - group: Lease-based election on Kubernetes
+      items:
+        - lang: csharp
+          code: |-
+            using k8s;
+            using k8s.LeaderElection;
+            using k8s.LeaderElection.ResourceLock;
+
+            var client = new Kubernetes(KubernetesClientConfiguration.InClusterConfig());
+            var identity = Environment.GetEnvironmentVariable("POD_NAME") ?? Environment.MachineName;
+
+            var leaseLock = new LeaseLock(client, "billing", "invoice-scheduler", identity);
+            using var elector = new LeaderElector(new LeaderElectionConfig(leaseLock)
+            {
+                LeaseDuration = TimeSpan.FromSeconds(15),
+                RenewDeadline = TimeSpan.FromSeconds(10),
+                RetryPeriod   = TimeSpan.FromSeconds(2),
+            });
+
+            using var leading = new CancellationTokenSource();
+            var work = Task.CompletedTask;
+            elector.OnStartedLeading += () => work = scheduler.RunAsync(leading.Token);
+            elector.OnStoppedLeading += () => leading.Cancel();   // stop the moment we lose it
+            elector.OnNewLeader      += who => logger.LogInformation("leader is {Who}", who);
+
+            await elector.RunUntilLeadershipLostAsync(stoppingToken);
+            await work;   // then exit: the Deployment restarts us as a fresh candidate
+          what: "C# with the official KubernetesClient package: a `coordination.k8s.io` Lease named `invoice-scheduler` decides which pod runs the scheduler."
+        - lang: python
+          code: |-
+            import os
+            from kubernetes import config
+            from kubernetes.leaderelection import electionconfig, leaderelection
+            from kubernetes.leaderelection.resourcelock.leaselock import LeaseLock
+
+            config.load_incluster_config()
+            identity = os.environ["POD_NAME"]
+
+            lock = LeaseLock("invoice-scheduler", "billing", identity)
+            cfg = electionconfig.Config(
+                lock,
+                lease_duration=15, renew_deadline=10, retry_period=2,
+                onstarted_leading=run_scheduler,          # runs while we hold the lease
+                onstopped_leading=lambda: os._exit(1),    # lost it: die, restart as candidate
+            )
+            leaderelection.LeaderElection(cfg).run()
+          what: "Python with the official `kubernetes` client. `LeaseLock` arrived in 2026 releases; older versions only ship `ConfigMapLock`."
+        - lang: bash
+          code: |-
+            kubectl get lease -n kube-system
+            kubectl get lease invoice-scheduler -n billing -o yaml   # holderIdentity, renewTime, leaseTransitions
+          what: "See who holds each Lease. `kube-controller-manager` and `kube-scheduler` elect their own leader the same way."
+    - group: Lease-based election on etcd
+      items:
+        - lang: csharp
+          code: |-
+            using dotnet_etcd;
+            using Etcdserverpb;
+            using Google.Protobuf;
+            using V3Electionpb;
+
+            var etcd = new EtcdClient("https://etcd.internal:2379");
+            var lease = await etcd.LeaseGrantAsync(new LeaseGrantRequest { TTL = 10 });
+
+            using var keepAlive = new CancellationTokenSource();
+            _ = etcd.LeaseKeepAlive(keepAlive, lease.ID);          // renews until cancelled
+
+            var won = await etcd.CampaignAsync(new CampaignRequest   // blocks until we lead
+            {
+                Name  = ByteString.CopyFromUtf8("invoice-scheduler"),
+                Lease = lease.ID,
+                Value = ByteString.CopyFromUtf8(Environment.MachineName),
+            });
+
+            long fence = won.Leader.Rev;   // the fencing token for every protected write
+          what: "C# with `dotnet-etcd` and etcd's built-in election service. Leadership lives exactly as long as the lease; pass an explicit lease, never rely on a default session."
+        - lang: python
+          code: |-
+            import etcd3
+
+            KEY, ME = "/election/invoice-scheduler", "worker-7"
+            client = etcd3.client(host="etcd.internal", port=2379)
+            lease = client.lease(10)                       # TTL 10 s
+
+            won, _ = client.transaction(
+                compare=[client.transactions.create(KEY) == 0],          # nobody holds it
+                success=[client.transactions.put(KEY, ME, lease=lease)],
+                failure=[],
+            )
+            if won:
+                _, meta = client.get(KEY)
+                if meta is None or meta.lease_id != lease.id:
+                    raise LostLeadership("lease expired before reading the fencing token")
+                fence = meta.create_revision               # grows with every new leader
+                while doing_work():
+                    lease.refresh()                        # well inside the 10 s TTL
+          what: "Python with `python-etcd3` (stable but little maintained): the raw recipe — an atomic create-if-absent bound to a lease."
+    - group: Fencing the writes
+      items:
+        - lang: csharp
+          code: |-
+            await using var cmd = db.CreateCommand("""
+                UPDATE invoice_run
+                   SET status = 'sent', leader_fence = $1
+                 WHERE run_id = $2 AND leader_fence <= $1
+                """);
+            cmd.Parameters.AddWithValue(fence);
+            cmd.Parameters.AddWithValue(runId);
+
+            if (await cmd.ExecuteNonQueryAsync(ct) == 0)
+                throw new LostLeadershipException(fence);   // a newer leader has written
+          what: "C# with Npgsql: the database, not the leader, decides. A paused ex-leader with an older fence changes nothing."
+        - lang: python
+          code: |-
+            # Guard an etcd write on still holding the election key we created
+            ok, _ = client.transaction(
+                compare=[client.transactions.create(KEY) == fence],
+                success=[client.transactions.put("/config/active-shard-map", new_map)],
+                failure=[],
+            )
+            if not ok:
+                raise LostLeadership(fence)
+          what: "Python: inside etcd itself, compare the election key's `create_revision` in the same transaction as the write."
+    - group: The core of Raft, as a toy
+      items:
+        - lang: csharp
+          code: |-
+            public sealed record RequestVote(long Term, string CandidateId, long LastLogIndex, long LastLogTerm);
+            public sealed record VoteReply(long Term, bool Granted);
+
+            public VoteReply Handle(RequestVote rv)
+            {
+                if (rv.Term < _currentTerm) return new(_currentTerm, false);      // stale candidate
+                if (rv.Term > _currentTerm) { _currentTerm = rv.Term; _votedFor = null; BecomeFollower(); }
+
+                var (myIndex, myTerm) = LastLogPosition();
+                var upToDate = rv.LastLogTerm > myTerm
+                            || (rv.LastLogTerm == myTerm && rv.LastLogIndex >= myIndex);
+
+                var grant = upToDate && (_votedFor is null || _votedFor == rv.CandidateId);
+                if (grant) { _votedFor = rv.CandidateId; ResetElectionTimer(); }
+
+                PersistTermAndVote();          // fsync BEFORE replying, or you may vote twice
+                return new(_currentTerm, grant);
+            }
+
+            TimeSpan NextElectionTimeout() => TimeSpan.FromMilliseconds(Random.Shared.Next(150, 301));
+          what: "C#: the whole vote rule — term check, one vote per term, the up-to-date comparison, durable state, randomized timeout."
+        - lang: python
+          code: |-
+            @dataclass(frozen=True)
+            class RequestVote:
+                term: int
+                candidate_id: str
+                last_log_index: int
+                last_log_term: int
+
+            def handle_request_vote(self, rv: RequestVote) -> tuple[int, bool]:
+                if rv.term < self.current_term:
+                    return self.current_term, False
+                if rv.term > self.current_term:
+                    self.current_term, self.voted_for = rv.term, None
+                    self.become_follower()
+
+                my_index, my_term = self.last_log_position()
+                up_to_date = (rv.last_log_term, rv.last_log_index) >= (my_term, my_index)
+                grant = up_to_date and self.voted_for in (None, rv.candidate_id)
+                if grant:
+                    self.voted_for = rv.candidate_id
+                    self.reset_election_timer()
+
+                self.persist_term_and_vote()   # durable before the reply leaves
+                return self.current_term, grant
+          what: "Python: tuple comparison expresses \"higher last term wins, then longer log\" in one line."
+        - lang: csharp
+          code: |-
+            // Leader: advance commitIndex from the followers' matchIndex
+            void AdvanceCommitIndex()
+            {
+                long[] match = [_log.LastIndex, .. _matchIndex.Values];   // leader counts itself
+                Array.Sort(match);
+                long majorityIndex = match[(match.Length - 1) / 2];       // highest index on a majority
+
+                if (majorityIndex > _commitIndex && _log.TermAt(majorityIndex) == _currentTerm)
+                    _commitIndex = majorityIndex;                        // only current-term entries
+            }
+          what: "The commit rule, including the current-term check that prevents the Figure 8 anomaly."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - "Strong consistency: one order of commands, linearizable reads and writes, no conflicts to resolve."
+      - "Survives any minority of failures automatically, with failover in roughly one election timeout."
+      - "Designed for understandability: one leader, two RPCs, clear safety arguments — and widely tested implementations (etcd raft, hashicorp/raft, raft-rs)."
+      - "Committed data is never lost or reordered, even across crashes, partitions and leader changes."
+      - "The term doubles as a free fencing token for anything the cluster controls."
+      - "Well-understood operational extensions: learners, snapshots, pre-vote, leader transfer, ReadIndex."
+  bad:
+    heading: Cons
+    items:
+      - "Every write waits for a majority round trip plus fsync; across regions that is tens to hundreds of milliseconds."
+      - "The leader is a throughput bottleneck; scaling writes means sharding into many Raft groups."
+      - "The minority side of a partition is unavailable for writes (and for linearizable reads) by design."
+      - "Brief write outages on every leader change; tuning timeouts trades false elections against slow failover."
+      - "Implementing it correctly is hard: persistence order, the commit rule, membership changes and snapshots all have known traps."
+      - "Clusters stay small (3–7 voters); it is a coordination layer, not a way to store large data on many nodes."
+      - "Lease-based election built on top still needs fencing; the store cannot stop a paused client from acting."
+
+useCases:
+  - title: Kubernetes control plane state
+    body: "Every object in a Kubernetes cluster lives in etcd, a Raft group of usually three or five members. When an etcd member's node fails, the others keep a majority and the API server keeps working; when a control-plane zone is lost in a three-zone setup, the remaining two still form a quorum. The controllers themselves pick one active instance each with Lease objects."
+  - title: Kafka metadata with KRaft
+    body: "Kafka 4 dropped ZooKeeper. Three or five controllers run a Raft-based quorum over the `__cluster_metadata` log; the active controller is its leader and decides partition leadership for the whole cluster. Brokers replicate that log as observers, so metadata changes propagate as log entries rather than ZooKeeper watches. Partition data itself still uses Kafka's ISR replication, not Raft — see Apache Kafka."
+  - title: A singleton job across replicas
+    body: "An invoicing service runs three pods for availability, but the monthly run must happen once. Each pod competes for a Lease; the holder runs the job and writes each invoice with its fence number, so a pod that was frozen during a node drain and wakes up late has its writes rejected instead of sending a second batch of invoices."
+  - title: Distributed SQL and KV with Multi-Raft
+    body: "CockroachDB and TiKV split data into ranges (TiKV calls them regions), each its own Raft group of three replicas. Thousands of small groups spread leaders across all nodes, so write throughput scales with the cluster while each range keeps strong consistency; a node failure triggers thousands of independent, fast elections."
+  - title: Durable queues and streams
+    body: "RabbitMQ quorum queues (built on the Ra library) and NATS JetStream streams replicate every message through Raft, replacing older mirroring schemes that could lose acknowledged messages during partitions. The price is a majority fsync per publish, which is why they are configured with an odd replica count, typically 3."
+
+when:
+  note: "if two nodes disagreeing would cost money or corrupt data, use consensus. if they can merge later, don't pay for it"
+  good:
+    heading: Use it when…
+    items:
+      - "Exactly one answer must exist: cluster metadata, configuration, locks, leadership, unique allocation."
+      - "Acknowledged writes must never be lost or reordered, even across failovers."
+      - "You need linearizable reads and compare-and-set semantics."
+      - "A small group (3–5 servers) in one region or with low inter-region latency can carry the write rate."
+      - "You need to pick one active instance of a service — via a Raft-backed store, with fencing."
+  bad:
+    heading: Avoid it when…
+    items:
+      - "Writes must succeed on both sides of a partition or in every region locally. Use **Last-Write-Wins & CRDTs** or another merge strategy."
+      - "Throughput needs exceed one leader. Shard into many groups, or use a partitioned log like **Apache Kafka**."
+      - "Reads dominate and some staleness is fine. Use replicas with **Eventual consistency**."
+      - "You only need to avoid duplicate cache rebuilds. A Redis lease is enough — see **Cache locks & leases**."
+      - "You would be writing your own Raft for an application. Use etcd, Consul or ZooKeeper instead."
+      - "You need to know which of hundreds of nodes are alive. Use gossip — see **Cluster membership & failure detection**."
+
+gotchas:
+  note: "\"I'm the leader\" is a belief, not a fact. make the storage check it."
+  items:
+    - mistake: "Acting as leader without a fencing token."
+      why: "A GC pause, VM freeze or slow disk outlasts the lease; the old leader wakes up and writes alongside the new one. Checking `IsLeader()` before writing does not help — the check and the write are different instants."
+      fix: "Pass the term, lease revision or epoch with every protected write and have the resource reject lower values. Stop work immediately when renewal fails."
+    - mistake: "Running an even number of voters, or two data centres with half each."
+      why: "Four servers tolerate one failure like three, but need three acks. Two sites split 2 + 2 cannot elect anyone when the link between them fails."
+      fix: "Use 3 or 5 voters, spread over 3 failure domains (a third site can hold a single tie-breaker voter)."
+    - mistake: "Putting etcd or another Raft store on slow or shared disks."
+      why: "Every commit is an fsync on a majority. Slow WAL writes delay heartbeats, followers time out, and the cluster flaps between leaders."
+      fix: "Dedicated SSDs, watch `wal_fsync_duration_seconds` and leader-change metrics, and tune heartbeat/election timeouts to the real RTT."
+    - mistake: "Election timeouts that do not match the network."
+      why: "Defaults assume a LAN. Across regions, 1 s is a few round trips, so normal jitter triggers elections; set huge timeouts on a LAN and failover takes needlessly long."
+      fix: "Heartbeat ≈ RTT, election timeout ≥ 10 × RTT, identical on all members (etcd guidance)."
+    - mistake: "Reading from any member and expecting the latest value."
+      why: "Serializable or follower-local reads can return data a deposed leader or lagging follower still holds."
+      fix: "Use linearizable reads (etcd default, ReadIndex) for anything that decides a write; use local reads only where staleness is acceptable."
+    - mistake: "Replacing a failed member by adding first, then removing."
+      why: "Adding a fourth member to a three-node cluster with one dead node raises the quorum to three of four with only three alive — one more hiccup and the cluster halts."
+      fix: "Remove the dead member first, then add the replacement as a learner and promote it once caught up."
+    - mistake: "Treating a client timeout as a failed write."
+      why: "The entry may have been committed just before the leader crashed; the client never saw the OK. A blind retry applies it twice."
+      fix: "Make commands idempotent (a request id deduplicated in the state machine), or read back before retrying. See Idempotency & deduplication."
+    - mistake: "Non-deterministic logic inside the state machine."
+      why: "Calling the clock, a random generator or another service in `apply()` makes replicas diverge silently, even though their logs are identical."
+      fix: "Compute such values once on the leader before proposing, and put them in the command."
+
+alternatives:
+  columns:
+    - Approach
+    - Best for
+    - Complexity
+    - "Cost / license"
+    - "Key difference vs Raft"
+  rows:
+    - self: true
+      cells:
+        - "**Raft**"
+        - "strongly consistent metadata, config, KV ranges"
+        - "Medium (to use) / High (to build)"
+        - "open-source implementations (etcd raft, hashicorp/raft, raft-rs)"
+        - "—"
+    - cells:
+        - "**Multi-Paxos**"
+        - "the same problem, with more flexibility"
+        - High
+        - "concept; implementations inside Spanner, Chubby and others"
+        - "Same guarantees; any server can propose, leader is an optimisation, and the many variants make it harder to implement from the papers"
+    - cells:
+        - "**Zab (ZooKeeper)**"
+        - "coordination: locks, election, config"
+        - Medium
+        - "Apache 2.0"
+        - "Primary-backup atomic broadcast with epochs and zxids; very similar in shape, delivered as ZooKeeper's recipe toolbox"
+    - cells:
+        - "**Lease on a coordination service**"
+        - "electing one active instance of your app"
+        - Low
+        - "uses etcd / ZooKeeper / Kubernetes"
+        - "Not consensus among your instances: they borrow it from the store, and must fence their own writes"
+    - cells:
+        - "**Leader-based replication with an external controller**"
+        - "high-throughput data replication (Kafka ISR)"
+        - Medium
+        - varies
+        - "A Raft/ZooKeeper controller picks leaders; data is replicated to an in-sync set, not committed by a per-entry majority vote"
+    - cells:
+        - "**Leaderless (Dynamo-style quorums, CRDTs)**"
+        - "always-writable, multi-region data"
+        - Medium
+        - varies
+        - "No leader and no single order; concurrent writes are merged, not prevented"
+  notes:
+    - "**Pick Multi-Paxos** if you are building a database and need flexible quorums or leaderless variants — and have the expertise."
+    - "**Pick ZooKeeper (Zab)** if your stack already runs it (older Hadoop, HBase, Solr) and you want its election and lock recipes."
+    - "**Pick a lease on etcd or Kubernetes** for application leader election — not a home-grown Raft — and add a fencing token."
+    - "**Pick Kafka-style ISR replication** for high-volume data streams, with consensus only for the metadata."
+    - "**Pick leaderless replication** when availability during partitions matters more than one global order: see Eventual consistency and Last-Write-Wins & CRDTs."
+
+resources:
+  - url: https://raft.github.io/
+    title: The Raft Consensus Algorithm
+    why: "The official site: paper, dissertation, talks, a list of implementations and an interactive cluster you can crash."
+  - url: https://raft.github.io/raft.pdf
+    title: "In Search of an Understandable Consensus Algorithm (extended version)"
+    why: "The paper. Figure 2 is the whole algorithm on one page and is worth printing."
+  - url: http://thesecretlivesofdata.com/raft/
+    title: The Secret Lives of Data — Raft
+    why: "A step-by-step visual walkthrough of elections and replication; the fastest first introduction."
+  - url: https://etcd.io/docs/v3.5/tuning/
+    title: etcd — Tuning
+    why: "Heartbeat and election timeout defaults, how to size them from round-trip time, and snapshot settings."
+  - url: https://kubernetes.io/docs/concepts/architecture/leases/
+    title: Kubernetes — Leases
+    why: "How the Lease object is used for node heartbeats, control-plane leader election and your own workloads."
+  - url: https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html
+    title: "Martin Kleppmann — How to do distributed locking"
+    why: "The clearest explanation of why leases need fencing tokens, with the paused-process timeline."

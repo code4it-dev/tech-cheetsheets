@@ -1,0 +1,833 @@
+title: HTTP QUERY
+slug: http-query
+tagline: The body of a POST, the promises of a GET. Finally, a search request the network is allowed to help with.
+asof: "Dec 2026 · RFC 10008, Proposed Standard (June 2026) · examples checked on .NET 10, Node.js 24, FastAPI 0.168 + uvicorn 0.57, httpx 0.29, curl 8.23"
+description: "HTTP QUERY cheatsheet: the safe, idempotent method that carries a request body (RFC 10008) — why GET and POST both fall short for complex searches, Accept-Query, cache keys that include the normalized body, Location and Content-Location, 303 redirects, CORS preflight, and how to adopt it today with a POST fallback."
+aliases:
+  - HTTP QUERY
+  - HTTP QUERY method
+  - QUERY method
+  - RFC 10008
+  - Accept-Query
+  - safe method with body
+keywords:
+  - http
+  - rest api
+  - search
+  - query method
+  - caching
+  - idempotent
+  - safe methods
+  - rfc 10008
+  - cors
+  - api design
+category: "APIs & integration"
+related:
+  - http-caching
+  - idempotency
+  - graphql
+  - reverse-proxy
+  - retry-backoff-jitter
+
+overview:
+  - "Some reads do not fit in a URL. A product search with 14 brands and 30 facets, a report filter, a GraphQL document, a JSONPath or SQL expression: as a `GET` they become a multi-kilobyte, percent-encoded query string that hits request-line limits (`414 URI Too Long`) and gets copied, filters and e-mail addresses included, into every access log, trace, browser history and `Referer` header. So teams switch to `POST /search`. That works, but `POST` tells every intermediary \"this may change state\": caches do not store the answer, and clients and proxies may not retry it automatically after a timeout."
+  - "**QUERY** closes that gap. It is a new HTTP method, defined in **RFC 10008** (IETF HTTP Working Group, Proposed Standard, June 2026; it was the Internet-Draft `draft-ietf-httpbis-safe-method-w-body`, final revision -14, and started life as a `SEARCH` method proposal). A QUERY request carries the query in its body, with a `Content-Type` that says how to read it, and the method is defined as **safe and idempotent**. Responses are cacheable, as long as the cache key includes the request body. Servers advertise the query formats they accept with the new `Accept-Query` response header, and can hand back a `Location` URL that repeats the same query with a plain `GET`."
+  - "Support is real but young. As of December 2026: ASP.NET Core and `HttpClient` expose `HttpMethods.Query` and `HttpMethod.Query` since .NET 10; Node.js parses QUERY and `fetch` sends it; Starlette/FastAPI routes accept it; curl sends it with `-X QUERY`; OpenAPI 3.2 has a `query` operation. Browsers can send it with `fetch()` (never from an HTML form), always after a CORS preflight. Caches that key on the body are the slow part: do not assume your CDN or proxy caches QUERY until its documentation says so. Most proxies simply forward it."
+  - "This page is about the method. The cache machinery it relies on (`Cache-Control`, `ETag`, `Vary`) is on HTTP caching; why idempotency matters for retries is on Idempotency & deduplication and Retry, backoff & jitter; the GraphQL page covers persisted queries, the other way to make big reads cacheable."
+
+architecture:
+  svg: http-query/architecture.svg
+  alt: A client sends QUERY with a body through a shared cache and a reverse proxy to the origin API; the cache keys on method, URL and normalized body, the proxy may retry, and the origin points to an equivalent GET-able resource
+  caption: "QUERY = POST's body + GET's semantics. Every hop may retry it; a body-aware cache may store it; a `Location` URL turns it into a plain GET for everyone else."
+
+howItWorks:
+  - md: "The first animation sends the same product search three ways and shows what each method lets the network do. The second shows the feature most people miss: a QUERY response can give the query a URL of its own."
+  - note: GET can't carry it, POST can't be trusted with it. QUERY can do both.
+  - anim:
+      id: anim-compare
+      title: 1 · One product search as GET, POST and QUERY
+      svg: http-query/anim-compare.svg
+      alt: The same search sent as GET (rejected with 414, leaks into logs), as POST (works, but not retried or cached) and as QUERY (retried by the proxy, cached by body, second request is a cache hit)
+      steps:
+        - say: "The shopper ticks 14 brands, a price band and a dozen attributes. As a `GET`, all of it is serialized into the query string: about 9 KB here, once brackets, quotes and non-ASCII brand names are percent-encoded."
+          show: [ qc-get ]
+          hl: [ qc-cl ]
+          text:
+            qc-clt: "→ a 9 KB URL"
+        - say: "Servers and proxies cap the request line, commonly around 8 KB per hop, so the proxy answers `414 URI Too Long`. The limit is per hop: a URL that passes the CDN can still fail at the load balancer or the app server."
+          move: { qc-get: [ 295, 0 ] }
+          unhl: [ qc-cl ]
+          hl: [ qc-px ]
+          text:
+            qc-pxt: 414 URI Too Long
+        - say: "Smaller filters fit, and then they leak. The whole URL, `customer=ada@example.com` included, is written to every access log, APM trace, browser history entry and `Referer` header along the way."
+          text:
+            qc-logt: "GET /products?cust=ada@…"
+          fill:
+            qc-logt: "#c53b3b"
+        - say: "So the team switches to `POST /products/search` with a JSON body. No length limit, nothing sensitive in the URL, and the log line is now harmless. The search works: `200`, 48 products."
+          hide: [ qc-get ]
+          show: [ qc-post ]
+          move: { qc-post: [ 590, 0 ] }
+          unhl: [ qc-px ]
+          hl: [ qc-or ]
+          text:
+            qc-pxt: pass-through
+            qc-logt: POST /products/search
+            qc-ort: 200 · 48 products
+          fill:
+            qc-logt: "#5f6f66"
+        - say: "But `POST` means \"this may change state\". When a connection resets mid-response, the proxy and the client library will not replay it on their own: RFC 9110 allows automatic retries only for idempotent methods. Caches skip it too, so every repeat of this search hits the database."
+          unhl: [ qc-or ]
+          hl: [ qc-px ]
+          text:
+            qc-pxt: "reset: no auto-retry"
+            qc-storet: "POST: not stored"
+          fill:
+            qc-storet: "#c53b3b"
+        - say: "Same body, different method: `QUERY /products` with `Content-Type: application/json`. The body still carries the filter. The method now promises the request is safe and idempotent, and every hop can rely on that."
+          hide: [ qc-post ]
+          show: [ qc-query ]
+          unhl: [ qc-px ]
+          hl: [ qc-cl ]
+          text:
+            qc-pxt: idle
+            qc-ort: idle
+            qc-storet: (empty)
+            qc-clt: "body: the same JSON"
+          fill:
+            qc-storet: "#5f6f66"
+        - say: "A cache that understands QUERY builds its key from the method, the URL and a hash of the **normalized** body. Nothing is stored under that key yet, so it forwards the request. The log line shows only `QUERY /products`."
+          move: { qc-query: [ 295, 0 ] }
+          unhl: [ qc-cl ]
+          hl: [ qc-px ]
+          text:
+            qc-pxt: "key: URL + #9f3a"
+            qc-logt: QUERY /products
+        - say: "The first attempt hits a connection reset. QUERY is idempotent, so the proxy may retry it by itself, and the client never sees the blip. With POST, this would have been an error page."
+          move: { qc-query: [ 590, 0 ] }
+          hl: [ qc-or ]
+          text:
+            qc-pxt: "reset → retry #1 (safe)"
+            qc-ort: 200 · 48 products
+        - say: "The API answers `200` with `Cache-Control: max-age=60`. The cache stores the response under method + URL + body hash. A different filter would produce a different hash and a separate entry."
+          unhl: [ qc-or, qc-px ]
+          text:
+            qc-storet: "QUERY /products #9f3a → 200, max-age=60"
+          fill:
+            qc-store: "#e3eedc"
+            qc-storet: "#2f6b3f"
+        - say: "A second shopper sends the same filter with its keys in a different order. Normalization yields the same `#9f3a`: a cache hit, and the API is never called. (Today this needs a QUERY-aware cache, which is still rare; see the gotchas.)"
+          hide: [ qc-query ]
+          show: [ qc-q2 ]
+          move: { qc-q2: [ 295, 0 ] }
+          hl: [ qc-px ]
+          text:
+            qc-pxt: "HIT #9f3a (age 12 s)"
+            qc-ort: idle (not called)
+            qc-v: "QUERY: a body for the filter, GET's safety for the network"
+          fill:
+            qc-verd: "#e3eedc"
+            qc-v: "#2f6b3f"
+  - heading: GET, POST and QUERY side by side
+    id: compare-methods
+  - table:
+      columns: [ Method, Safe, Idempotent, Request body, Cacheable, Auto-retry by clients / proxies, HTML forms, CORS preflight ]
+      rows:
+        - cells: [ "`GET`", yes, yes, "no defined semantics; often dropped or rejected", "yes, keyed by URL", yes, yes, "no (safelisted method)" ]
+        - cells: [ "`POST`", no, no, "yes", "only with explicit freshness, for later GETs; almost never in practice", "no", yes, "only if headers or `Content-Type` leave the safelist (e.g. `application/json`)" ]
+        - self: true
+          cells: [ "**`QUERY`**", yes, yes, "yes, and required, with a `Content-Type`", "yes, key must include the body", yes, "no", "always (not a safelisted method)" ]
+  - note: Location is the quiet superpower. one QUERY, then a URL anyone can GET.
+  - anim:
+      id: anim-location
+      title: 2 · From QUERY to a cacheable, shareable GET
+      svg: http-query/anim-location.svg
+      alt: A QUERY response carries Location pointing to a stored query; the client shares the URL, and later GET requests are cached by an ordinary shared cache and revalidated
+      steps:
+        - say: "An analyst runs a report: `QUERY /reports/sales` with the body `{\"region\":\"EU\",\"quarter\":\"Q3\",\"groupBy\":\"sku\"}`."
+          show: [ ql-q ]
+          hl: [ ql-cl ]
+        - say: "The shared cache in front has no body-aware key for QUERY, so it just forwards it. Most caches behave like this today, and it is correct: forwarding is always allowed."
+          move: { ql-q: [ 590, 0 ] }
+          unhl: [ ql-cl ]
+          hl: [ ql-or ]
+          text:
+            ql-cat: "QUERY: forward"
+            ql-ort: running report
+        - say: "The server stores the query **definition**, not the rows, under an id. That makes `/queries/abc123` the **equivalent resource**: a GET to it repeats the same query without resending the body."
+          hide: [ ql-q ]
+          show: [ ql-sq ]
+          text:
+            ql-ort: saved as abc123
+        - say: "The response is `200` with the rows, plus `Location: /queries/abc123`. RFC 10008 defines that header on a 2xx QUERY response as \"you can GET this URL to repeat the query\"."
+          show: [ ql-resp ]
+          move: { ql-resp: [ -590, 0 ] }
+          unhl: [ ql-or ]
+          hl: [ ql-cl ]
+          text:
+            ql-clt: rows + Location
+        - say: "The app turns the Location into a link: pasted into a ticket, bookmarked, embedded in a dashboard. A URL is shareable; a request body is not."
+          hide: [ ql-resp ]
+          show: [ ql-sh ]
+          unhl: [ ql-cl ]
+        - say: "Next morning a colleague opens the link: a plain `GET /queries/abc123`, no body. The cache keys GETs by URL like it always has. First time: a miss."
+          show: [ ql-get ]
+          move: { ql-get: [ 295, 0 ] }
+          hl: [ ql-ca ]
+          text:
+            ql-cat: "MISS (by URL)"
+        - say: "The origin re-runs the stored query and answers with `Cache-Control: max-age=300` and `ETag: \"v7\"`. The cache stores it. No body-aware cache key needed: this is ordinary GET caching."
+          move: { ql-get: [ 590, 0 ] }
+          unhl: [ ql-ca ]
+          hl: [ ql-or ]
+          text:
+            ql-ort: "re-run: 200, ETag v7"
+            ql-cet: GET /queries/abc123
+          fill:
+            ql-ce: "#e3eedc"
+            ql-cet: "#2f6b3f"
+        - say: "A second colleague opens the same link 40 seconds later: a hit, served by the cache. Any CDN in production today can do this part."
+          hide: [ ql-get ]
+          show: [ ql-get2 ]
+          move: { ql-get2: [ 295, 0 ] }
+          unhl: [ ql-or ]
+          hl: [ ql-ca ]
+          text:
+            ql-cat: "HIT (age 40 s)"
+        - say: "After five minutes the entry goes stale; the cache revalidates with `If-None-Match: \"v7\"` and gets `304`. A server can also skip the rows entirely and answer the QUERY with `303 See Other` + `Location`, telling the client to GET the result there."
+          unhl: [ ql-ca ]
+          text:
+            ql-cat: 304 via If-None-Match
+            ql-v: "Location makes a QUERY bookmarkable, and cacheable by any CDN today"
+          fill:
+            ql-verd: "#e3eedc"
+            ql-v: "#2f6b3f"
+
+concepts:
+  - term: QUERY method
+    short: "An HTTP method that asks the target resource to process the request body as a query, safely and idempotently, and return the result."
+    see: [ Safe and idempotent, Query content, Accept-Query ]
+    detail: |
+      QUERY is defined in RFC 10008 (June 2026). The request looks like a POST, with a body and a `Content-Type`, but the method's semantics are those of a read:
+
+      ```http
+      QUERY /products HTTP/1.1
+      Host: shop.example
+      Content-Type: application/json
+      Accept: application/json
+
+      {"brand":["acme","globex"],"price":{"max":50},"inStock":true}
+      ```
+
+      The URL names **what** is queried (the collection, the index, the report); the body says **how**. The response is whatever a GET of the equivalent resource would return: usually `200` with results, possibly with `Location` or `Content-Location`, or `303` pointing to a GET-able result.
+
+      #### Where it came from
+      | Stage | Document |
+      | --- | --- |
+      | individual proposal | `draft-snell-search-method`, a `SEARCH` method |
+      | HTTP WG draft | `draft-ietf-httpbis-safe-method-w-body`, renamed QUERY; -14 was the last revision |
+      | June 2026 | RFC 10008, Proposed Standard |
+
+      #### How it relates
+      - It is defined as **Safe and idempotent**; the body is the **Query content**, and **Accept-Query** advertises which formats a resource accepts.
+  - term: Safe and idempotent
+    short: "Safe: the client does not ask for any state change. Idempotent: sending it twice has the same intended effect as once. QUERY is both, like GET."
+    see: [ Automatic retries, Cache key with body, POST for search ]
+    detail: |
+      These two words, defined in RFC 9110, are what intermediaries act on. Neither forbids side effects on the server (logging, metrics, a stored query); they say the **client did not request** any and cannot be blamed for them.
+
+      | Method | Safe | Idempotent |
+      | --- | --- | --- |
+      | GET, HEAD, OPTIONS | yes | yes |
+      | **QUERY** | **yes** | **yes** |
+      | PUT, DELETE | no | yes |
+      | POST, PATCH | no | no |
+
+      What the promise unlocks: **Automatic retries** after a dropped connection, caching, prefetching, and crawlers or link checkers that may call the method without fear. What it costs: your handler must really be read-only. A QUERY endpoint that also writes ("search and mark as seen") breaks every one of those assumptions, exactly as a state-changing GET would.
+
+      #### How it relates
+      - The difference from **POST for search** is not the body, it is this promise. See Idempotency & deduplication for making non-idempotent operations safe to repeat.
+  - term: Query content
+    short: "The request body is the query, and its `Content-Type` says how to read it: form fields, JSON, SQL, JSONPath, or your own media type."
+    see: [ Accept-Query, QUERY method, Body normalization ]
+    detail: |
+      RFC 10008 says the content and its media type **define** the query. The server must not guess: a missing or inconsistent `Content-Type` fails the request.
+
+      #### Status codes the RFC names
+      | Code | When |
+      | --- | --- |
+      | `400` | `Content-Type` missing, or does not match the content (no sniffing) |
+      | `415` | media type not supported for QUERY on this resource |
+      | `422` | understood, but the query cannot be run (unknown field, bad table name) |
+      | `406` | the `Accept` format cannot be produced |
+
+      The RFC's own examples use `application/x-www-form-urlencoded` (the same fields you would put in a query string, moved into the body), `application/sql`, `application/jsonpath` and XSLT. In practice most APIs will take `application/json` with a documented schema, or a vendor type like `application/vnd.shop.search+json` so the format can be versioned.
+
+      #### How it relates
+      - Formats are advertised with **Accept-Query** and compared byte-for-byte or after **Body normalization** when caching.
+  - term: Accept-Query
+    short: "A response header listing the media types a resource accepts as QUERY content. Its presence also says QUERY is supported."
+    see: [ Query content, Discovery and fallback, QUERY method ]
+    detail: |
+      `Allow` lists methods; `Accept-Query` lists **query formats**. It is a Structured Field list of media ranges, without parameters, and order carries no meaning:
+
+      ```http
+      HTTP/1.1 200 OK
+      Allow: GET, QUERY, OPTIONS, HEAD
+      Accept-Query: application/x-www-form-urlencoded, application/sql
+      ```
+
+      Wildcards are limited to `*/*` and `type/*`. The header applies to every URI with the same path; the query component is ignored.
+
+      Send it on GET, HEAD and OPTIONS responses as well as on QUERY responses, so clients can discover support without guessing. A client that sends an unsupported format gets `415`, ideally with the supported types listed.
+
+      #### How it relates
+      - The main input to **Discovery and fallback**. It describes **Query content** formats, not result formats; those still come from `Accept` and `Content-Type`.
+  - term: Cache key with body
+    short: "QUERY responses are cacheable, but the cache key must include the request body and its media type, not just method and URL."
+    see: [ Body normalization, Location, Safe and idempotent ]
+    detail: |
+      HTTP caching normally keys on method + URL (+ `Vary` headers). For QUERY, every request to `/products` has the same URL, so a URL-only key would hand one shopper's results to the next. RFC 10008 therefore requires the key to incorporate the request content and related metadata such as `Content-Type`.
+
+      ```
+      key = QUERY  https://shop.example/products
+            + application/json
+            + sha256(normalized body)
+      ```
+
+      Freshness, `ETag`, `Vary` and revalidation work as for GET (see HTTP caching). Conditional QUERY requests are allowed too: `If-None-Match` with a QUERY returns `304` when the result has not changed.
+
+      #### Reality check, December 2026
+      | Layer | What to expect |
+      | --- | --- |
+      | browser HTTP cache | do not rely on it for QUERY |
+      | CDN / shared caches | forwarding is common; body-keyed caching only where documented |
+      | your own app cache | fully under your control: hash the normalized body yourself |
+
+      #### How it relates
+      - **Body normalization** decides which bodies count as "the same". **Location** sidesteps the problem by giving the query a URL.
+  - term: Body normalization
+    short: "Removing differences that do not change meaning (key order, whitespace, encoding) before hashing the body, so equivalent queries share one cache entry."
+    see: [ Cache key with body, Query content ]
+    figure:
+      svg: http-query/normalize.svg
+      alt: Two JSON bodies differing only in key order and whitespace map to the same key; a body with a different value maps to a different key
+    detail: |
+      Without normalization, `{"a":1,"b":2}` and `{ "b": 2, "a": 1 }` are two cache entries for one question. RFC 10008 lets caches normalize: remove content-encoding, apply knowledge of the media type (including `+json` suffixes), and treat semantically insignificant differences as equal, **for key generation only**. The request forwarded upstream is unchanged. A client can ask caches not to normalize with the `no-transform` request directive; the RFC calls this advisory.
+
+      ::figure::
+
+      #### What is safe to normalize
+      | Change | For JSON |
+      | --- | --- |
+      | whitespace, key order | safe |
+      | `gzip` vs identity encoding | safe (decode first) |
+      | array order (`["acme","globex"]`) | only if your API says order is irrelevant |
+      | number forms (`50` vs `50.0`) | risky |
+      | unknown fields | never drop: the origin may use them |
+
+      Over-normalizing is the dangerous direction: two different queries collapse into one key and users get each other's results. When in doubt, normalize less and accept a lower hit rate.
+  - term: Location
+    short: "In a 2xx QUERY response, `Location` names an equivalent resource: a URL that repeats the same query with a plain GET, no body needed."
+    see: [ Content-Location, Redirects and 303, Cache key with body ]
+    detail: |
+      This is the bridge from QUERY to the existing web. The server stores the query (often just the normalized body, keyed by its hash) and returns a URL for it:
+
+      ```http
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+      Location: /queries/abc123
+
+      [ {"sku":"A-1","units":420}, … ]
+      ```
+
+      A later `GET /queries/abc123` re-runs the query, so results stay current. That URL can be bookmarked, shared, put in an e-mail, and cached by any CDN using plain GET rules, with no body-aware key. If the GET fails later (the stored query expired), the client still has the original QUERY to fall back on.
+
+      Pick ids that do not leak the query: a hash or random id, never the filter itself, which would put the sensitive data back into URLs and logs.
+
+      #### How it relates
+      - **Content-Location** points to stored **results** instead. **Redirects and 303** let the server answer with only the Location.
+  - term: Content-Location
+    short: "In a QUERY response, `Content-Location` points to a resource holding these particular results, which the client can GET later, possibly only for a while."
+    see: [ Location, Redirects and 303 ]
+    detail: |
+      The two headers look alike and mean different things:
+
+      | Header | Points to | A GET there returns |
+      | --- | --- | --- |
+      | `Location` | the stored **query** | fresh results, the query is re-run |
+      | `Content-Location` | the stored **result** | this snapshot, unchanged |
+
+      ```http
+      HTTP/1.1 200 OK
+      Content-Location: /contacts/stored-results/17
+      Location: /contacts/stored-queries/42
+      ```
+
+      A result URL is useful for paging through a large result set or exporting it, and for consistency: everyone opening it sees the same rows. RFC 10008 notes it might be temporary, so expect `404` or `410` after expiry and fall back to the query.
+
+      #### How it relates
+      - Use **Location** for "the live report", `Content-Location` for "the numbers as of this morning".
+  - term: Redirects and 303
+    short: "`303 See Other` tells the client to GET the result at `Location`. `301`/`302`/`307`/`308` mean \"send the same QUERY there\", and it never turns into a GET."
+    see: [ Location, Content-Location ]
+    detail: |
+      With POST, history left a mess: browsers turn a POST into a GET after a `301` or `302`. RFC 10008 explicitly does **not** carry that over to QUERY.
+
+      | Status | Client does |
+      | --- | --- |
+      | `301`, `308` | repeat the same QUERY, with body, at the new URL (permanent) |
+      | `302`, `307` | repeat the same QUERY at the new URL (temporary) |
+      | `303` | send a **GET** to `Location`: the result lives there |
+
+      `303` is the "indirect response": the server runs or stores the query, then answers with only a pointer. It is handy for expensive reports (the GET can be served by a CDN, polled, or shared) and keeps the QUERY response tiny.
+
+      ```http
+      HTTP/1.1 303 See Other
+      Location: /contacts/stored-queries/42
+      ```
+
+      Check your HTTP client: older redirect logic written before QUERY existed may not follow redirects for an unknown method, or may drop the body.
+  - term: Automatic retries
+    short: "Because QUERY is idempotent, clients, proxies and load balancers may replay it after a dropped connection, without asking the application."
+    see: [ Safe and idempotent, POST for search ]
+    detail: |
+      RFC 9110 lets a client or intermediary automatically retry a request whose method is idempotent when the connection fails before the response arrives. For POST, the only honest answer to "did the first attempt run?" is "maybe", so the stack gives up and surfaces an error. QUERY removes the doubt, so the retry can happen below the application.
+
+      What actually retries, and on which conditions, is product configuration, and many products predate QUERY. Check whether your proxy, gateway or client library decides by a fixed list of idempotent methods (GET, HEAD, PUT, DELETE, OPTIONS, TRACE) and needs QUERY added explicitly, or whether it treats an unknown method as non-idempotent and never retries it.
+
+      #### How it relates
+      - Retries still need backoff, jitter and a budget: see Retry, backoff & jitter. Reverse proxy covers per-hop timeouts and retry settings.
+  - term: CORS preflight
+    short: "QUERY is not a CORS-safelisted method, so every cross-origin `fetch` with QUERY is preceded by an `OPTIONS` preflight."
+    see: [ Discovery and fallback, POST for search ]
+    figure:
+      svg: http-query/preflight.svg
+      alt: The browser sends OPTIONS with Access-Control-Request-Method QUERY, the API allows it, then the browser sends the QUERY
+    detail: |
+      Only GET, HEAD and POST are safelisted. A cross-origin QUERY therefore always costs a preflight round trip, the first time per origin and URL until the preflight cache (`Access-Control-Max-Age`) expires. A cross-origin `POST` with `Content-Type: application/json` is preflighted too, so for most JSON APIs nothing changes.
+
+      ::figure::
+
+      The server must answer the preflight with QUERY in `Access-Control-Allow-Methods` and `Content-Type` in `Access-Control-Allow-Headers`:
+
+      ```csharp
+      builder.Services.AddCors(o => o.AddPolicy("shop", p => p
+          .WithOrigins("https://shop.example")
+          .WithMethods("GET", "QUERY")
+          .WithHeaders("Content-Type")
+          .SetPreflightMaxAge(TimeSpan.FromHours(1))));
+      ```
+
+      HTML forms cannot send QUERY at all: browsers only submit forms with GET or POST (and `dialog`). QUERY from a browser means JavaScript.
+  - term: GET with a body
+    short: "Putting a body on a GET. RFC 9110 gives that body no defined semantics, and intermediaries may drop it, reject the request or ignore it."
+    see: [ QUERY method, POST for search ]
+    detail: |
+      Elasticsearch's `GET /_search` with a JSON body made this famous, and it works between a client and a server that both agree. Everything in the middle is free to disagree:
+
+      | Component | Typical behaviour with a GET body |
+      | --- | --- |
+      | browsers' `fetch` | throws: GET and HEAD cannot have a body |
+      | some proxies, CDNs, load balancers | strip the body or reject the request |
+      | caches | ignore the body, key by URL: wrong results |
+      | some client libraries | refuse to send it, or send it silently empty |
+
+      RFC 9110 says a GET body has no generally defined semantics and that sending one may cause some implementations to reject the request. That is exactly why the HTTP WG defined a **new** method instead of blessing GET bodies: an unknown method is forwarded or rejected cleanly with `405`/`501`, while a body on a well-known method can vanish without anyone noticing.
+
+      #### How it relates
+      - QUERY is the standardized replacement. Elasticsearch itself also accepts `POST /_search`, which is the **POST for search** pattern.
+  - term: POST for search
+    short: "The current workaround: a `POST /search` (or `/_search`, `/graphql`) whose body is a read-only query. It works everywhere and promises nothing."
+    see: [ Safe and idempotent, Automatic retries, Persisted queries over GET ]
+    detail: |
+      Elasticsearch `POST /_search`, GraphQL over POST, countless `POST /orders/search` endpoints: it is the dominant pattern for big reads, and it is not wrong. What you lose is everything the network infers from the method:
+
+      | Lost with POST | Consequence |
+      | --- | --- |
+      | safe | link checkers, prefetchers and tools must avoid it |
+      | idempotent | no automatic retry; client code has to decide |
+      | cacheable | every repeat hits the origin |
+      | self-describing | an API reviewer cannot tell a search from a write |
+
+      You can paper over the retry part with an `Idempotency-Key` header (see Idempotency & deduplication), but that is machinery built to make **writes** repeatable; a read should not need it.
+
+      #### How it relates
+      - QUERY keeps the same body and moves the promise into the method. It is also the natural **fallback** while support catches up: see **Discovery and fallback**.
+  - term: Persisted queries over GET
+    short: "Register a query in advance and call it by id with a GET. It solves the same caching problem as QUERY, for queries known at build time."
+    see: [ POST for search, Location ]
+    detail: |
+      GraphQL's persisted queries (and trusted documents) hash each operation at build time; the client sends `GET /graphql?id=sha256:…&variables=…`. The request is short, GET-cacheable by any CDN, and arbitrary queries can be refused. See GraphQL for the details.
+
+      | | Persisted query over GET | QUERY |
+      | --- | --- | --- |
+      | arbitrary, ad-hoc queries | no (unless registered on the fly) | yes |
+      | works with today's CDNs | yes | only where body-keyed caching exists |
+      | variables in the URL | yes (still logged) | no, in the body |
+      | needs a build step | yes | no |
+
+      The two combine well: the `Location` header of a QUERY response is essentially a persisted query created at run time.
+  - term: Method override header
+    short: "Tunneling one method through another with `X-HTTP-Method-Override: QUERY` on a POST. A last resort that hides the real semantics from every intermediary."
+    see: [ Discovery and fallback, POST for search ]
+    detail: |
+      Some stacks honour `X-HTTP-Method-Override` (or `X-HTTP-Method`, `X-Method-Override`) on a POST and route it as the named method. It gets QUERY through a hop that only knows GET and POST, but:
+
+      - Every intermediary still sees **POST**: no automatic retries, no caching, so the main benefits are gone.
+      - It is a security smell. If the override is honoured for any method, a request that a WAF or gateway let through as POST can reach a `DELETE` handler. Allow-list `QUERY` only, and only on POST.
+      - None of these headers is standard; RFC 10008 does not mention them.
+
+      Prefer a plain `POST /search` route that shares the handler. It is honest about what the network sees.
+
+      ```csharp
+      // only if you must: POST + X-HTTP-Method-Override: QUERY is routed as QUERY
+      app.UseHttpMethodOverride();
+      ```
+
+      ASP.NET Core's `UseHttpMethodOverride` reads `X-HTTP-Method-Override` on POST requests; it does not allow-list methods for you.
+  - term: Discovery and fallback
+    short: "Find out whether a hop chain supports QUERY (`Allow`, `Accept-Query`, `405`/`501`) and fall back to POST for search when it does not."
+    see: [ Accept-Query, POST for search, Method override header ]
+    detail: |
+      A server that does not know QUERY at all should answer `501 Not Implemented`; one that knows it but not for this resource answers `405 Method Not Allowed` with an `Allow` header. Some intermediaries do worse: a `400`, a `403` from a WAF rule, or a dropped body.
+
+      #### A practical adoption plan
+      1. Serve the same handler on `QUERY /products` **and** `POST /products/search`.
+      2. Send `Accept-Query` and `Allow` on responses, so clients can discover support.
+      3. Clients try QUERY; on `405`, `501` (or a known-broken path) they switch to the POST route and remember the decision.
+      4. Test every hop: CDN, WAF, API gateway, load balancer, service mesh, client SDKs, OpenAPI tooling.
+
+      | Signal | Meaning |
+      | --- | --- |
+      | `Accept-Query` present | QUERY supported, these formats |
+      | `405` + `Allow` without QUERY | server knows QUERY, not here |
+      | `501` | method unknown to some hop |
+  - term: OpenAPI query operation
+    short: "OpenAPI 3.2 can describe QUERY natively with a `query:` operation on a path; older versions cannot express it."
+    see: [ Discovery and fallback, Query content ]
+    detail: |
+      OpenAPI 3.2 added `query` next to `get`, `post` and the rest, with a `requestBody` like any POST:
+
+      ```yaml
+      paths:
+        /products:
+          query:
+            summary: Advanced product search
+            requestBody:
+              required: true
+              content:
+                application/json:
+                  schema: { $ref: '#/components/schemas/ProductFilter' }
+            responses:
+              '200': { description: Matching products }
+      ```
+
+      3.2 also introduced `additionalOperations` for other non-standard methods. Generators, gateways and documentation tools catch up at their own pace: before publishing a QUERY endpoint, check that your document generator emits it and that your client generators produce a call for it. Where the toolchain is still on 3.0 or 3.1, document the `POST` fallback route as the primary contract.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Code patterns
+  note: ship QUERY and POST /search on the same handler. let the clients upgrade themselves.
+  groups:
+    - group: On the wire
+      items:
+        - lang: http
+          code: |-
+            QUERY /products HTTP/1.1
+            Host: shop.example
+            Content-Type: application/json
+            Accept: application/json
+
+            {"brand":["acme","globex"],"price":{"max":50},"inStock":true}
+
+            HTTP/1.1 200 OK
+            Content-Type: application/json
+            Cache-Control: max-age=60
+            Accept-Query: application/json
+            Location: /products/queries/9f3a
+
+            [{"sku":"A-1","name":"Trail shoe","price":49.0}, …]
+          what: "A complete exchange. `Content-Type` is mandatory; `Location` is optional and gives the query a GET-able URL."
+        - lang: http
+          code: |-
+            OPTIONS /products HTTP/1.1
+            Host: shop.example
+
+            HTTP/1.1 204 No Content
+            Allow: GET, QUERY, OPTIONS, HEAD
+            Accept-Query: application/json, application/x-www-form-urlencoded
+          what: "Discovery: `Allow` says QUERY is supported, `Accept-Query` says in which formats."
+    - group: curl
+      items:
+        - lang: bash
+          code: |-
+            curl -i -X QUERY https://shop.example/products \
+              -H 'Content-Type: application/json' \
+              --data '{"brand":["acme"],"price":{"max":50}}'
+          what: "curl sends any method with `-X`; `--data` supplies the body. `-i` shows `Location` and `Accept-Query`."
+        - lang: bash
+          code: |-
+            curl -sI -X OPTIONS https://shop.example/products | grep -iE '^(allow|accept-query):'
+            curl -s -o /dev/null -w '%{http_code}\n' -X QUERY https://shop.example/products \
+              -H 'Content-Type: application/json' --data '{}'     # 405/501 → no QUERY on this path
+          what: "Probe a hop chain: does every layer pass QUERY through, and what does the server advertise?"
+    - group: Server
+      items:
+        - lang: csharp
+          code: |-
+            // .NET 10+: HttpMethods.Query is built in. Same handler on QUERY and POST.
+            app.MapMethods("/products", [HttpMethods.Query], Search);
+            app.MapPost("/products/search", Search);
+
+            static async Task<IResult> Search(ProductFilter filter, ICatalog catalog, HttpResponse res)
+            {
+                res.Headers["Accept-Query"] = "application/json";
+                res.Headers.CacheControl = "max-age=60";
+                return Results.Ok(await catalog.SearchAsync(filter));
+            }
+
+            public sealed record ProductFilter(string[] Brand, PriceRange? Price, bool InStock = false);
+            public sealed record PriceRange(decimal? Min, decimal? Max);
+          what: "C# minimal API. There is no `MapQuery` shortcut; `MapMethods` with `HttpMethods.Query` routes it, and the JSON body binds as for POST."
+        - lang: csharp
+          code: |-
+            [ApiController, Route("orders")]
+            public sealed class OrdersController(IOrders orders) : ControllerBase
+            {
+                [AcceptVerbs("QUERY")]            // there is no [HttpQuery] attribute
+                public async Task<IActionResult> Search([FromBody] OrderFilter filter) =>
+                    Ok(await orders.SearchAsync(filter));
+            }
+          what: "C# MVC controller. A wrong `Content-Type` gets `415` from `[ApiController]` automatically."
+        - lang: python
+          code: |-
+            from fastapi import FastAPI, Response
+            from pydantic import BaseModel
+
+            app = FastAPI()
+
+            class ProductFilter(BaseModel):
+                brand: list[str] = []
+                max_price: float | None = None
+                in_stock: bool = False
+
+            @app.api_route("/products", methods=["QUERY"])
+            @app.post("/products/search")
+            async def search(criteria: ProductFilter, response: Response) -> list[dict]:
+                response.headers["Accept-Query"] = "application/json"
+                response.headers["Cache-Control"] = "max-age=60"
+                return await catalog.search(criteria)
+          what: "Python with FastAPI. Starlette routes accept any method name; tested under uvicorn with both the httptools and h11 parsers."
+    - group: Client
+      items:
+        - lang: csharp
+          code: |-
+            // .NET 10+: HttpMethod.Query; on older runtimes use new HttpMethod("QUERY")
+            using var req = new HttpRequestMessage(HttpMethod.Query, "https://shop.example/products")
+            {
+                Content = JsonContent.Create(new ProductFilter(["acme", "globex"], new(null, 50m)))
+            };
+            using var res = await http.SendAsync(req, ct);
+            res.EnsureSuccessStatusCode();
+            var products = await res.Content.ReadFromJsonAsync<Product[]>(ct);
+            Uri? shareable = res.Headers.Location;      // GET-able equivalent, if the server gave one
+          what: "C# `HttpClient`. There is no `QueryAsync` helper; build the request and `SendAsync` it."
+        - lang: python
+          code: |-
+            import httpx
+
+            async with httpx.AsyncClient(base_url="https://shop.example") as client:
+                res = await client.request(
+                    "QUERY", "/products",
+                    json={"brand": ["acme", "globex"], "max_price": 50},
+                )
+                res.raise_for_status()
+                products = res.json()
+                shareable = res.headers.get("location")   # GET-able equivalent, if any
+          what: "Python with httpx. `request()` takes any method string and sends the body with it."
+        - lang: javascript
+          code: |-
+            const res = await fetch("https://api.shop.example/products", {
+              method: "QUERY",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ brand: ["acme"], price: { max: 50 } }),
+            });
+          what: "JavaScript `fetch`, shown because the browser is where CORS bites: cross-origin, this is always preflighted. Works the same in Node.js."
+    - group: Fallback and caching
+      items:
+        - lang: csharp
+          code: |-
+            public sealed class ProductSearchClient(HttpClient http)
+            {
+                private bool _queryUnsupported;          // remember per base address
+
+                public async Task<Product[]> SearchAsync(ProductFilter filter, CancellationToken ct)
+                {
+                    if (!_queryUnsupported)
+                    {
+                        using var req = new HttpRequestMessage(HttpMethod.Query, "products")
+                            { Content = JsonContent.Create(filter) };
+                        using var res = await http.SendAsync(req, ct);
+                        if (res.StatusCode is not (HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotImplemented))
+                            return (await res.EnsureSuccessStatusCode()
+                                .Content.ReadFromJsonAsync<Product[]>(ct))!;
+                        _queryUnsupported = true;
+                    }
+                    using var post = await http.PostAsJsonAsync("products/search", filter, ct);
+                    return (await post.EnsureSuccessStatusCode()
+                        .Content.ReadFromJsonAsync<Product[]>(ct))!;
+                }
+            }
+          what: "C# client fallback: try QUERY, switch to the POST route on `405`/`501` and remember it. Only QUERY attempts may be retried blindly."
+        - lang: python
+          code: |-
+            class ProductSearchClient:
+                def __init__(self, client: httpx.AsyncClient) -> None:
+                    self._client = client
+                    self._query_unsupported = False
+
+                async def search(self, criteria: dict) -> list[dict]:
+                    if not self._query_unsupported:
+                        res = await self._client.request("QUERY", "/products", json=criteria)
+                        if res.status_code not in (405, 501):
+                            return res.raise_for_status().json()
+                        self._query_unsupported = True
+                    res = await self._client.post("/products/search", json=criteria)
+                    return res.raise_for_status().json()
+          what: "Python equivalent with httpx."
+        - lang: csharp
+          code: |-
+            // App-level cache key: normalize by round-tripping through the typed model
+            static string CacheKey(ProductFilter f)
+            {
+                var canonical = f with { Brand = [.. f.Brand.Order(StringComparer.Ordinal)] };
+                var bytes = JsonSerializer.SerializeToUtf8Bytes(canonical);   // fixed property order
+                return "products:" + Convert.ToHexString(SHA256.HashData(bytes))[..16];
+            }
+          what: "C#: binding to a record and re-serializing removes whitespace and key-order differences. Sort arrays only when order is meaningless."
+        - lang: python
+          code: |-
+            import hashlib, json
+
+            def cache_key(body: dict) -> str:
+                body = {**body, "brand": sorted(body.get("brand", []))}   # order-insensitive field
+                canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+                return "products:" + hashlib.sha256(canonical.encode()).hexdigest()[:16]
+          what: "Python: `sort_keys` plus compact separators is a canonical JSON form good enough for a cache key."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - "Complex queries of any size, in any format, without URL length limits or percent-encoding."
+      - "Filters stay out of URLs, so out of access logs, browser history and `Referer` headers by default."
+      - "Safe and idempotent by definition: clients and proxies may retry it after a dropped connection."
+      - "Cacheable in principle, with the body in the key, and cacheable today through a `Location` URL."
+      - "Self-describing: a reviewer, a gateway policy or an OpenAPI 3.2 document can tell a search from a write."
+      - "`Accept-Query` gives a standard way to discover support and supported query languages."
+  bad:
+    heading: Cons
+    items:
+      - "Young: RFC since June 2026. Some proxies, WAFs, gateways, SDKs and doc generators still reject or mishandle it."
+      - "Body-keyed caching is rare in CDNs and browsers; the caching benefit is mostly theoretical without a `Location` URL."
+      - "Not usable from HTML forms, and every cross-origin browser call needs a CORS preflight."
+      - "Results are not linkable unless the server mints a `Location` URL."
+      - "Normalization mistakes in a cache can serve one user's results to another."
+      - "You will run a POST fallback route for years, so two routes to test and document."
+
+useCases:
+  - title: Faceted product search
+    body: "An e-commerce site with dozens of facets kept hitting `414` on deep-linked filters and leaking customer segments into CDN logs. The search moved to `QUERY /products` with a JSON filter, keeping `POST /products/search` as a fallback for older mobile apps. Popular filter combinations get a `Location` URL, which the CDN caches as an ordinary GET."
+  - title: Reporting and analytics APIs
+    body: "A BI backend accepts report definitions (dimensions, measures, date ranges) that run to several kilobytes. With QUERY, the API gateway retries a report request after a pod restart instead of returning an error, and each response carries `Location: /reports/queries/{hash}` so dashboards can embed and share a live report link."
+  - title: Query languages over HTTP
+    body: "A search service exposes JSONPath and a SQL subset. It advertises `Accept-Query: application/jsonpath, application/sql` on the collection, returns `415` for anything else and `422` for queries that parse but reference unknown fields, exactly the split RFC 10008 describes."
+  - title: GraphQL and RPC-style reads
+    body: "A team running GraphQL over POST serves read-only operations on QUERY, while mutations stay on POST. The method finally matches the operation type, retries become automatic for reads, and persisted queries over GET remain the path for CDN caching."
+
+when:
+  note: "if you'd want it to be a GET but it won't fit in the URL, it's a QUERY"
+  good:
+    heading: Use it when…
+    items:
+      - "The query is too large or too structured for a query string (deep filters, query languages, GraphQL reads)."
+      - "Filter values are sensitive and must stay out of URLs and logs."
+      - "The operation is genuinely read-only and you want retries without idempotency keys."
+      - "You control the hop chain, or have tested it: service-to-service APIs behind your own gateway."
+      - "You can offer a `Location` URL for results worth sharing or caching."
+  bad:
+    heading: Avoid it when…
+    items:
+      - "The filter fits comfortably in a URL and should be linkable. Use **GET** with a query string; see HTTP caching."
+      - "The operation changes anything, even \"mark as read\". Use **POST**, with an idempotency key; see Idempotency & deduplication."
+      - "Some hop you cannot change rejects unknown methods (old WAF, gateway, SDK). Use **POST for search** until it is upgraded."
+      - "You need CDN caching today for a fixed set of queries. Use **GraphQL persisted queries** or other GET-able ids."
+      - "You need typed, streaming RPC between services. Use **gRPC**."
+
+gotchas:
+  note: the method is easy. the hops between you and the server are the work.
+  items:
+    - mistake: "Assuming every hop forwards QUERY."
+      why: "WAF rule sets, API gateways, older load balancers and client SDKs often allow-list methods. The failure is a `400`, `403`, `405` or `501` from a layer you did not write, and sometimes only in production."
+      fix: "Probe each environment with `curl -X QUERY`, add QUERY to method allow-lists explicitly, and keep the POST fallback route."
+    - mistake: "Caching QUERY by URL only."
+      why: "A cache told to store QUERY but not to key on the body collapses every search to `/products` into one entry. Users get someone else's results, and nothing errors."
+      fix: "Never enable QUERY caching in a proxy or CDN unless it documents body-aware keys. Prefer `Location` URLs, or cache in the application keyed by a hash of the normalized body."
+    - mistake: "Expecting the browser or CDN to cache QUERY responses for you."
+      why: "The RFC makes them cacheable; it does not make anyone implement it. As of December 2026, body-keyed caching is not something you can assume in browsers or CDNs."
+      fix: "Treat caching as a bonus. Get real cache hits by returning `Location` (or `303`) and letting plain GETs do the caching."
+    - mistake: "Writing state in a QUERY handler."
+      why: "Retries, prefetchers and caches assume it is safe. A handler that also writes (\"save last search\", \"increment quota\") runs those effects an unpredictable number of times."
+      fix: "Keep QUERY handlers read-only. Side effects like analytics are fine only if repeating them is harmless."
+    - mistake: "Putting the query itself into the `Location` URL."
+      why: "`/queries?brand=acme&customer=ada@example.com` brings back exactly the URL logging problem QUERY was used to avoid."
+      fix: "Use an opaque id: a hash of the normalized body or a random id, stored server-side."
+    - mistake: "Accepting a body without checking `Content-Type`."
+      why: "RFC 10008 requires failing the request when the media type is missing or inconsistent. Sniffing the format opens the door to cache-key confusion and parser differentials between proxy and origin."
+      fix: "Require the header, return `400` when missing, `415` when unsupported, `422` when the query cannot run, and advertise formats with `Accept-Query`."
+    - mistake: "Using `X-HTTP-Method-Override` as the adoption strategy."
+      why: "Intermediaries still see POST, so no retries and no caching. And an override honoured for every method lets a POST reach DELETE handlers past a gateway's rules."
+      fix: "Serve a separate `POST /search` route on the same handler. If you must use an override, allow-list QUERY only."
+    - mistake: "Forgetting the CORS preflight."
+      why: "Browsers preflight every cross-origin QUERY. Without QUERY in `Access-Control-Allow-Methods` the call fails, and without `Access-Control-Max-Age` every search pays an extra round trip."
+      fix: "Allow QUERY and `Content-Type` in the CORS policy and set a preflight max age."
+
+alternatives:
+  columns: [ Approach, Best for, Complexity, Network support today, "Key difference vs QUERY" ]
+  rows:
+    - self: true
+      cells: [ "**HTTP QUERY**", "large or sensitive read-only queries", Low–medium, "growing; test every hop", "—" ]
+    - cells: [ "**GET + query string**", "small, linkable filters", Low, universal, "Linkable and cached everywhere, but limited in size and leaks filters into logs" ]
+    - cells: [ "**POST for search**", "large queries on any stack today", Low, universal, "Works everywhere; no safety promise, no automatic retries, no caching" ]
+    - cells: [ "**GET with a body**", "nothing new", Low, "unreliable", "Undefined semantics; bodies get dropped or rejected by intermediaries and `fetch`" ]
+    - cells: [ "**Stored search resource**", "expensive or long-lived searches", Medium, universal, "`POST /searches` creates `/searches/{id}`, then GET it. Two requests, but every hop understands it" ]
+    - cells: [ "**GraphQL persisted queries**", "known GraphQL operations, CDN caching", Medium, universal (GET), "Cached by any CDN today, but only for queries registered ahead of time" ]
+    - cells: [ "**gRPC**", "typed service-to-service calls", Medium–high, "HTTP/2 end to end", "Always POST on the wire; reads are not cacheable by HTTP caches, retries come from its own policy" ]
+  notes:
+    - "**Pick GET** when the query fits in a few hundred characters, contains nothing sensitive, and people should be able to link to it."
+    - "**Pick POST for search** when any hop you cannot change rejects QUERY, and as the fallback route next to QUERY."
+    - "**Pick a stored search resource** when results are expensive and should be polled or shared: it is the QUERY + `Location` idea, built from methods everyone supports."
+    - "**Pick GraphQL persisted queries** when the set of queries is known at build time and CDN caching matters more than ad-hoc flexibility."
+    - "**Pick gRPC** for internal typed RPC where HTTP caching was never part of the plan."
+
+resources:
+  - url: https://www.rfc-editor.org/rfc/rfc10008.html
+    title: RFC 10008 — The HTTP QUERY Method
+    why: "The specification: semantics, status codes, `Accept-Query`, caching and normalization, redirects, and worked examples with `Location` and `Content-Location`."
+  - url: https://datatracker.ietf.org/doc/rfc10008/
+    title: IETF Datatracker — RFC 10008
+    why: "Status, history back to the Internet-Drafts, errata and the HTTP WG discussion."
+  - url: https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Methods/QUERY
+    title: MDN — QUERY request method
+    why: "Concise reference with the safe / idempotent / cacheable summary, browser notes and CORS behaviour."
+  - url: https://learn.openapis.org/specification/http-methods
+    title: OpenAPI Initiative — HTTP methods
+    why: "How OpenAPI 3.2 describes a `query` operation, and `additionalOperations` for other methods."
+  - url: https://learn.microsoft.com/dotnet/api/microsoft.aspnetcore.http.httpmethods.query
+    title: ASP.NET Core — HttpMethods.Query
+    why: "The .NET 10+ constant used for routing; see also `System.Net.Http.HttpMethod.Query` for the client."
+  - url: https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2
+    title: RFC 9110 — Common method properties
+    why: "The definitions of safe, idempotent and cacheable methods that QUERY builds on, including when automatic retries are allowed."

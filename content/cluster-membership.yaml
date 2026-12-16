@@ -1,0 +1,1044 @@
+title: Cluster membership & failure detection
+slug: cluster-membership
+tagline: You cannot tell slow from dead. You can only decide how long to wait, and who gets to vote.
+asof: "Dec 2026 · defaults quoted from HashiCorp memberlist, Akka.NET 1.5, Orleans 9/10, Cassandra"
+description: "Cluster membership and failure detection cheatsheet: heartbeats and timeouts, the phi accrual detector, gossip dissemination, SWIM with indirect probes, suspicion and incarnation numbers, Lifeguard, split-brain resolution (SBR) and fencing, with Akka.NET, Consul, Orleans, Cassandra and Kubernetes examples."
+aliases:
+  - Cluster membership & failure detection
+  - cluster membership
+  - membership protocol
+  - failure detector
+  - failure detectors
+  - failure detection
+  - gossip protocol
+  - gossip protocols
+  - epidemic protocol
+  - SWIM
+  - phi accrual
+  - phi accrual failure detector
+  - split-brain resolver
+  - Split Brain Resolver
+  - memberlist
+  - Serf
+  - Lifeguard
+keywords:
+  - distributed systems
+  - gossip
+  - SWIM
+  - failure detection
+  - split brain
+  - heartbeat
+  - Akka Cluster
+  - Consul
+  - Cassandra
+  - reliability
+related:
+  - cap-pacelc
+  - actor-model
+  - consistent-hashing
+  - cache-lock-lease
+  - eventual-consistency
+category: "Reliability & resilience"
+
+overview:
+  - "Every clustered system — a Cassandra ring, an Akka or Orleans actor cluster, a Consul datacentre, a Redis Cluster — needs each node to answer two questions continuously: **who is in the cluster**, and **which of them are alive right now**. The answers decide where shards live, who owns which actor, and where requests are routed. And they must be found without a central authority, because a central authority is one more thing that can die."
+  - "The fundamental difficulty is that over a network **a slow node and a dead node look exactly the same**: a reply has not arrived. Every failure detector is therefore a guess with a dial — wait longer and you declare crashed nodes dead late; wait less and you evict healthy nodes during a GC pause. Membership protocols split the job into three layers: **detect** (heartbeats, the phi accrual detector, SWIM's direct and indirect probes), **disseminate** (gossip, piggybacked on the probe traffic, converging in about log N rounds), and **decide** (suspicion before death, incarnation numbers so a node can refute rumours about itself, and a Split Brain Resolver when the network cuts the cluster in two)."
+  - "This page is about that machinery. It complements CAP & PACELC, which explains why a partition forces a choice and what a split brain costs; Consistent hashing, which turns the membership list into data placement; and Cache locks & leases, where fencing tokens come from. Membership protocols are deliberately **not consensus**: they are eventually consistent, scale to thousands of nodes, and tolerate any number of failures — when you need a single agreed leader or log, that is the job of the Raft & leader election page."
+
+architecture:
+  svg: cluster-membership/architecture.svg
+  alt: "Three layers of a membership protocol: detect, disseminate, decide; below them each node's local membership view and the systems that use these techniques"
+  caption: "Detect locally, spread by gossip, decide with suspicion and quorum. Every node holds its own view, and the views converge."
+
+howItWorks:
+  - md: "The first animation is one SWIM probe round — the protocol behind HashiCorp memberlist, and so behind Consul, Serf and Nomad — including both endings: a false alarm refuted, and a real crash spread by gossip. The second is what happens when the network, not a node, fails."
+  - note: a missing ack is not a death certificate. it is a reason to ask someone else.
+  - anim:
+      id: anim-swim
+      title: 1 · A SWIM probe round, suspicion and refutation
+      svg: cluster-membership/anim-swim.svg
+      alt: node-A pings node-C, asks B and D to probe it indirectly, marks it suspect at incarnation 3; C refutes with incarnation 4, or is declared dead and the news spreads by piggybacked gossip
+      steps:
+        - say: "Every protocol period (memberlist: 1 s) each node probes **one** member, chosen round-robin over a shuffled list. This round node-A probes node-C. One probe per node per period keeps the load per node constant, however big the cluster gets."
+          show: [ sw-ping ]
+          hl: [ sw-a ]
+          text:
+            sw-at: probe round 41
+        - say: "No ack within the probe timeout (memberlist: 500 ms). A does **not** conclude C is dead: maybe C is paused, maybe only the A–C link is bad. In fact C is in a 2-second GC pause."
+          move: { sw-ping: [ 340, 0 ] }
+          text:
+            sw-pingt: no ack
+            sw-ct: GC pause 2 s
+          fill:
+            sw-pingb: "#f9e3df"
+        - say: "A asks _k_ other members to probe C on its behalf: `ping-req(C)` to node-B and node-D (memberlist uses k = 3). If any of them gets an ack, it relays it and C stays alive — this filters out a bad link between A and C."
+          hide: [ sw-ping ]
+          show: [ sw-req1, sw-req2 ]
+          unhl: [ sw-a ]
+          hl: [ sw-b, sw-d ]
+          text:
+            sw-at: waiting for relays
+        - say: "B and D ping C directly. C is still paused, so neither gets an ack. With the Lifeguard extension they send a **nack** back, so A also learns that its helpers are alive and its own network is fine."
+          show: [ sw-bping, sw-dping ]
+          text:
+            sw-bpt: "ping(C) → nack"
+            sw-dpt: "ping(C) → nack"
+        - say: "Only now does A mark C **suspect**, tagged with C's current incarnation 3. Suspect is not dead: C keeps its shards, and a suspicion timer starts. The rumour `suspect C/3` rides on the next probes A sends — no extra messages."
+          hide: [ sw-req1, sw-req2, sw-bping, sw-dping ]
+          unhl: [ sw-b, sw-d ]
+          hl: [ sw-vw ]
+          text:
+            sw-view: suspect · inc 3
+            sw-bt: heard suspect C/3
+            sw-dt: heard suspect C/3
+            sw-at: suspicion timer
+          fill:
+            sw-view: "#c53b3b"
+        - say: "C wakes up and receives the rumour about itself. Only C may raise its own incarnation number: it bumps it to 4 and gossips `alive C/4`."
+          unhl: [ sw-vw ]
+          hl: [ sw-c ]
+          show: [ sw-alive ]
+          text:
+            sw-ct: alive · inc 4
+        - say: "Precedence rule: `alive` with a **higher** incarnation overrides `suspect` with a lower one. Every node that hears `alive C/4` clears the suspicion. A false positive cost one suspicion, not an eviction and a rebalance of its shards."
+          move: { sw-alive: [ -290, 0 ] }
+          unhl: [ sw-c ]
+          hl: [ sw-vw ]
+          text:
+            sw-view: alive · inc 4
+            sw-bt: alive C/4
+            sw-dt: alive C/4
+            sw-at: idle
+            sw-v: "suspicion + incarnation: a slow node gets a chance to say “I'm fine”"
+          fill:
+            sw-view: "#2f6b3f"
+            sw-verd: "#e3eedc"
+            sw-v: "#2f6b3f"
+        - say: "Rewind to the suspicion, but this time C has really crashed. Nobody hears from it, so no refutation comes. The suspicion timeout in memberlist is `SuspicionMult × log10(N) × probe interval` — it grows slowly with cluster size so the rumour has time to reach C."
+          hide: [ sw-alive ]
+          unhl: [ sw-vw ]
+          hl: [ sw-c ]
+          text:
+            sw-ct: crashed
+            sw-view: suspect · inc 3
+            sw-bt: heard suspect C/3
+            sw-dt: heard suspect C/3
+            sw-at: suspicion timer
+            sw-v: "\u00a0"
+          fill:
+            sw-c: "#f9e3df"
+            sw-view: "#c53b3b"
+            sw-verd: "#e8ece2"
+            sw-v: "#23362e"
+        - say: "The timer expires: A declares C **dead** (memberlist calls it `confirm`) and queues `dead C/3` for dissemination. Dead beats every incarnation. It piggybacks on A's next probes and acks; B and D learn it this round."
+          unhl: [ sw-c ]
+          hl: [ sw-a ]
+          text:
+            sw-view: dead · inc 3
+            sw-at: declared C dead
+            sw-bt: dead C/3
+            sw-dt: dead C/3
+        - say: "Next round B probes E, and the update rides along. Each update is retransmitted about `RetransmitMult × log(N)` times, then dropped from the queue — enough for the whole cluster to hear it in O(log N) rounds, with no broadcast storm."
+          unhl: [ sw-a ]
+          show: [ sw-gbe ]
+          hl: [ sw-e ]
+          text:
+            sw-et: dead C/3
+            sw-v: "detection is local; the verdict travels by gossip, piggybacked on probes"
+          fill:
+            sw-verd: "#f9e3df"
+            sw-v: "#c53b3b"
+  - note: both halves of a partition see the other half die. only arithmetic decides which one is right.
+  - anim:
+      id: anim-split
+      title: 2 · A partition, a split brain, and the SBR
+      svg: cluster-membership/anim-split.svg
+      alt: A 3-to-2 partition; each side marks the other unreachable; keep-majority keeps nodes 1 to 3 and nodes 4 and 5 down themselves
+      steps:
+        - say: "Five nodes of an Akka.NET cluster running Cluster Sharding. Its Split Brain Resolver (SBR) is configured with `keep-majority` and `stable-after = 20s`."
+          text:
+            sb-ls: "keep-majority · stable-after 20s"
+            sb-rs: keep-majority · 20s
+        - say: "A switch between two racks fails. Nodes 1–3 can still talk to each other, and so can 4–5, but nothing crosses the cut. No node has crashed."
+          show: [ sb-cut ]
+          text:
+            sb-v: "nothing crashed; the network did"
+        - say: "Failure detectors on both sides fire. From 1–3, nodes 4 and 5 stopped answering; from 4–5, nodes 1–3 did. Each side's view is honest, and each says the **other** side failed."
+          text:
+            sb-lv: "Up: 1 2 3 · unreachable: 4 5"
+            sb-rv: "Up: 4 5 · unreach: 1 2 3"
+            sb-n1t: can't see 4, 5
+            sb-n2t: can't see 4, 5
+            sb-n3t: can't see 4, 5
+            sb-n4t: can't see 1-3
+            sb-n5t: can't see 1-3
+        - say: "This is the split brain. If both sides simply removed the unreachable nodes, entity `order-42` — hosted on node-3 — would be re-created on node-5 too. Two live copies of an entity that must be single-writer: lost updates, double charges."
+          hl: [ sb-n3, sb-n5 ]
+          text:
+            sb-n3t: runs order-42
+            sb-n5t: starts order-42 too
+            sb-v: "two copies of one singleton: the failure an SBR exists to prevent"
+          fill:
+            sb-n5t: "#c53b3b"
+            sb-verd: "#f9e3df"
+            sb-v: "#c53b3b"
+        - say: "So unreachable members are **not** removed automatically. Each side's SBR waits until membership has been stable for `stable-after` (20 s), so a flapping link or a long GC pause does not trigger a decision."
+          unhl: [ sb-n3, sb-n5 ]
+          text:
+            sb-n3t: can't see 4, 5
+            sb-n5t: can't see 1-3
+            sb-ls: unstable… waiting 20s
+            sb-rs: waiting 20s
+            sb-v: "\u00a0"
+          fill:
+            sb-n5t: "#5f6f66"
+            sb-verd: "#e8ece2"
+            sb-v: "#23362e"
+        - say: "Both SBRs run the **same deterministic rule** on what they see. Side 1–3 counts 3 of 5 reachable: a majority, so it stays up and downs 4 and 5."
+          hl: [ sb-lsb ]
+          text:
+            sb-ls: "3 of 5 = majority → down 4, 5"
+          fill:
+            sb-lsb: "#e3eedc"
+        - say: "Side 4–5 counts 2 of 5: a minority, so it downs **itself** — the actor systems on 4 and 5 shut down. No message crossed the partition; both sides reached complementary decisions independently."
+          unhl: [ sb-lsb ]
+          hl: [ sb-rsb ]
+          text:
+            sb-rs: "2 of 5: minority → down self"
+            sb-n4t: Down (self)
+            sb-n5t: Down (self)
+          fill:
+            sb-rsb: "#f9e3df"
+            sb-n4: "#f9e3df"
+            sb-n5: "#f9e3df"
+        - say: "Only after 4 and 5 are removed does Cluster Sharding move their shards onto 1–3. Downing is still a guess about the other side, so anything they could write must be **fenced**: a token or epoch the storage checks, or STONITH that powers the node off."
+          unhl: [ sb-rsb ]
+          text:
+            sb-lv: "Up: 1 2 3 · removed: 4 5"
+            sb-n1t: took 4's shards
+            sb-n2t: took 5's shards
+            sb-n3t: order-42 (only copy)
+            sb-rv: "fenced: epoch 7 < 8"
+            sb-v: "one side survives, the other stops — and storage refuses the loser's late writes"
+          fill:
+            sb-verd: "#e3eedc"
+            sb-v: "#2f6b3f"
+        - say: "The switch is repaired. Nodes 4 and 5 do not quietly come back with their old state: they restart as **new incarnations** and join again through the seed nodes, like any new member."
+          hide: [ sb-cut ]
+          text:
+            sb-n4t: restart, rejoin
+            sb-n5t: restart, rejoin
+            sb-rv: "join via seed nodes"
+            sb-rs: new incarnation
+            sb-v: "a downed node never un-downs: it comes back as somebody new"
+          fill:
+            sb-n4: "#fbfcf8"
+            sb-n5: "#fbfcf8"
+            sb-rsb: "#e8ece2"
+
+concepts:
+  - term: Membership view
+    short: "Each node's local list of members with a state (alive, suspect, dead, left) and a version. There is no global list — only views that converge."
+    see: [ Gossip protocol, Incarnation number, Seed nodes ]
+    detail: |
+      A membership protocol gives each node a **view**: a table of `(member id, address, state, version)`, sometimes with metadata (roles, data centre, tags). Shard placement, actor ownership and routing are all computed from it — Consistent hashing, for instance, is a pure function of the membership list.
+
+      Views are **eventually consistent**. Two nodes may disagree for a few gossip rounds, and code built on top must tolerate that: a request routed with a stale view lands on the wrong node, which forwards it or rejects it.
+
+      #### Typical member states
+      | State | Meaning |
+      | --- | --- |
+      | alive / Up | reachable, owns its share of work |
+      | suspect / unreachable | missed probes, not yet removed |
+      | dead / Down | removed by the detector or the SBR |
+      | left | departed gracefully, no suspicion needed |
+
+      The version is what makes merging safe: a heartbeat counter (Cassandra), a vector clock (Akka's gossip state), an **Incarnation number** (SWIM), or a table version with an ETag (Orleans).
+
+      #### How it relates
+      - Spread by the **Gossip protocol**, bootstrapped from **Seed nodes**, versioned per member by the **Incarnation number**.
+
+  - term: Failure detector
+    short: "The component that turns missing messages into an opinion about a peer. It cannot be both fast and never wrong — you choose the trade-off."
+    see: [ Heartbeat, Phi accrual failure detector, SWIM ]
+    detail: |
+      Chandra and Toueg's classic framing gives a failure detector two properties:
+
+      - **Completeness** — every crashed node is eventually suspected by every correct node.
+      - **Accuracy** — correct nodes are not suspected.
+
+      In an asynchronous network you cannot have perfect accuracy, because a message delayed beyond any timeout is indistinguishable from a crash. Real detectors are tuned along that dial: detection time versus false-positive rate.
+
+      #### Three families
+      | Detector | Output | Example |
+      | --- | --- | --- |
+      | fixed timeout | alive / dead | Redis Cluster `cluster-node-timeout`, Kubernetes node grace period |
+      | accrual | a suspicion level | phi in Cassandra and Akka |
+      | probe + indirect probe | alive / suspect | SWIM in memberlist |
+
+      A good detector also measures the right thing. Orleans sends its probes over the same TCP connections as application traffic, so "reachable for probes" means "reachable for work".
+
+      #### How it relates
+      - Inputs come from a **Heartbeat** or a probe; the **Phi accrual failure detector** and **SWIM** are the two designs worth knowing in depth.
+
+  - term: Heartbeat
+    short: A periodic "I'm alive" message. Simple, but all-to-all heartbeats cost N² messages per interval, which is why large clusters don't do it.
+    see: [ Failure detector, Phi accrual failure detector, Gossip protocol ]
+    detail: |
+      A node sends a small message every interval; the receiver declares it failed after a timeout with no heartbeat. Push (the node sends) or pull (the monitor asks) — the logic is the same.
+
+      The topology is the cost:
+
+      | Topology | Messages per interval | 100 nodes, 1 s |
+      | --- | --- | --- |
+      | all-to-all | N × (N − 1) | 9,900 /s |
+      | to a central monitor | N | 100 /s, but the monitor is a single point of failure |
+      | each node watches k neighbours | k × N | Akka, Orleans: a handful each |
+      | gossiped counters | fanout × N | Cassandra: each node bumps its own counter, gossip spreads it |
+
+      Kubernetes uses the central variant at scale: each kubelet renews its `Lease` in `kube-node-lease` (every 10 s by default) and the node lifecycle controller marks the node `NotReady` after its grace period.
+
+      #### Setting the timeout
+      The timeout must exceed the worst normal pause — GC, a VM migration, a noisy neighbour — or you will evict healthy nodes. That is why fixed timeouts end up conservative (Redis Cluster defaults to 15 s), and why accrual detectors exist.
+
+      #### How it relates
+      - Feeds a **Failure detector**; the **Phi accrual failure detector** replaces the fixed timeout with statistics on the heartbeat arrival times.
+
+  - term: Phi accrual failure detector
+    short: "Instead of alive/dead, outputs φ — how unlikely the current silence is given past heartbeat timing. Cassandra and Akka convict at φ ≈ 8."
+    see: [ Heartbeat, Failure detector, Lifeguard ]
+    detail: |
+      From Hayashibara et al. (2004). The detector keeps a sliding window of heartbeat inter-arrival times and estimates their distribution. When a heartbeat is late, it computes
+
+      ```
+      φ = −log10( 1 − F(time since last heartbeat) )
+      ```
+
+      where F is the cumulative distribution (a normal distribution in Akka). φ = 1 means a 10 % chance the node is actually fine, φ = 2 means 1 %, φ = 8 means about 10⁻⁸. Applications pick a threshold; the detector adapts automatically to a jittery network because the variance widens.
+
+      #### Common values
+      | Setting | Value |
+      | --- | --- |
+      | Cassandra `phi_convict_threshold` | default 8; often raised to 10–12 in noisy clouds |
+      | Akka `failure-detector.threshold` | default 8.0; Akka suggests 12 for EC2-like environments |
+      | Akka `heartbeat-interval` | 1 s |
+      | `acceptable-heartbeat-pause` | adds slack for GC pauses (e.g. 3 s) |
+      | `min-std-deviation` | floor so perfectly regular heartbeats don't make φ explode |
+
+      Cassandra uses a simpler exponential model, but the idea is the same: a suspicion level, not a verdict.
+
+      #### How it relates
+      - Replaces the fixed timeout of a plain **Heartbeat**. **Lifeguard** attacks the same false-positive problem from the other side: doubting the detector's own health.
+
+  - term: Gossip protocol
+    short: "Every round, each node sends what it knows to a few random peers. Like a rumour or an epidemic, news reaches all N nodes in O(log N) rounds."
+    see: [ Fanout and convergence, Anti-entropy sync, Piggybacking, Membership view ]
+    detail: |
+      Also called an epidemic protocol. Each node periodically picks **fanout** random peers and exchanges state with them. No node is special, any node can fail, and message load per node stays constant as the cluster grows.
+
+      Three exchange styles:
+
+      - **Push** — send my recent updates. Fast early, slow to reach the last few nodes.
+      - **Pull** — ask for theirs. Slow early, fast at the end.
+      - **Push-pull** — both, the usual choice.
+
+      What makes merging safe is a version per member. Cassandra gossips `(generation, heartbeat version)` per endpoint: a node bumps its own heartbeat counter every second, so a higher counter is fresher news, and a new generation means "I restarted". Akka gossips the whole membership state with a vector clock. SWIM gossips state changes tagged with **Incarnation numbers**.
+
+      Gossip is also a transport for data, not just membership — anything that merges like a CRDT can ride it (see Last-Write-Wins & CRDTs).
+
+      #### How it relates
+      - Its speed is **Fanout and convergence**; its safety net is **Anti-entropy sync**; SWIM's cheap variant is **Piggybacking**.
+
+  - term: Fanout and convergence
+    short: "Fanout is how many peers each node gossips to per round. With fanout ≥ 2, an update reaches the whole cluster in roughly log N rounds."
+    see: [ Gossip protocol, Piggybacking ]
+    anim:
+      key: gossip
+      title: An update spreading with fanout 2
+      svg: cluster-membership/gossip-spread.svg
+      alt: Sixteen nodes; the number that know an update grows 1, 3, 8, 15, 16 over four rounds
+      steps:
+        - say: "Round 0: only n1 knows that node-C is dead."
+          fill: { gp-n1: "#f6e05e" }
+        - say: "Round 1: n1 tells two random peers, n6 and n11. Three nodes know."
+          fill: { gp-n1: "#e3eedc", gp-n6: "#f6e05e", gp-n11: "#f6e05e" }
+          text: { gp-rt: "round 1 · 3 of 16 nodes know" }
+        - say: "Round 2: each of the three tells two more. One pick hits a node that already knew — wasted, which is normal. Eight know."
+          fill: { gp-n6: "#e3eedc", gp-n11: "#e3eedc", gp-n3: "#f6e05e", gp-n4: "#f6e05e", gp-n9: "#f6e05e", gp-n14: "#f6e05e", gp-n16: "#f6e05e" }
+          text: { gp-rt: "round 2 · 8 of 16 nodes know" }
+        - say: "Round 3: eight senders, sixteen picks, many duplicates — but seven new nodes. Fifteen know."
+          fill: { gp-n3: "#e3eedc", gp-n4: "#e3eedc", gp-n9: "#e3eedc", gp-n14: "#e3eedc", gp-n16: "#e3eedc", gp-n2: "#f6e05e", gp-n5: "#f6e05e", gp-n7: "#f6e05e", gp-n8: "#f6e05e", gp-n10: "#f6e05e", gp-n12: "#f6e05e", gp-n13: "#f6e05e" }
+          text: { gp-rt: "round 3 · 15 of 16 nodes know" }
+        - say: "Round 4: the last node hears it. The tail is the slow part — this is why pull or a periodic full sync is added."
+          fill: { gp-n2: "#e3eedc", gp-n5: "#e3eedc", gp-n7: "#e3eedc", gp-n8: "#e3eedc", gp-n10: "#e3eedc", gp-n12: "#e3eedc", gp-n13: "#e3eedc", gp-n15: "#f6e05e" }
+          text: { gp-rt: "round 4 · 16 of 16 · about log2(16) rounds, plus a tail" }
+    detail: |
+      With push gossip and fanout _f_, the number of informed nodes roughly multiplies by (1 + _f_) each round until it saturates, so dissemination takes O(log N) rounds. The final stragglers take a few extra rounds, because most picks then land on nodes that already know.
+
+      ::anim gossip::
+
+      #### Common values (HashiCorp memberlist)
+      | Setting | LAN default | WAN default |
+      | --- | --- | --- |
+      | `GossipNodes` (fanout) | 3 | 4 |
+      | `GossipInterval` | 200 ms | 500 ms |
+      | `RetransmitMult` | 4 | 4 |
+      | `PushPullInterval` | 30 s | 60 s |
+
+      With fanout 3 and 200 ms rounds, a 1,000-node cluster hears an update in well under ten rounds — around a second or two. Raising fanout speeds convergence and costs bandwidth; raising the interval does the opposite.
+
+      #### How it relates
+      - The convergence property of the **Gossip protocol**. In SWIM the same arithmetic sets how many times each update is **Piggybacked** before it is dropped.
+
+  - term: Anti-entropy sync
+    short: A periodic full-state exchange between two random nodes, repairing anything the incremental gossip missed.
+    see: [ Gossip protocol, Membership view, Seed nodes ]
+    detail: |
+      Incremental gossip carries **changes** and stops retransmitting each one after a bounded number of sends. If a node was partitioned during that window, it missed the update for good. Anti-entropy fixes this: every so often a node picks one random peer and they exchange their complete views over TCP, keeping the newer version of each entry.
+
+      | System | Mechanism | Interval |
+      | --- | --- | --- |
+      | memberlist (Consul, Serf) | push-pull state sync | 30 s LAN, 60 s WAN |
+      | Cassandra | gossip digests: SYN → ACK → ACK2 | every gossip round (1 s) |
+      | Orleans | every silo re-reads the whole membership table | periodic, plus snapshot broadcast |
+
+      A new node joining through a **Seed node** does exactly this once, to download the current view. The full exchange costs O(N) per sync, so it runs far less often than incremental gossip.
+
+      The same word is used for data replicas (Merkle-tree repair in Cassandra and Dynamo) — see Eventual consistency. Same idea, different payload.
+
+      #### How it relates
+      - The safety net under the **Gossip protocol**, and the join path for a new **Membership view**.
+
+  - term: SWIM
+    short: "Scalable Weakly-consistent Infection-style Membership (Das, Gupta, Motivala, 2002): random probing plus indirect probes for detection, and piggybacked gossip for dissemination."
+    see: [ Indirect probe, Suspicion, Incarnation number, Piggybacking, Lifeguard ]
+    detail: |
+      SWIM separates the two jobs that all-to-all heartbeating mixes together:
+
+      1. **Failure detection.** Each period, every node pings **one** random member. On timeout it sends `ping-req` to _k_ others, who probe the target and relay any ack (the **Indirect probe**).
+      2. **Dissemination.** Membership changes are not broadcast; they ride on the pings, ping-reqs and acks already flowing (**Piggybacking**).
+
+      The result: constant message load per node, detection time independent of cluster size, and a false-positive rate that _drops_ as the cluster grows, because there are more independent paths for indirect probes.
+
+      The paper's refinement adds the **Suspicion** state with **Incarnation numbers**, so a node that is merely slow can refute its death.
+
+      #### Common values (memberlist LAN defaults)
+      | Setting | Default |
+      | --- | --- |
+      | `ProbeInterval` | 1 s |
+      | `ProbeTimeout` | 500 ms |
+      | `IndirectChecks` (k) | 3 |
+      | `SuspicionMult` | 4 |
+
+      Implementations: HashiCorp **memberlist** (Go; used by Serf, Consul, Nomad), plus ports in other languages. memberlist adds the **Lifeguard** extensions.
+
+      #### How it relates
+      - It is built from **Indirect probe**, **Suspicion**, **Incarnation number** and **Piggybacking**, with **Lifeguard** on top.
+
+  - term: Indirect probe
+    short: "When a direct ping times out, ask k other members to ping the target (`ping-req`). One relayed ack proves it is alive and the problem was the path."
+    see: [ SWIM, Suspicion, Lifeguard ]
+    detail: |
+      A direct ping can fail for reasons that have nothing to do with the target: a congested link between two racks, a dropped UDP packet, or the **prober** itself being overloaded. Asking _k_ random peers to probe the target gives _k_ more independent network paths. Only if all of them fail does the prober suspect the target.
+
+      In memberlist the indirect probe also falls back to a TCP ping, which catches networks that drop UDP but carry TCP.
+
+      Orleans adopted the same idea from Lifeguard: when a silo has two missed probes left before voting a target dead, it asks a random intermediary silo to probe; a negative acknowledgement from a **healthy** intermediary counts as enough votes to declare death quickly.
+
+      #### Common values
+      | System | Indirect probers |
+      | --- | --- |
+      | memberlist `IndirectChecks` | 3 |
+      | SWIM paper | _k_, a small constant |
+      | Orleans (9.0+) | 1 random intermediary |
+
+      #### How it relates
+      - Step two of a **SWIM** probe; its outcome feeds **Suspicion**. **Lifeguard** adds nacks so the prober learns whether its helpers could reach anyone at all.
+
+  - term: Suspicion
+    short: "A middle state between alive and dead: the member missed its probes, the rumour is spreading, and it has a timeout to refute it."
+    see: [ Incarnation number, Indirect probe, Lifeguard ]
+    detail: |
+      Declaring death on the first failed probe round punishes every GC pause. SWIM instead marks the node **suspect**, disseminates `suspect(node, incarnation)`, and starts a timer. If an `alive` with a higher incarnation arrives before it fires, the suspicion is cleared; otherwise the node is declared dead (`confirm` / `dead`).
+
+      In memberlist the timeout scales with cluster size, so the rumour has time to reach the suspect and the refutation has time to come back:
+
+      ```
+      timeout = SuspicionMult × max(1, log10(N)) × ProbeInterval
+      ```
+
+      With the defaults (4, 1 s), that is 4 s for 10 nodes and 12 s for 1,000. Lifeguard then lets it start higher (up to `SuspicionMaxTimeoutMult` = 6 × that) and shrink as independent nodes confirm the suspicion.
+
+      Akka has the analogous **unreachable** state: the member is still in the cluster, but the leader cannot make membership changes until it is reachable again or downed.
+
+      #### How it relates
+      - Refuted with an **Incarnation number**; entered after the **Indirect probe** fails; tuned dynamically by **Lifeguard**.
+
+  - term: Incarnation number
+    short: "A per-member counter that only the member itself may increment. It orders rumours about a node, so 'alive at 4' beats 'suspect at 3'."
+    see: [ Suspicion, Membership view, SWIM ]
+    detail: |
+      Without versioning, an old `alive` message arriving late could resurrect a dead node, and an old `suspect` could evict a healthy one. The incarnation number fixes the order. Rumours from other nodes always carry the incarnation they were about; only the node itself raises it, and only to refute a suspicion.
+
+      #### Precedence rules (SWIM)
+      | Incoming | Overrides current | When |
+      | --- | --- | --- |
+      | `alive(i)` | `suspect(j)` or `alive(j)` | i > j |
+      | `suspect(i)` | `alive(j)` | i ≥ j |
+      | `suspect(i)` | `suspect(j)` | i > j |
+      | `dead(i)` | anything | always |
+
+      ```python
+      def on_suspect(self, node: str, inc: int) -> None:
+          if node == self.name:                      # a rumour about me: refute it
+              self.incarnation = max(self.incarnation, inc) + 1
+              self.broadcast(Alive(self.name, self.incarnation))
+          elif (m := self.members[node]).state == "alive" and inc >= m.incarnation:
+              m.state, m.incarnation = "suspect", inc
+              self.start_suspicion_timer(node)
+      ```
+
+      Cassandra's equivalent is the **generation** (set at process start) plus a heartbeat version; Orleans uses an **epoch** in the silo identity `ip:port:epoch`.
+
+      #### How it relates
+      - The version column of the **Membership view**, and what makes **Suspicion** refutable.
+
+  - term: Piggybacking
+    short: SWIM sends membership updates inside the ping, ping-req and ack messages it already sends — dissemination with zero extra packets.
+    see: [ SWIM, Fanout and convergence, Gossip protocol ]
+    detail: |
+      Each node keeps a **broadcast queue** of recent membership changes. When it sends any protocol message, it fills the spare room in the packet with the updates that have been sent the fewest times. Each update is retransmitted a bounded number of times and then dropped:
+
+      ```
+      retransmit limit = RetransmitMult × ceil(log10(N + 1))
+      ```
+
+      With `RetransmitMult` = 4, that is 8 sends in a 10-node cluster and 16 in a 1,000-node cluster — enough for epidemic spread, with no broadcast storm.
+
+      memberlist also runs a separate gossip timer (every 200 ms to 3 random nodes) so updates spread faster than the 1-second probe cycle alone would allow. Applications can add their own payloads: Serf uses the same queue for user events and queries.
+
+      Lifeguard's **buddy system** makes one targeted improvement: when probing a node that is currently suspected, the prober always puts that suspicion in the ping, so the suspect learns about it — and can refute — on the very next probe.
+
+      #### How it relates
+      - SWIM's dissemination half; its reach follows **Fanout and convergence**.
+
+  - term: Lifeguard
+    short: "HashiCorp's 2017 extensions to SWIM that cut false positives by making slow nodes doubt themselves before accusing others."
+    see: [ SWIM, Suspicion, Indirect probe, Phi accrual failure detector ]
+    detail: |
+      HashiCorp observed that most false positives in Consul came from the **accuser**, not the accused: an overloaded node (CPU starved, packet loss on its own NIC) misses acks from healthy peers and starts suspecting them. Lifeguard (Dadgar, Phillips, Currey; arXiv 1707.00788) adds three mechanisms, all in memberlist:
+
+      - **Self-awareness (local health).** A node counts its own trouble signals — missed nacks, refuting suspicions about itself — into a local health multiplier, and stretches its probe interval and timeout accordingly (memberlist `AwarenessMaxMultiplier` = 8).
+      - **Dogpile (dynamic suspicion).** The suspicion timeout starts long and shrinks as more independent nodes confirm the same suspicion.
+      - **Buddy system.** Pings to a suspected node carry the suspicion, so it can refute at once.
+      - Plus **nacks** in indirect probes, so the prober knows whether its helpers were reachable.
+
+      HashiCorp reported false positives dropping by more than 50× in their experiments, with little change in detection time for real failures. Orleans' `LocalSiloHealthMonitor` borrows the same self-awareness idea.
+
+      #### How it relates
+      - Hardening for **SWIM**: tunes **Suspicion** dynamically and enriches the **Indirect probe**. Same goal as the **Phi accrual failure detector** — fewer false accusations.
+
+  - term: Seed nodes
+    short: "Well-known addresses a new node contacts to join. They are a rendezvous point, not a leader: after joining, all nodes are equal."
+    see: [ Membership view, Anti-entropy sync, Graceful leave ]
+    detail: |
+      Gossip needs someone to gossip with. A starting node is configured with a few addresses — seeds — and joins through whichever answers first, downloading the current view with a full sync.
+
+      | System | Setting |
+      | --- | --- |
+      | Akka / Akka.NET | `akka.cluster.seed-nodes` (or Akka.Management cluster bootstrap) |
+      | Cassandra | `seed_provider` → `seeds: "10.0.0.11,10.0.0.12"` |
+      | Consul / Serf | `retry_join` (supports cloud auto-join by tag) |
+      | Orleans | none: the membership table is the rendezvous |
+      | Redis Cluster | `CLUSTER MEET` |
+
+      Pitfalls:
+
+      - **Akka: the first seed is special.** Only the first seed in the list may form a new cluster by joining itself. If seeds are started with different lists, you can bootstrap two independent clusters — a split brain at birth.
+      - **Cassandra: a seed does not bootstrap** its data the normal way; don't make every node a seed.
+      - Use 2–3 seeds per data centre, from stable addresses (DNS, StatefulSet names), not all nodes.
+
+      #### How it relates
+      - The first **Anti-entropy sync** of a new **Membership view**; the opposite of a **Graceful leave**.
+
+  - term: Graceful leave
+    short: "A node announcing its departure before shutting down, so others remove it at once instead of suspecting it, timing out and rebalancing late."
+    see: [ Seed nodes, Suspicion, Split Brain Resolver ]
+    detail: |
+      A crash is discovered by the detector: probes fail, suspicion, a timeout, then removal — seconds to tens of seconds during which requests to that node fail. A **graceful leave** sends `leave` through gossip first; peers mark the node `left` (not `dead`), hand over its work, and only then does it stop.
+
+      | System | Graceful | After a crash |
+      | --- | --- | --- |
+      | Akka.NET | `Cluster.Leave` / CoordinatedShutdown → Leaving → Exiting → Removed | unreachable → downed by the SBR |
+      | Consul | `consul leave` → `left` | `failed`; reaped after 72 h, or `consul force-leave` |
+      | Cassandra | `nodetool decommission` (streams data away) | `nodetool removenode` |
+      | Kubernetes | `kubectl drain` | node `NotReady`, pods evicted after toleration |
+
+      Wire it into shutdown: on `SIGTERM`, leave first, wait for the handover, then exit. A pod killed with no leave looks like a crash and costs a full detection cycle.
+
+      #### How it relates
+      - The polite exit, as **Seed nodes** are the entrance; a crash instead goes through **Suspicion** and, in Akka, the **Split Brain Resolver**.
+
+  - term: Split Brain Resolver
+    short: "The component that decides, after a partition, which side keeps running and which side downs itself — using a rule both sides compute identically."
+    see: [ Downing strategies, Fencing and STONITH, Suspicion, CAP & PACELC, Raft & leader election ]
+    detail: |
+      A failure detector can say "node-4 is unreachable", but not whether node-4 crashed or is alive on the other side of a cut. Removing unreachable nodes automatically ("auto-down") is the classic mistake: both sides remove each other and you get two clusters — two singletons, two copies of every entity. CAP & PACELC covers why this is unavoidable without a quorum; this card is about the machinery.
+
+      An SBR:
+
+      1. Waits until the set of reachable and unreachable members has been **stable** for a while (Akka `stable-after`, default 20 s), so flapping links don't cause decisions.
+      2. Applies a **deterministic rule** to its own view (**Downing strategies**). Both sides run the same rule on complementary views and reach complementary decisions without talking.
+      3. Downs the losing members — including itself, if it is on the losing side.
+      4. If the situation keeps changing, gives up and downs everything (`down-all-when-unstable`), because a confused cluster is worse than a stopped one.
+
+      #### How it relates
+      - Uses the **Downing strategies**; must be paired with **Fencing and STONITH** because downing is still a guess. The Actor model page shows why sharded actors depend on it.
+
+  - term: Downing strategies
+    short: "The rules a Split Brain Resolver can apply: static quorum, keep majority, keep oldest, keep referee, lease-based, down all."
+    see: [ Split Brain Resolver, Fencing and STONITH ]
+    detail: |
+      All are available in the Akka.NET Split Brain Resolver (`active-strategy`); `keep-majority` is the default since 1.5.2.
+
+      | Strategy | Survivor | Weak spot |
+      | --- | --- | --- |
+      | `static-quorum` | side with ≥ `quorum-size` nodes | cluster must never grow past 2 × quorum − 1 |
+      | `keep-majority` | side with > N/2 (tie: lowest address) | an even split is decided by address, not health |
+      | `keep-oldest` | side containing the oldest node | oldest node alone may survive (`down-if-alone = on` guards it) |
+      | `keep-referee` | side that can see the referee node | referee is a single point of failure (legacy) |
+      | `lease-majority` | side that acquires a lease (e.g. a Kubernetes Lease) | depends on the lease store being reachable |
+      | `down-all` | nobody | always a full outage, but never two clusters |
+
+      Rules of thumb: use an odd number of nodes; `keep-majority` for a dynamic cluster; `static-quorum` when size is fixed; `lease-majority` when an external, consistent store is available (it is the same idea as Cache locks & leases); `keep-oldest` when cluster singletons live on the oldest node.
+
+      #### How it relates
+      - The decision rule inside the **Split Brain Resolver**; whatever it decides, enforce it with **Fencing and STONITH**.
+
+  - term: Fencing and STONITH
+    short: "Making sure a node voted out cannot keep acting: storage rejects its stale token, or the node is forcibly powered off (Shoot The Other Node In The Head)."
+    see: [ Split Brain Resolver, Downing strategies ]
+    detail: |
+      The minority side downs itself — **if** its SBR runs. A node frozen in a long GC pause or a suspended VM wakes up after the majority has already moved its shards, and writes with confidence. Downing is advice; fencing is enforcement.
+
+      Two families:
+
+      - **Fencing tokens / epochs.** Every ownership grant carries a monotonically increasing number; the storage layer remembers the highest it has seen and rejects lower ones. Akka Persistence relies on sequence numbers, Orleans on ETags and the silo epoch, Kafka on leader epochs. See Cache locks & leases for the mechanism.
+      - **STONITH.** The cluster manager cuts power or the network port via an out-of-band channel (IPMI, a cloud API, a storage reservation) before taking over the node's resources. Classic in Pacemaker/Corosync clusters.
+
+      #### Self-fencing
+      Orleans is the cleanest example: once a silo reads that the table declared it dead, it **terminates its own process**, and the host restarts it with a new epoch. A Kubernetes liveness probe does the same job for pods.
+
+      #### How it relates
+      - The enforcement step behind every **Split Brain Resolver** and every **Downing strategies** choice.
+
+commands:
+  heading: Essential code & config
+  tocLabel: Code & config
+  note: copy the defaults first. every tuning knob here has broken a cluster in production.
+  groups:
+    - group: Failure detection
+      items:
+        - lang: csharp
+          code: |-
+            public sealed class PhiAccrualDetector(int maxSamples = 1000,
+                double minStdDevMs = 100, double acceptablePauseMs = 0)
+            {
+                private readonly Queue<double> _intervals = new();
+                private double _sum, _sumSq;
+                private long? _lastMs;
+
+                public void Heartbeat(long nowMs)
+                {
+                    if (_lastMs is long last)
+                    {
+                        double i = nowMs - last;
+                        _intervals.Enqueue(i); _sum += i; _sumSq += i * i;
+                        if (_intervals.Count > maxSamples)
+                        {
+                            var old = _intervals.Dequeue(); _sum -= old; _sumSq -= old * old;
+                        }
+                    }
+                    _lastMs = nowMs;
+                }
+
+                public double Phi(long nowMs)
+                {
+                    if (_lastMs is not long last || _intervals.Count == 0) return 0;
+                    double n = _intervals.Count, mean = _sum / n;
+                    double std = Math.Max(Math.Sqrt(Math.Max(_sumSq / n - mean * mean, 0)), minStdDevMs);
+                    double elapsed = nowMs - last, y = (elapsed - mean - acceptablePauseMs) / std;
+                    double e = Math.Exp(-y * (1.5976 + 0.070566 * y * y));  // logistic approx. of the normal CDF
+                    return elapsed > mean + acceptablePauseMs
+                        ? -Math.Log10(e / (1.0 + e))
+                        : -Math.Log10(1.0 - 1.0 / (1.0 + e));
+                }
+
+                public bool IsAvailable(long nowMs, double threshold = 8.0) => Phi(nowMs) < threshold;
+            }
+          what: "A phi accrual detector in C#, using the same logistic approximation as Akka. Feed it `Heartbeat(Environment.TickCount64)` on every heartbeat."
+        - lang: python
+          code: |-
+            import math
+            from collections import deque
+            from dataclasses import dataclass, field
+
+            @dataclass
+            class PhiAccrualDetector:
+                max_samples: int = 1000
+                min_std_ms: float = 100.0
+                acceptable_pause_ms: float = 0.0
+                intervals: deque[float] = field(default_factory=deque)
+                last_ms: float | None = None
+
+                def heartbeat(self, now_ms: float) -> None:
+                    if self.last_ms is not None:
+                        self.intervals.append(now_ms - self.last_ms)
+                        if len(self.intervals) > self.max_samples:
+                            self.intervals.popleft()
+                    self.last_ms = now_ms
+
+                def phi(self, now_ms: float) -> float:
+                    if self.last_ms is None or not self.intervals:
+                        return 0.0
+                    n = len(self.intervals)
+                    mean = sum(self.intervals) / n
+                    var = sum((x - mean) ** 2 for x in self.intervals) / n
+                    std = max(math.sqrt(var), self.min_std_ms)
+                    # P(heartbeat arrives later than now) under a normal model
+                    p_later = 0.5 * math.erfc((now_ms - self.last_ms - mean - self.acceptable_pause_ms)
+                                              / (std * math.sqrt(2)))
+                    return -math.log10(max(p_later, 1e-300))
+
+                def is_available(self, now_ms: float, threshold: float = 8.0) -> bool:
+                    return self.phi(now_ms) < threshold
+          what: "Python equivalent. `math.erfc` gives the exact normal tail, so no approximation is needed; clamp it so φ stays finite."
+    - group: A SWIM probe round (sketch)
+      items:
+        - lang: csharp
+          code: |-
+            // Sketch: `transport`, `members` and `broadcasts` are your own types.
+            async Task ProbeAsync(Member target, CancellationToken ct)
+            {
+                if (await transport.PingAsync(target, ProbeTimeout, ct))
+                    return;                                                  // direct ack
+
+                var helpers = members.Alive()
+                    .Where(m => m.Name != target.Name)
+                    .OrderBy(_ => Random.Shared.Next())
+                    .Take(IndirectChecks);                                    // k = 3
+                var acks = await Task.WhenAll(helpers.Select(h =>
+                    transport.PingReqAsync(h, target, ProbeInterval, ct)));
+                if (acks.Any(ok => ok))
+                    return;                                                  // reached by another path
+
+                members.MarkSuspect(target.Name, target.Incarnation);         // not dead yet
+                broadcasts.Enqueue(new Suspect(target.Name, target.Incarnation, From: Self));
+            }
+          what: "One probe round: direct ping, then k indirect probes, then suspicion — never straight to dead. The suspect message is piggybacked on later traffic."
+        - lang: python
+          code: |-
+            # Sketch: transport, members and broadcasts are your own objects.
+            async def probe(target: Member) -> None:
+                try:
+                    await asyncio.wait_for(transport.ping(target), PROBE_TIMEOUT)
+                    return                                                   # direct ack
+                except TimeoutError:
+                    pass
+
+                eligible = [m for m in members.alive() if m.name != target.name]
+                helpers = random.sample(eligible, k=min(INDIRECT_CHECKS, len(eligible)))
+                results = await asyncio.gather(
+                    *(asyncio.wait_for(transport.ping_req(h, target), PROBE_INTERVAL) for h in helpers),
+                    return_exceptions=True)
+                if any(r is True for r in results):
+                    return                                                   # reached by another path
+
+                members.mark_suspect(target.name, target.incarnation)
+                broadcasts.put(Suspect(target.name, target.incarnation, sender=SELF))
+          what: "The same round with asyncio. `return_exceptions=True` turns a helper's timeout into a result instead of cancelling the others."
+    - group: Akka.NET cluster
+      items:
+        - code: |-
+            akka {
+              actor.provider = cluster
+              remote.dot-netty.tcp { hostname = "10.0.0.11", port = 4053 }
+              cluster {
+                seed-nodes = [
+                  "akka.tcp://orders@10.0.0.11:4053",
+                  "akka.tcp://orders@10.0.0.12:4053" ]
+                failure-detector {
+                  heartbeat-interval = 1s
+                  threshold = 8.0
+                  acceptable-heartbeat-pause = 3s
+                }
+                downing-provider-class = "Akka.Cluster.SBR.SplitBrainResolverProvider, Akka.Cluster"
+                split-brain-resolver {
+                  active-strategy = keep-majority
+                  stable-after = 20s
+                  down-all-when-unstable = on
+                }
+              }
+            }
+          what: "HOCON: seed nodes, the phi accrual detector and the Split Brain Resolver. Never ship a cluster without a downing provider configured."
+        - lang: csharp
+          code: |-
+            public sealed class MembershipListener : ReceiveActor
+            {
+                private readonly Cluster _cluster = Cluster.Get(Context.System);
+
+                public MembershipListener()
+                {
+                    Receive<ClusterEvent.MemberUp>(e => Log($"up: {e.Member.Address}"));
+                    Receive<ClusterEvent.UnreachableMember>(e => Log($"unreachable: {e.Member.Address}"));
+                    Receive<ClusterEvent.ReachableMember>(e => Log($"reachable again: {e.Member.Address}"));
+                    Receive<ClusterEvent.MemberRemoved>(e => Log($"removed: {e.Member.Address}, was {e.PreviousStatus}"));
+                }
+
+                protected override void PreStart() => _cluster.Subscribe(Self,
+                    ClusterEvent.SubscriptionInitialStateMode.InitialStateAsEvents,
+                    typeof(ClusterEvent.IMemberEvent),
+                    typeof(ClusterEvent.UnreachableMember), typeof(ClusterEvent.ReachableMember));
+
+                protected override void PostStop() => _cluster.Unsubscribe(Self);
+
+                private static void Log(string msg) => Console.WriteLine(msg);
+            }
+          what: "Watch membership and reachability events. Unreachable is the failure detector's opinion; Removed is the SBR's decision."
+        - lang: csharp
+          code: |-
+            // On SIGTERM: leave the cluster gracefully, hand over shards, then stop.
+            await CoordinatedShutdown.Get(system)
+                .Run(CoordinatedShutdown.ClusterLeavingReason.Instance);
+          what: "Graceful leave: Leaving → Exiting → Removed, with Cluster Sharding handing off first, instead of a crash detected seconds later."
+    - group: Consul, Serf and memberlist
+      items:
+        - lang: json
+          code: |-
+            {
+              "retry_join": ["10.0.0.11", "10.0.0.12", "10.0.0.13"],
+              "leave_on_terminate": true,
+              "gossip_lan": {
+                "probe_interval": "1s",
+                "probe_timeout": "500ms",
+                "gossip_nodes": 3,
+                "gossip_interval": "200ms",
+                "suspicion_mult": 4,
+                "retransmit_mult": 4
+              }
+            }
+          what: "Consul agent config. The `gossip_lan` values shown are memberlist's LAN defaults; HashiCorp advises leaving them alone unless you run very large clusters."
+        - lang: bash
+          code: |-
+            consul members                 # Node, Address, Status (alive / failed / left)
+            consul members -detailed       # adds protocol versions and tags
+            consul leave                   # graceful: announce departure, then stop
+            consul force-leave node-c      # move a failed node to "left" now
+            serf members -status=failed    # the same view, straight from Serf
+          what: "Inspect the gossip pool and leave it cleanly."
+        - lang: python
+          code: |-
+            import httpx
+
+            SERF_STATUS = {1: "alive", 2: "leaving", 3: "left", 4: "failed"}
+
+            async def lan_members(agent: str = "http://127.0.0.1:8500") -> list[tuple[str, str]]:
+                async with httpx.AsyncClient(base_url=agent, timeout=2.0) as client:
+                    resp = await client.get("/v1/agent/members")
+                    resp.raise_for_status()
+                    return [(m["Name"], SERF_STATUS.get(m["Status"], "unknown")) for m in resp.json()]
+          what: "Read the local agent's view of the LAN gossip pool over Consul's HTTP API. Remember it is _this agent's_ view, which may lag others briefly."
+    - group: Orleans, Cassandra, Redis, Kubernetes
+      items:
+        - lang: csharp
+          code: |-
+            builder.UseOrleans(silo => silo
+                .UseAdoNetClustering(o =>
+                {
+                    o.Invariant = "Npgsql";
+                    o.ConnectionString = builder.Configuration.GetConnectionString("orleans");
+                })
+                .Configure<ClusterMembershipOptions>(o =>
+                {
+                    o.NumProbedSilos = 10;                       // monitors per silo
+                    o.NumMissedProbesLimit = 3;                  // missed probes before suspecting
+                    o.NumVotesForDeathDeclaration = 2;           // suspicions needed to declare dead
+                    o.DeathVoteExpirationTimeout = TimeSpan.FromSeconds(180);
+                }));
+          what: "Orleans: silos probe each other directly, but record suspicions and deaths in a membership table with optimistic concurrency. Values shown are the Orleans 9+ defaults."
+        - lang: yaml
+          code: |-
+            # cassandra.yaml
+            seed_provider:
+              - class_name: org.apache.cassandra.locator.SimpleSeedProvider
+                parameters:
+                  - seeds: "10.0.0.11,10.0.0.12"   # 2-3 per DC, never every node
+            phi_convict_threshold: 12              # default 8; raise on noisy cloud networks
+          what: "Cassandra gossips every second and convicts with phi accrual."
+        - lang: bash
+          code: |-
+            nodetool status        # UN = Up/Normal, DN = Down/Normal, UL = Up/Leaving
+            nodetool gossipinfo    # generation and heartbeat version per endpoint
+            nodetool decommission  # graceful leave: stream data away first
+            nodetool removenode <host-id>   # after a node is dead for good
+          what: "Cassandra's view of the ring, and the graceful versus forced exit."
+        - code: |-
+            # redis.conf — Redis Cluster bus (port + 10000) carries pings and gossip
+            cluster-node-timeout 15000
+
+            $ redis-cli -c CLUSTER NODES
+            ... 10.0.0.13:6379@16379 master,fail? ...   # PFAIL: this node's opinion
+            ... 10.0.0.13:6379@16379 master,fail  ...   # FAIL: a majority of masters agreed
+          what: "Redis Cluster: a node flags a peer `fail?` after the timeout, and promotes it to `fail` once a majority of masters report it."
+        - lang: bash
+          code: |-
+            kubectl get lease -n kube-node-lease            # one Lease per node
+            kubectl get lease node-1 -n kube-node-lease -o jsonpath='{.spec.renewTime}'
+            kubectl get nodes                               # Ready / NotReady
+          what: "Kubernetes node heartbeats are Lease renewals; the node lifecycle controller turns a stale `renewTime` into NotReady."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - "No central coordinator: any node can fail, including the one that detected the failure."
+      - "SWIM and gossip keep per-node load constant, so clusters of thousands of nodes are routine."
+      - "Detection time is independent of cluster size; dissemination grows only with log N."
+      - "Suspicion and incarnation numbers turn many false positives into harmless rumours."
+      - "Tolerates any number of failures, unlike consensus, which needs a live majority to make progress."
+      - "Battle-tested implementations exist: memberlist, Akka Cluster, Orleans, Cassandra's gossiper."
+  bad:
+    heading: Cons
+    items:
+      - "Views are only eventually consistent: for a few rounds, nodes disagree about who is in."
+      - "No detector can distinguish slow from dead; every timeout is a trade-off you must own."
+      - "A partition gives both sides a valid view; without an SBR and fencing you get split brain."
+      - "Tuning knobs interact (probe interval, suspicion multiplier, phi threshold) and defaults are easy to break."
+      - "Not a substitute for consensus when you need one agreed leader or ordered log."
+      - "UDP-based gossip is sensitive to firewalls, MTU and asymmetric network failures."
+
+useCases:
+  - title: Service discovery across a data centre
+    body: "A platform team runs Consul agents on 3,000 machines. memberlist's SWIM keeps every agent's view of the LAN pool fresh with one probe per second per node; a crashed machine is suspected within a couple of seconds and marked `failed` across the fleet shortly after, removing its services from DNS without any central health checker probing 3,000 hosts."
+  - title: Sharded actors that must exist once
+    body: "An order service on Akka.NET Cluster Sharding keeps each `order-42` entity on exactly one node. The phi accrual detector flags unreachable nodes, and the Split Brain Resolver with `keep-majority` ensures that after a rack partition only the majority side rehosts the shards, while the minority shuts down instead of creating duplicates."
+  - title: A peer-to-peer database ring
+    body: "A Cassandra cluster of 60 nodes uses gossip every second to share token ownership, schema versions and load. Phi accrual marks a node down for routing, and hinted handoff covers the gap; a short network blip raises φ briefly but stays below the conviction threshold, so no node flaps."
+  - title: Orleans silos on Kubernetes
+    body: "A game backend runs Orleans silos as a Kubernetes Deployment with an Azure Table membership table. When a node dies, silos probing the lost silos vote it dead in about 15 seconds; grains reactivate elsewhere, and if the partitioned silo comes back it reads its own death from the table and terminates itself, to be restarted with a new epoch."
+
+when:
+  note: "if two copies of something would be a bug, a failure detector alone is not enough — you need an SBR and fencing"
+  good:
+    heading: Use it when…
+    items:
+      - "Peers must know each other directly: a database ring, an actor cluster, a distributed cache."
+      - "The cluster is large or dynamic and a central monitor would be a bottleneck or single point of failure."
+      - "Routing or placement is computed from the live member list (consistent hashing, placement of shards)."
+      - "You can tolerate a few seconds of disagreement about membership."
+      - "You need to survive losing more than half of the nodes and keep serving with the rest."
+  bad:
+    heading: Avoid it when…
+    items:
+      - "You need exactly one leader or a single ordered log. Use consensus — see **Raft & leader election** — or etcd / ZooKeeper."
+      - "Your platform already knows who is alive (a Kubernetes Deployment behind a Service). Use readiness probes and **L4 vs L7 load balancing** health checks instead of rolling your own."
+      - "Clients just need a healthy backend. Use load-balancer health checks; that is not cluster membership."
+      - "You need mutual exclusion over a resource. Use a lease with fencing tokens — see **Cache locks & leases**."
+      - "The cluster is three static machines. A static list plus health checks is simpler and easier to reason about."
+
+gotchas:
+  note: auto-down is the off-by-one of distributed systems. it works until the first partition.
+  items:
+    - mistake: "Removing unreachable members automatically (auto-down) without a Split Brain Resolver."
+      why: "During a partition both sides remove each other and form two clusters: two singletons, two copies of every entity, conflicting writes."
+      fix: "Configure an SBR (`keep-majority`, `static-quorum` or `lease-majority`), use an odd number of nodes, and fence storage writes with epochs or tokens."
+    - mistake: "Timeouts shorter than your worst GC or VM pause."
+      why: "A 3-second stop-the-world pause looks like death; the node is evicted, its shards move, then it wakes up and the cluster flaps."
+      fix: "Measure pause times first. Use phi accrual with `acceptable-heartbeat-pause`, or SWIM with suspicion; reduce pauses (server GC tuning, CPU requests that match real usage)."
+    - mistake: "Lowering the phi threshold or the suspicion multiplier to detect failures faster."
+      why: "False positives rise exponentially, and every false eviction causes a rebalance that loads the survivors — which then miss heartbeats themselves."
+      fix: "Keep the defaults (φ = 8, `SuspicionMult` = 4); speed up planned departures with graceful leave instead."
+    - mistake: "Seed nodes configured differently on different nodes."
+      why: "In Akka, nodes that can only reach different first seeds form separate clusters at startup — a split brain that never needed a partition."
+      fix: "Give every node the same seed list from one config source, or use Akka.Management cluster bootstrap with service discovery."
+    - mistake: "Killing pods without a graceful leave."
+      why: "The cluster treats every rolling deploy as a crash: suspicion, timeout, unreachable, then the SBR — seconds of errors per pod."
+      fix: "Hook `SIGTERM` to CoordinatedShutdown, `consul leave` or `nodetool drain`, and give the pod a `terminationGracePeriodSeconds` long enough for the handover."
+    - mistake: "Blocking UDP or using an MTU that fragments gossip packets."
+      why: "memberlist probes and gossip use UDP; if only TCP works, nodes see each other intermittently and suspicions flood the cluster."
+      fix: "Open both TCP and UDP on the configured gossip port (7946 for Serf, 8301 for Consul LAN), and watch for asymmetric firewall rules between subnets."
+    - mistake: "Trusting the downed side to stop on its own."
+      why: "A node frozen during the decision wakes up later still believing it owns its shards, and writes."
+      fix: "Make storage enforce ownership: fencing tokens, epochs, ETags, or STONITH. Self-terminate a node that learns it was declared dead (as Orleans does)."
+
+alternatives:
+  columns:
+    - Approach
+    - Best for
+    - Complexity
+    - "Cost / license"
+    - "Key difference vs gossip-based membership"
+  rows:
+    - self: true
+      cells:
+        - "**Gossip + SWIM / phi accrual**"
+        - "large, peer-to-peer clusters"
+        - Medium
+        - "free (memberlist MPL-2.0, Akka.NET Apache-2.0)"
+        - "—"
+    - cells:
+        - "**Consensus store (etcd, ZooKeeper)**"
+        - "small control planes, leader election, config"
+        - Medium–High
+        - "free; you operate a quorum"
+        - "Linearizable membership via sessions or leases; needs a live majority, scales to tens of voters"
+    - cells:
+        - "**Shared membership table (Orleans)**"
+        - "cloud apps that already have a database"
+        - Low–Medium
+        - free
+        - "Direct probes between peers, but deaths agreed through optimistic concurrency on a durable table"
+    - cells:
+        - "**Platform heartbeats (Kubernetes Lease)**"
+        - "workloads on a managed orchestrator"
+        - Low
+        - "included"
+        - "A central controller watches Lease renewals; you inherit its timeouts and its blind spots"
+    - cells:
+        - "**Load-balancer health checks**"
+        - "stateless backends behind a proxy"
+        - Low
+        - "included"
+        - "Only the balancer knows who is healthy; backends never need to know each other"
+    - cells:
+        - "**Static member list**"
+        - "a handful of fixed machines"
+        - Very low
+        - free
+        - "No discovery and no dissemination; failure detection still needed for routing"
+  notes:
+    - "**Pick a consensus store** when a wrong membership decision is unacceptable and the group is small — see Raft & leader election."
+    - "**Pick a shared membership table** if you are on Orleans or already have a reliable database and fewer than a few hundred nodes."
+    - "**Pick Kubernetes Leases** for node and controller liveness on Kubernetes; build gossip only for peers inside your application."
+    - "**Pick load-balancer health checks** when peers never talk to each other and only the router needs to know."
+    - "**Pick a static list** for three or five fixed machines, and still add a failure detector for routing."
+
+resources:
+  - url: https://www.cs.cornell.edu/projects/Quicksilver/public_pdfs/SWIM.pdf
+    title: "SWIM: Scalable Weakly-consistent Infection-style Process Group Membership Protocol"
+    why: the original paper; short, readable, and the basis of memberlist.
+  - url: https://arxiv.org/abs/1707.00788
+    title: "Lifeguard: Local Health Awareness for More Accurate Failure Detection"
+    why: HashiCorp's analysis of why SWIM false positives happen, and the three fixes now in memberlist.
+  - url: https://github.com/hashicorp/memberlist
+    title: HashiCorp memberlist
+    why: "production SWIM + Lifeguard in Go; `config.go` documents every knob and its LAN/WAN defaults."
+  - url: https://getakka.net/articles/clustering/split-brain-resolver.html
+    title: Akka.NET — Split Brain Resolver
+    why: "every downing strategy, `stable-after` and `down-all-when-unstable`, with the reasoning behind each."
+  - url: https://learn.microsoft.com/en-us/dotnet/orleans/implementation/cluster-management
+    title: Orleans — Cluster management
+    why: "a detailed write-up of a table-based membership protocol, including Lifeguard-style self-monitoring and self-fencing."
+  - url: https://kubernetes.io/docs/concepts/architecture/leases/
+    title: Kubernetes — Leases
+    why: node heartbeats and leader election built on one small coordination object.

@@ -1,0 +1,907 @@
+title: CDN
+slug: cdn
+tagline: The fastest origin is the one the request never reaches. Rent a cache in every city.
+asof: "Dec 2026 · RFC 9111 (HTTP Caching), RFC 9213 (CDN-Cache-Control), RFC 9211 (Cache-Status); provider features and limits vary by plan"
+description: "CDN cheatsheet: how a content delivery network steers users to the nearest PoP, edge cache versus origin shield, cache keys and hit ratio, TTLs and CDN-Cache-Control, purge by tag versus fingerprinted URLs, cache status headers, signed URLs, origin lockdown, edge compute, WAF, cost and multi-CDN."
+aliases:
+  - CDN
+  - CDNs
+  - content delivery network
+  - content delivery networks
+  - edge cache
+  - edge caching
+  - CloudFront
+  - Amazon CloudFront
+  - Azure Front Door
+  - Front Door
+  - Akamai
+  - Fastly
+keywords:
+  - cdn
+  - edge
+  - caching
+  - latency
+  - origin shield
+  - purge
+  - hit ratio
+  - egress
+  - waf
+  - performance
+related:
+  - http-caching
+  - stale-while-revalidate
+  - global-traffic-routing
+  - request-coalescing
+  - reverse-proxy
+  - finops
+category: "Cloud & platform"
+
+overview:
+  - "Latency is distance. Light in fibre covers roughly 200 km per millisecond, so a user in Milan talking to a server in Virginia pays about 100 ms per round trip before any code runs, and a TLS handshake plus the HTML plus its assets costs several round trips. No amount of origin tuning removes that. The only fix is to answer from somewhere closer."
+  - "A **content delivery network (CDN)** is a fleet of caching reverse proxies in hundreds of **points of presence (PoPs)** worldwide, all answering for your hostname. Anycast or DNS steering sends each user to a nearby PoP, which terminates TLS, applies security rules, and serves the response from its edge cache when it can. Only misses travel back, usually through a regional **origin shield**, to your origin. The origin controls what may be cached and for how long with ordinary HTTP headers, and can revoke entries with a purge API."
+  - "The payoff is threefold: lower latency for users, a smaller and cheaper origin (a 95% hit ratio means the origin sees one request in twenty), and a buffer big enough to absorb traffic spikes and DDoS floods that would flatten a single region. Static assets, images, video and software downloads are the classic payload; public HTML and even API responses with short TTLs are the high-value next step."
+  - "This page is about the CDN as a system: steering, tiers, keys, purges, measurement, security and cost. The header semantics themselves (`max-age`, `s-maxage`, `Vary`, `ETag`) are on HTTP caching; serving stale content during refresh is on Stale-while-revalidate; how anycast and GeoDNS pick a site is on Global traffic routing."
+
+architecture:
+  svg: cdn/architecture.svg
+  alt: Users in Milan, Madrid and Warsaw are steered by anycast or GeoDNS to their nearest PoP, each running TLS, WAF, edge cache and edge compute; misses go through an origin shield to the origin, which accepts only CDN traffic; a control plane holds config, purge API and logs
+  caption: "Users → nearest PoP (TLS, WAF, cache) → on a miss, the origin shield → on a miss there, the origin. The origin decides cacheability with headers; the control plane revokes with purges."
+
+howItWorks:
+  - md: "The first animation follows one image through a cold CDN and then a warm one. The second is a deploy day: what needs a purge, what never does, and what the edge does when the origin falls over."
+  - note: a CDN does not make your origin faster. it makes your origin matter less.
+  - anim:
+      id: anim-miss
+      title: 1 · A miss through two tiers, then a hit
+      svg: cdn/anim-miss.svg
+      alt: A request for /img/hero.webp misses at the Milan PoP and the Frankfurt shield, is fetched from the origin and stored at both tiers, then a second Milan user gets a hit with Age 12
+      steps:
+        - say: "A user in Milan opens the home page and the browser asks for `/img/hero.webp`. The CDN's hostname resolves to an anycast address (or GeoDNS returns a nearby PoP's address), so the packet lands in the Milan PoP, about 8 ms away, instead of crossing Europe."
+          show: [ m-route, m-req ]
+          hl: [ m-u1 ]
+        - say: "The PoP terminates TLS and computes the cache key: host plus path, with tracking parameters stripped. Nothing is stored under that key yet, so it is a **MISS**."
+          move: { m-req: [ 205, 0 ] }
+          unhl: [ m-u1 ]
+          hl: [ m-pop ]
+          text:
+            m-popt: "key: host + path"
+            m-popt2: MISS
+          fill:
+            m-popt2: "#c53b3b"
+        - say: "Instead of going to the origin directly, the PoP asks the **origin shield** in Frankfurt, a second cache tier near the origin that every PoP shares. It is cold too, so it misses as well; had 40 PoPs missed at once, the shield would collapse them into one origin fetch."
+          move: { m-req: [ 425, 0 ] }
+          unhl: [ m-pop ]
+          hl: [ m-sh ]
+          text:
+            m-sht: MISS (cold)
+          fill:
+            m-sht: "#c53b3b"
+        - say: "The origin serves the image with `Cache-Control: public, max-age=3600, s-maxage=86400`: browsers may keep it an hour, shared caches a day. The origin, not the CDN, decides what is cacheable."
+          move: { m-req: [ 630, 0 ] }
+          unhl: [ m-sh ]
+          hl: [ m-or ]
+          text:
+            m-ort: renders 84 KB
+            m-ort2: s-maxage=86400
+        - say: "The response travels back. The shield stores it for `s-maxage`, one day, so every other PoP in Europe that misses on this image will now be answered from Frankfurt, not by the origin."
+          hide: [ m-req ]
+          show: [ m-resp ]
+          move: { m-resp: [ -205, 0 ] }
+          unhl: [ m-or ]
+          hl: [ m-sh ]
+          text:
+            m-sht: "stored · 1 day"
+          fill:
+            m-sht: "#2f6b3f"
+        - say: "The Milan PoP stores its own copy under the same key, with `Age: 0`. Two tiers now hold the image; the origin has served it exactly once."
+          move: { m-resp: [ -425, 0 ] }
+          unhl: [ m-sh ]
+          hl: [ m-pop ]
+          text:
+            m-popt2: "stored · Age 0"
+          fill:
+            m-popt2: "#2f6b3f"
+        - say: "The first user gets the image after a full trip to the origin, around 120 ms in total. Somebody always pays for a cold cache; with a good hit ratio it is a tiny fraction of users."
+          move: { m-resp: [ -630, 0 ] }
+          unhl: [ m-pop ]
+          hl: [ m-u1 ]
+          text:
+            m-u1t: "MISS · ~120 ms"
+        - say: "Twelve seconds later a second user in Milan asks for the same URL and lands in the same PoP."
+          hide: [ m-resp ]
+          show: [ m-u2, m-req2 ]
+          unhl: [ m-u1 ]
+        - say: "Same key, entry still fresh (12 s old out of 86,400), so the PoP answers on its own. Neither the shield nor the origin hears about it."
+          move: { m-req2: [ 205, 0 ] }
+          hl: [ m-pop ]
+          text:
+            m-popt2: "HIT · Age 12"
+        - say: "The response carries `Age: 12` and a status header such as `Cache-Status: …; hit` or `X-Cache: HIT`, the evidence you check with `curl -I`. About 16 ms door to door, and zero origin load."
+          hide: [ m-req2 ]
+          show: [ m-hit ]
+          unhl: [ m-pop ]
+          text:
+            m-v: "one origin fetch, two cached copies, every later Milan user served in ~16 ms"
+          fill:
+            m-verd: "#e3eedc"
+            m-v: "#2f6b3f"
+  - note: never purge what you can rename.
+  - anim:
+      id: anim-deploy
+      title: 2 · Deploy day, purge by tag, and serving stale
+      svg: cdn/anim-deploy.svg
+      alt: A fingerprinted bundle appears in the edge cache without a purge, a price change soft-purges two pages tagged product-42, one is revalidated, and during an origin outage the other is served stale
+      steps:
+        - say: "Version 42 ships. The build fingerprints its bundle by content hash, so the new JavaScript is `app.b71c.js`, not a new version of `app.3f9a.js`. The HTML now references the new name."
+          hl: [ d-dp ]
+          text:
+            d-dpt: "v42: app.b71c.js"
+        - say: "The first browser that loads the new HTML asks for `app.b71c.js`; it misses, is fetched once and cached for a year with `immutable`. **No purge was needed**: the new file has a new key, and nobody can get an old/new mix."
+          show: [ d-r2 ]
+          unhl: [ d-dp ]
+          hl: [ d-r2 ]
+        - say: "The old bundle stays in cache, unreferenced, until it is evicted. That is harmless, and useful: a browser still holding the old HTML can still load its matching script."
+          unhl: [ d-r2 ]
+          hl: [ d-r1 ]
+          text:
+            d-r1t: "app.3f9a.js     unused, ages out"
+          fill:
+            d-r1t: "#5f6f66"
+        - say: "Later, the price of product 42 changes in the database. HTML pages cannot be fingerprinted, and two of them show that price. Both were served with a tag header such as `Surrogate-Key: product-42` or `Cache-Tag: product-42`."
+          unhl: [ d-r1 ]
+          hl: [ d-dp, d-r3, d-r4 ]
+          text:
+            d-dpt: price of 42 changed
+        - say: "The app calls the CDN's purge API once, by tag. You do not need to know which URLs embed the product; the CDN finds every entry carrying the tag, in every PoP."
+          show: [ d-purge ]
+          move: { d-purge: [ 226, 0 ] }
+          unhl: [ d-dp ]
+          text:
+            d-dpt2: purge by tag
+        - say: "It is a **soft purge**: entries are marked stale, not deleted. The next request must revalidate, but the old copy is kept as a fallback, so a purge can never turn into an origin stampede or an empty cache during an outage."
+          unhl: [ d-r3, d-r4 ]
+          text:
+            d-r3t: "/products/42    stale (purged)"
+            d-r4t: "/category/shoes stale (purged)"
+          fill:
+            d-r3b: "#f9e3df"
+            d-r4b: "#f9e3df"
+        - say: "A user opens `/products/42`. The edge sees a stale entry, asks the healthy origin, and stores the fresh page with the new price."
+          hl: [ d-us, d-r3 ]
+          text:
+            d-ust: GET /products/42
+            d-ust2: 200 fresh €89
+            d-r3t: "/products/42    fresh, €89"
+          fill:
+            d-r3b: "#e3eedc"
+        - say: "Then the origin goes down: deploy gone wrong, database failover, whatever. It answers `503` or times out."
+          unhl: [ d-us, d-r3 ]
+          hl: [ d-or ]
+          text:
+            d-ort: 503 / timeout
+          fill:
+            d-ort: "#c53b3b"
+            d-or: "#f9e3df"
+        - say: "A user asks for `/category/shoes`. The edge cannot revalidate, but the origin had sent `stale-if-error=86400`, so it serves the stale copy instead of the error. The user sees a page that is minutes out of date instead of a 503."
+          unhl: [ d-or ]
+          hl: [ d-us, d-r4 ]
+          text:
+            d-ust: GET /category/shoes
+            d-ust2: "200 · STALE"
+            d-r4t: "/category/shoes served stale"
+        - say: "Three tools, three jobs: rename what you build, purge by tag what you cannot rename, and let `stale-if-error` cover the origin when it fails."
+          unhl: [ d-us, d-r4 ]
+          text:
+            d-v: "fingerprint assets · purge HTML by tag, softly · stale-if-error keeps the lights on"
+          fill:
+            d-verd: "#e3eedc"
+            d-v: "#2f6b3f"
+
+concepts:
+  - term: PoP
+    short: A point of presence, one CDN site in a city or an internet exchange, with servers that terminate connections and hold an edge cache.
+    see: [ Request steering, Tiered caching, Hit ratio and offload ]
+    detail: |
+      A PoP is a rack-to-datacentre-sized deployment, usually inside or next to an internet exchange point so it peers directly with the ISPs whose users it serves. Large CDNs run hundreds of them; the exact count is marketing and changes every quarter, so compare latency to your users, not PoP totals.
+
+      Inside a PoP, a load balancer spreads connections over cache servers, and a consistent-hashing layer usually assigns each cache key to one server so the PoP behaves like one big cache rather than many small ones.
+
+      #### What a PoP does per request
+      | Step | Typical cost |
+      | --- | --- |
+      | TCP/QUIC + TLS handshake | 1 round trip on a nearby PoP, instead of a distant one |
+      | WAF and bot rules | sub-millisecond |
+      | cache lookup | sub-millisecond on a hit |
+      | edge compute (if any) | a few ms |
+
+      #### How it relates
+      - Users reach it through **Request steering**. A small PoP has a small cache and evicts more, which is why **Tiered caching** exists.
+      - Consistent hashing is how cache servers inside a PoP split the keyspace.
+
+  - term: Request steering
+    short: How a user's request reaches a nearby PoP, either by anycast (one IP announced from every PoP) or by DNS returning a different address per resolver location.
+    see: [ PoP, Multi-CDN ]
+    detail: |
+      **Anycast**: every PoP announces the same IP prefix over BGP and internet routing delivers each packet to a nearby one. Failover is a route withdrawal, there is no DNS TTL to wait for, and a DDoS flood is spread over every PoP instead of hitting one. Cloudflare, for example, is built on anycast.
+
+      **DNS-based**: the CDN's authoritative DNS returns the address of a PoP chosen for the resolver's location (or the client subnet, with EDNS Client Subnet), its load and its health. It allows finer control per request, but a user behind a distant public resolver can be sent to the wrong place, and changes wait for TTLs.
+
+      Many CDNs mix both. You rarely configure this yourself: you point a `CNAME` (or an apex alias) at the CDN and it does the steering.
+
+      | | Anycast | DNS-based |
+      | --- | --- | --- |
+      | failover speed | BGP convergence | DNS TTL |
+      | per-user precision | route-dependent | resolver-dependent |
+      | DDoS spreading | automatic | per address |
+
+      #### How it relates
+      - The mechanics, GeoDNS, ECS and health checks are on Global traffic routing.
+
+  - term: Tiered caching
+    short: A second cache layer between the PoPs and the origin, often a single origin shield, so misses from many PoPs become one origin fetch.
+    see: [ PoP, Edge request collapsing, Hit ratio and offload ]
+    detail: |
+      Without tiers, every PoP that misses goes to the origin: a cold object costs one origin fetch per PoP, and long-tail content that is popular globally but rare per city never stays warm anywhere. A **shield** (one designated PoP, usually close to the origin region) or a regional tier aggregates those misses, keeps a much larger working set warm, and collapses concurrent fetches.
+
+      Names differ: Origin Shield on CloudFront and Fastly, Tiered Cache on Cloudflare, tiered distribution on Akamai, and Azure Front Door has its own caching tier. Check which options your plan includes.
+
+      #### Common values
+      | Effect | Typical |
+      | --- | --- |
+      | extra latency on a miss | one more hop, ~5–40 ms |
+      | extra latency on a hit | none |
+      | origin requests for a cold object | 1 instead of 1 per PoP |
+
+      Pick the shield location next to the origin. A shield on another continent adds a long hop to every miss.
+
+      #### How it relates
+      - The full arithmetic of fan-in at each tier is on Request coalescing (its "Origin shield" card).
+
+  - term: Cache key normalisation
+    short: Deciding exactly which parts of the request identify a cached object, and stripping the rest, so equivalent requests share one entry.
+    see: [ Hit ratio and offload, Edge TTL override, Edge compute ]
+    figure:
+      svg: cdn/cache-key.svg
+      alt: Four requests for the same image that differ by tracking parameter, cookie and user agent make four entries with a raw key and one entry with a normalised key
+    detail: |
+      By default a cache key is roughly scheme, host, path and the full query string, plus whatever `Vary` names. Every extra value in the key splits the cache: `?utm_source=` with 200 campaign values means 200 copies of the same page, each with its own miss.
+
+      ::figure::
+
+      #### The usual hit-ratio killers
+      - **Query strings**: tracking parameters, random cache-busters, unsorted parameters. Allow-list the ones that change the response.
+      - **Cookies in the key**: one entry per session is no cache at all. Ignore cookies for public content, or strip them at the edge.
+      - **`Vary: User-Agent`**: there are thousands of distinct UA strings. Normalise to a small device class (`mobile`/`desktop`) at the edge, or serve one responsive response.
+      - **`Vary: Accept-Encoding`** is fine: CDNs normalise it to a few values.
+
+      #### How it relates
+      - The standard rules (`Vary`, what is in the key by default) are on HTTP caching. Key policies live in the same CDN rule set as an **Edge TTL override**; **Edge compute** can rewrite anything the rules cannot.
+
+  - term: Hit ratio and offload
+    short: The share of requests (or bytes) the CDN answered from cache. Request hit ratio measures latency wins; byte hit ratio measures egress savings.
+    see: [ Cache status headers, Cache key normalisation, Tiered caching, Egress pricing ]
+    detail: |
+      Measure both, from the CDN's logs or analytics, not from a dashboard default:
+
+      - **Request hit ratio** = hits / cacheable requests. Drives user latency and origin request load.
+      - **Byte hit ratio** (offload) = bytes served from cache / total bytes. Drives the origin egress bill. A site can have a 70% request ratio and 98% byte ratio, because big images and videos cache well and small API calls do not.
+      - Count **origin requests per second** too: that is the number your origin is sized for.
+
+      Exclude what was never meant to be cached (`private`, `POST`) or report it separately, otherwise the ratio hides real regressions.
+
+      #### Common values
+      | Content | Healthy request hit ratio |
+      | --- | --- |
+      | fingerprinted static assets | 95–99%+ |
+      | images, video segments | 90–99% |
+      | public HTML | 60–95% |
+      | micro-cached API | 30–90%, depends on traffic per key |
+
+      #### How it relates
+      - A sudden drop usually means a new query parameter, cookie or `Vary` in the key (**Cache key normalisation**). Verify single URLs with **Cache status headers**. The cache-layer view is on Caching strategies.
+
+  - term: Targeted cache control
+    short: Headers that set a lifetime for the CDN only, without changing what browsers and other caches do — `CDN-Cache-Control` (RFC 9213) and the older `Surrogate-Control`.
+    see: [ Edge TTL override, Purge by tag, Micro-caching ]
+    detail: |
+      `s-maxage` already separates shared caches from browsers, but it also applies to corporate proxies and any other shared cache. **`CDN-Cache-Control`** (RFC 9213, 2022) has the same syntax as `Cache-Control` and applies only to CDN caches that support it; such a cache uses it **instead of** `Cache-Control`, and it is typically forwarded so downstream CDN tiers can use it too. Provider-specific variants exist (e.g. `Cloudflare-CDN-Cache-Control`).
+
+      `Surrogate-Control` is the older, de facto equivalent, honoured by Fastly (which strips it before the response reaches the user) and some others.
+
+      ```http
+      Cache-Control: max-age=60, s-maxage=120
+      CDN-Cache-Control: max-age=600
+      ```
+
+      | Cache | Fresh for |
+      | --- | --- |
+      | CDN supporting RFC 9213 | 600 s |
+      | other shared caches | 120 s |
+      | browser | 60 s |
+
+      Check your provider's documentation for which of these it honours and in what order; support is not universal.
+
+      #### How it relates
+      - Long CDN lifetimes are safe only because you can revoke them with **Purge by tag**. The header semantics are on HTTP caching.
+
+  - term: Edge TTL override
+    short: Configuration on the CDN that ignores or caps the origin's headers for some paths, for when you cannot (or will not) change the origin.
+    see: [ Targeted cache control, Cache key normalisation, Micro-caching ]
+    detail: |
+      Every CDN lets you write rules per hostname and path: cache everything under `/static/` for 30 days, never cache `/account/*`, treat a `404` as cacheable for 60 seconds, ignore `Set-Cookie` on images. Rules usually come in two flavours: a **minimum/default TTL** used when the origin sends nothing, and a **forced TTL** that overrides what it sends.
+
+      #### When it is the right tool
+      - Legacy origin or third-party bucket you cannot touch.
+      - Defensive caps: never cache longer than 1 day, whatever a buggy deploy sends.
+      - Error caching: a short TTL on `404`/`5xx` (negative caching) so a missing object cannot be hammered.
+
+      #### When it is the wrong tool
+      - When the app knows best. Overrides drift away from the code; a developer adds a personalised fragment to a page and a forgotten rule caches it for everybody. Prefer origin headers, and keep rules few and reviewed (infrastructure as code).
+
+      #### How it relates
+      - **Targeted cache control** is the origin-driven way to get the same separation.
+
+  - term: Versioned asset URLs
+    short: Putting a content hash or version in the file name (`app.3f9a.js`), so every change is a new URL and can be cached for a year with no purge.
+    see: [ Purge by tag, Cache key normalisation ]
+    detail: |
+      A fingerprinted URL is immutable by construction: if the bytes change, the name changes. That gives you the strongest caching there is, at every tier including browsers you cannot purge.
+
+      ```http
+      GET /assets/app.3f9a.js
+      Cache-Control: public, max-age=31536000, immutable
+      ```
+
+      Only the **entry point** (the HTML, or a manifest) must be short-lived or purged, because that is what tells clients the new names. Bundlers (Vite, webpack, esbuild) and ASP.NET Core's `asp-append-version` produce hashed names; a hash **in the path** is safer than `?v=3f9a`, since some caches or key policies drop query strings.
+
+      Keep old versions around for a while after a deploy, because users with the old HTML still need the old bundle.
+
+      #### How it relates
+      - Removes the need to purge assets; **Purge by tag** is for what cannot be renamed. The browser side is on HTTP caching ("Immutable and fingerprinting").
+
+  - term: Purge by tag
+    short: Invalidating every cached object that carries a tag (`product-42`) with one API call, instead of listing URLs; ideally as a soft purge that marks entries stale.
+    see: [ Versioned asset URLs, Targeted cache control, Edge request collapsing ]
+    detail: |
+      Purge options, from blunt to precise:
+
+      | Kind | Use |
+      | --- | --- |
+      | purge everything | emergencies; expect an origin surge |
+      | by prefix / wildcard | a section of the site (where supported) |
+      | by URL | one known object; every variant must be named |
+      | by tag / surrogate key | "everything showing product 42" |
+
+      The origin attaches tags to responses, e.g. `Surrogate-Key: product-42 category-shoes` (Fastly) or `Cache-Tag: product-42,category-shoes` (Cloudflare, up to 1,000 tags per object). When data changes, the app purges the entity's tag and the CDN finds every page that embedded it.
+
+      **Soft purge** (Fastly sends it with a `Fastly-Soft-Purge: 1` header) marks objects stale instead of deleting them. Revalidation is still forced, but the stale copy remains for `stale-while-revalidate` / `stale-if-error`, so a purge cannot empty the cache in front of a struggling origin.
+
+      Purges are fast but not instant and not transactional across PoPs; most providers rate-limit them. Purge after the database commit, and retry on failure.
+
+      #### How it relates
+      - Tagging purges pair naturally with long CDN lifetimes from **Targeted cache control**. Hard-purging a hot object triggers a Cache stampede that **Edge request collapsing** must absorb.
+
+  - term: Edge request collapsing
+    short: When many users miss on the same key at once, the PoP sends one request upstream and answers them all from it.
+    see: [ Tiered caching, Purge by tag, Micro-caching ]
+    detail: |
+      A popular object expires or is purged; 3,000 users in one PoP ask for it in the same second. Without collapsing, 3,000 requests hit the shield or the origin. With it, the first becomes the fetch and the others wait on it. CDNs do this by default for cacheable responses (Fastly calls it request collapsing; nginx has `proxy_cache_lock`).
+
+      #### Where it breaks
+      - **Uncacheable responses**: if the origin answers `private` or `no-store`, waiters cannot share the result, and the CDN may serialise them behind each other. Some CDNs remember "this URL is uncacheable" (hit-for-pass) to avoid that.
+      - **Slow origins**: every waiter waits as long as the one fetch, then they all time out together.
+      - **Purge everything**: thousands of keys collapse individually, but the origin still sees one fetch per key per tier.
+
+      #### How it relates
+      - **Tiered caching** adds a second collapsing layer. The general pattern, and its failure modes, are on Request coalescing and Cache stampede.
+
+  - term: Cache status headers
+    short: "Response headers that say whether a CDN served from cache: `Age`, vendor headers like `X-Cache` or `cf-cache-status`, and the standard `Cache-Status` (RFC 9211)."
+    see: [ Hit ratio and offload, Cache key normalisation ]
+    detail: |
+      `Age` reports the response's current age in whole seconds. A growing value is useful evidence of reuse, but `Age: 0` can also occur on a fresh hit or after successful revalidation. Read the cache-status header as well:
+
+      | Header | Example values |
+      | --- | --- |
+      | `cf-cache-status` (Cloudflare) | `HIT`, `MISS`, `EXPIRED`, `STALE`, `UPDATING`, `REVALIDATED`, `BYPASS`, `DYNAMIC` |
+      | `X-Cache` (CloudFront, Fastly, others) | `Hit from cloudfront`, `HIT, MISS` |
+      | `Cache-Status` (RFC 9211) | `ExampleCDN; hit; ttl=376` |
+
+      **`Cache-Status`** is the standard form: one list entry per cache, origin-side first, with parameters `hit`, `fwd` (reason it went forward: `uri-miss`, `vary-miss`, `stale`, `bypass`…), `fwd-status`, `ttl` (negative means stale), `stored`, `collapsed` and `key`.
+
+      ```http
+      Cache-Status: OriginCache; hit; ttl=1100,
+                    "CDN Company Here"; hit; ttl=545
+      ```
+
+      A `vary-miss` is the tell-tale of a cache key split by `Vary`. Test from several locations; each PoP has its own cache.
+
+      #### How it relates
+      - One URL's status explains one request; the aggregate **Hit ratio and offload** comes from logs.
+
+  - term: Micro-caching
+    short: Caching dynamic or API responses at the edge for seconds, so a hot endpoint is computed once per PoP per few seconds instead of once per request.
+    see: [ Targeted cache control, Edge request collapsing, Signed URLs ]
+    detail: |
+      A product listing that 5,000 users request per second does not need to be recomputed 5,000 times; one second of staleness is invisible. `s-maxage=1` to `s-maxage=10`, plus `stale-while-revalidate`, turns that into a handful of origin requests per second per PoP, and collapsing absorbs the rest.
+
+      ```http
+      GET /api/products?category=shoes
+      Cache-Control: public, max-age=0, s-maxage=5, stale-while-revalidate=30
+      ```
+
+      #### Safe-to-cache checklist
+      - The response is identical for every user who can request that URL; no per-user data, no `Set-Cookie`.
+      - Everything that changes the response is in the cache key (query parameters, `Accept-Language` if used).
+      - Authenticated responses stay `private`, unless every caller with that key is entitled to it and the key includes the entitlement.
+      - Only `GET`/`HEAD`. `POST` responses are generally not cached; the HTTP QUERY page covers the newer safe, body-carrying method.
+
+      #### How it relates
+      - Per-user private content needs **Signed URLs** or the origin, not a shared cache. The refresh semantics are on Stale-while-revalidate.
+
+  - term: Signed URLs
+    short: URLs (or cookies) carrying an expiry and an HMAC or signature, so the edge can serve private content only to holders of a valid token without asking the origin.
+    see: [ Micro-caching, Origin lockdown, Edge compute ]
+    detail: |
+      The app authorises the user once and issues a short-lived link: `/videos/ep1.m3u8?exp=1765800000&sig=…`. The edge verifies the signature with a shared key or public key, checks the expiry, then serves from cache. The object is cached once for everyone; the token only gates access, and must be **excluded from the cache key**.
+
+      Provider formats differ: CloudFront signed URLs and signed cookies (key pairs, canned or custom policies), Akamai token authentication, Azure Front Door and Cloudflare via rules or edge code. Use the provider's format where it exists; the generic HMAC version in the code patterns is what you would verify in a Worker.
+
+      #### Common values
+      | Content | Token lifetime |
+      | --- | --- |
+      | one-off download | minutes |
+      | video session (signed cookie) | session length, a few hours |
+      | email link | hours to days |
+
+      Sign the path (or a prefix), the expiry, and optionally the client IP. Rotate keys with a key id in the token.
+
+      #### How it relates
+      - Tokens stop users bypassing the app; **Origin lockdown** stops anyone bypassing the CDN. JWTs can be verified at the edge with **Edge compute** (see JWT & token handling).
+
+  - term: Origin lockdown
+    short: Making the origin accept traffic only from the CDN, so attackers cannot bypass the edge's WAF, DDoS protection and cache by hitting the origin's address directly.
+    see: [ WAF and DDoS absorption, Signed URLs ]
+    detail: |
+      The CDN terminates the user's TLS at the PoP (where HTTP/2 and HTTP/3 are negotiated, regardless of what the origin speaks) and opens its own connection to the origin, ideally TLS again. If the origin's address is public and unrestricted, the edge is only a suggestion.
+
+      #### Layers, combine at least two
+      - **Network**: allow only the CDN's published IP ranges, or use a private connection or tunnel offered by the provider.
+      - **Shared secret header**: the CDN adds `X-Origin-Auth: <secret>`; the origin rejects requests without it. Simple and provider-neutral; rotate it.
+      - **mTLS to the origin**: the CDN presents a client certificate (Cloudflare calls this authenticated origin pulls).
+      - **Provider-native identity**: e.g. CloudFront origin access control for S3, Azure Front Door's `X-Azure-FDID` header check.
+
+      Remember the client IP is now in a header (`X-Forwarded-For`, `CF-Connecting-IP`, `True-Client-IP`); trust it only from the CDN.
+
+      #### How it relates
+      - The proxy-side mechanics (TLS termination, forwarded headers, trusted proxy chains) are on Reverse proxy; certificate auth on mTLS.
+
+  - term: Edge compute
+    short: Running your code inside the PoP — Cloudflare Workers, CloudFront Functions and Lambda@Edge, Fastly Compute, Akamai EdgeWorkers — to rewrite requests and responses before or after the cache.
+    see: [ Cache key normalisation, Signed URLs, WAF and DDoS absorption ]
+    detail: |
+      Typical jobs, roughly in order of value:
+
+      - **Request shaping**: normalise the cache key, strip tracking parameters, map `User-Agent` to a device class, redirects, A/B bucket assignment.
+      - **Auth at the edge**: verify a JWT or signed token and reject before the origin sees anything.
+      - **Image optimisation**: resize and convert to WebP/AVIF per `Accept` header and width (often a managed product rather than your own code); the variant must be part of the cache key.
+      - **Response assembly**: stitch a cached shell with a small personalised fragment.
+
+      #### Limits to respect
+      | Constraint | Implication |
+      | --- | --- |
+      | short CPU budgets per request | no heavy work |
+      | restricted runtimes (JS/Wasm, limited APIs) | not your full app framework |
+      | far from your database | each origin data call adds a round trip |
+
+      Exact limits differ per product and plan; check them before you design around one.
+
+      #### How it relates
+      - Moving logic to the edge only pays if it avoids origin trips. Data still lives in one region, so the Global traffic routing "data gravity" problem remains.
+
+  - term: WAF and DDoS absorption
+    short: The CDN as security perimeter — its total capacity soaks volumetric floods, and a web application firewall, bot rules and rate limits filter layer-7 attacks before the origin.
+    see: [ Origin lockdown, Edge compute, Request steering ]
+    detail: |
+      **Volumetric (L3/L4) attacks** are a capacity contest. A single region has a few hundred Gbps of ingress at best; a large anycast CDN spreads the flood over every PoP. This protection is the main reason many sites front even uncacheable APIs with a CDN.
+
+      **Application (L7) attacks** look like normal requests. The edge applies:
+
+      - Managed WAF rulesets (OWASP-style injection, known CVEs) and custom rules.
+      - Bot management and challenges.
+      - Rate limiting per IP, per token or per path; see Rate limiting.
+      - Cache: an attack on a cached URL costs the origin nothing, which is why cache-busting query strings (`?r=random`) are a common L7 trick. Normalise them away.
+
+      #### Practical rules
+      - Start new WAF rules in log-only mode, then block.
+      - Return `429` with `Retry-After` for rate limits, and a cheap static page under overload; Load shedding covers what the origin should do when traffic gets through anyway.
+      - All of it is void without **Origin lockdown**.
+
+  - term: Egress pricing
+    short: CDNs bill mostly by bytes delivered (per GB, by region and volume tier) and by requests; origin-to-CDN transfer may be discounted or free depending on the pair.
+    see: [ Hit ratio and offload, Multi-CDN ]
+    detail: |
+      #### The bill, line by line
+      | Item | Driver |
+      | --- | --- |
+      | data transfer out to users | GB delivered; price varies by region (North America/Europe cheapest) and drops with volume |
+      | requests | per 10k or per million HTTPS requests |
+      | origin egress | cloud egress from your origin to the CDN, sometimes reduced or free within the same provider |
+      | extras | WAF rules, bot management, edge compute invocations, image transforms, log delivery, purge volume |
+
+      Back-of-the-envelope estimates commonly use a few cents per GB for CDN delivery at volume, versus higher list prices for raw cloud egress — but contracts vary enormously, and flat-rate plans exist. Use your provider's calculator.
+
+      #### Where the money goes wrong
+      - Low byte hit ratio: you pay both CDN delivery and origin egress for every miss.
+      - Uncompressed or unoptimised images: bytes are the bill.
+      - Many tiny requests (APIs, beacons) on request-priced plans.
+      - Logs and analytics shipped at full volume.
+
+      #### How it relates
+      - Data egress and unit economics are on FinOps. **Multi-CDN** is partly a pricing lever.
+
+  - term: Multi-CDN
+    short: Serving one hostname through two or more CDNs, steered by DNS or a traffic manager, for resilience, regional performance or price leverage.
+    see: [ Request steering, Egress pricing, Cache status headers ]
+    detail: |
+      Single-CDN outages happen, and they are global by nature: a bad config push at one provider can take every customer down for minutes to hours. Multi-CDN removes that single point of failure and lets you send each region to the provider that performs best there.
+
+      #### What it costs you
+      - **Lowest common denominator**: config, cache keys, purge APIs, edge code and WAF rules must be kept equivalent on every provider; edge compute is the hardest to port.
+      - **Halved hit ratio**: each CDN warms its own cache, so splitting traffic 50/50 doubles origin misses. Keep a shared shield (your own or one provider's) in front of the origin.
+      - **Steering**: DNS-based with health checks and real-user measurements (RUM), with TTLs low enough to fail over.
+      - **Purges** must fan out to all providers and succeed on all of them.
+
+      #### When it is worth it
+      Large media, gaming, commerce on peak days, or contractual availability targets above what one provider promises. Otherwise a single CDN plus `stale-if-error` and a tested origin bypass plan is usually enough.
+
+      #### How it relates
+      - DNS steering is the same machinery as **Request steering** one level up; see Global traffic routing.
+
+commands:
+  heading: Essential code patterns
+  tocLabel: Code patterns
+  note: "curl -I is the stethoscope. check Age and the status header before touching any config."
+  groups:
+    - group: Diagnose
+      items:
+        - lang: bash
+          code: |-
+            # run it twice: the first may MISS, the second should HIT with a growing Age
+            curl -sI https://www.example.com/img/hero.webp \
+              | grep -iE '^(cache-control|cdn-cache-control|age|x-cache|cf-cache-status|cache-status|vary)'
+
+            # bypass the browser-ish defaults: same URL, different query string = different key?
+            curl -sI "https://www.example.com/img/hero.webp?utm_source=test" | grep -i age
+          what: "Read what the CDN did with one URL. `Age: 0` on every call means nothing is being cached."
+        - code: |-
+            HTTP/2 200
+            cache-control: public, max-age=3600, s-maxage=86400
+            age: 12
+            cf-cache-status: HIT
+            vary: Accept-Encoding
+          what: "A healthy hit: 12 s old, served by the edge, and only `Accept-Encoding` in `Vary`."
+    - group: Origin headers per content type
+      items:
+        - lang: http
+          code: |-
+            # Fingerprinted asset: cache forever, everywhere
+            Cache-Control: public, max-age=31536000, immutable
+
+            # Public HTML: browsers revalidate, the CDN keeps it a day and can be purged by tag
+            Cache-Control: public, max-age=0, must-revalidate
+            CDN-Cache-Control: max-age=86400, stale-while-revalidate=60, stale-if-error=86400
+            Surrogate-Key: product-42 category-shoes
+            Cache-Tag: product-42,category-shoes
+
+            # Hot API endpoint: micro-cache at the edge
+            Cache-Control: public, max-age=0, s-maxage=5, stale-while-revalidate=30
+
+            # Personal data: never in a shared cache
+            Cache-Control: private, no-store
+          what: "Four policies cover most sites. Send whichever tag header your CDN reads (Fastly `Surrogate-Key`, Cloudflare `Cache-Tag`)."
+    - group: Set headers from the app
+      items:
+        - lang: csharp
+          code: |-
+            app.UseStaticFiles(new StaticFileOptions
+            {
+                // wwwroot/assets/* are content-hashed by the bundler
+                OnPrepareResponse = ctx =>
+                {
+                    if (ctx.Context.Request.Path.StartsWithSegments("/assets"))
+                        ctx.Context.Response.Headers.CacheControl =
+                            "public, max-age=31536000, immutable";
+                }
+            });
+
+            app.MapGet("/products/{id:int}", async (int id, ProductStore store, HttpResponse res) =>
+            {
+                var product = await store.GetAsync(id);
+                if (product is null) return Results.NotFound();
+
+                res.Headers.CacheControl = "public, max-age=0, must-revalidate";
+                res.Headers["CDN-Cache-Control"] = "max-age=86400, stale-if-error=86400";
+                res.Headers["Surrogate-Key"] = $"product-{id} category-{product.CategorySlug}";
+                return Results.Ok(product);
+            });
+          what: "ASP.NET Core: immutable static assets, and a product endpoint the CDN may keep for a day because it can be purged by tag."
+        - lang: python
+          code: |-
+            app.mount("/assets", StaticFiles(directory="dist/assets"), name="assets")
+
+            @app.middleware("http")
+            async def immutable_assets(request: Request, call_next):
+                response = await call_next(request)
+                if (
+                    response.status_code in (200, 206, 304)
+                    and request.url.path.startswith("/assets/")
+                ):
+                    response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                return response
+
+            @app.get("/products/{product_id}")
+            async def get_product(product_id: int, response: Response) -> Product:
+                product = await store.get(product_id)
+                if product is None:
+                    raise HTTPException(status_code=404)
+                response.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
+                response.headers["CDN-Cache-Control"] = "max-age=86400, stale-if-error=86400"
+                response.headers["Surrogate-Key"] = f"product-{product_id} category-{product.category_slug}"
+                return product
+          what: "FastAPI equivalent: a middleware for hashed assets, and per-route headers via the injected `Response`."
+    - group: Purge after a change
+      items:
+        - lang: csharp
+          code: |-
+            public sealed class CloudflarePurger(HttpClient http, IOptions<CdnOptions> opt)
+            {
+                // http.BaseAddress = https://api.cloudflare.com/client/v4/
+                public async Task PurgeTagsAsync(IReadOnlyList<string> tags, CancellationToken ct)
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Post,
+                        $"zones/{opt.Value.ZoneId}/purge_cache")
+                    {
+                        Content = JsonContent.Create(new { tags })
+                    };
+                    req.Headers.Authorization = new("Bearer", opt.Value.ApiToken);
+
+                    using var res = await http.SendAsync(req, ct);
+                    res.EnsureSuccessStatusCode();
+                }
+            }
+
+            // after the price update has committed
+            await purger.PurgeTagsAsync(["product-42"], ct);
+          what: "C# typed HttpClient purging by cache tag. Call it after the commit, and retry (or enqueue via an outbox) on failure."
+        - lang: python
+          code: |-
+            async def soft_purge_key(client: httpx.AsyncClient, service_id: str, key: str) -> None:
+                # client = httpx.AsyncClient(base_url="https://api.fastly.com",
+                #                            headers={"Fastly-Key": FASTLY_TOKEN})
+                response = await client.post(
+                    f"/service/{service_id}/purge/{key}",
+                    headers={"Fastly-Soft-Purge": "1"},   # mark stale, keep for stale-if-error
+                )
+                response.raise_for_status()
+
+            await soft_purge_key(client, SERVICE_ID, "product-42")
+          what: "Python with httpx: a Fastly soft purge by surrogate key. The other provider on purpose, to show the shape is the same."
+    - group: Private content at the edge
+      items:
+        - lang: csharp
+          code: |-
+            public static string SignUrl(string path, TimeSpan ttl, byte[] key)
+            {
+                var exp = DateTimeOffset.UtcNow.Add(ttl).ToUnixTimeSeconds();
+                var mac = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes($"{path}:{exp}"));
+                var sig = Base64Url.EncodeToString(mac);          // .NET 9+
+                return $"{path}?exp={exp}&sig={sig}";
+            }
+
+            var link = SignUrl("/videos/ep1/master.m3u8", TimeSpan.FromHours(2), signingKey);
+          what: "A generic HMAC-signed link, verified at the edge by your own code. Prefer the provider's native format (e.g. CloudFront signed URLs) when there is one."
+        - lang: python
+          code: |-
+            def sign_url(path: str, ttl_seconds: int, key: bytes) -> str:
+                exp = int(time.time()) + ttl_seconds
+                mac = hmac.digest(key, f"{path}:{exp}".encode(), "sha256")
+                sig = base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
+                return f"{path}?{urlencode({'exp': exp, 'sig': sig})}"
+
+            link = sign_url("/videos/ep1/master.m3u8", 2 * 3600, SIGNING_KEY)
+          what: "Python equivalent with `hmac` and `base64`. Exclude `exp` and `sig` from the cache key at the edge."
+    - group: Edge code and origin lockdown
+      items:
+        - lang: javascript
+          code: |-
+            // Cloudflare Worker: strip tracking parameters so they never split the cache
+            export default {
+              async fetch(request) {
+                const url = new URL(request.url);
+                for (const name of [...url.searchParams.keys()]) {
+                  if (name.startsWith("utm_") || name === "fbclid" || name === "gclid") {
+                    url.searchParams.delete(name);
+                  }
+                }
+                url.searchParams.sort();
+                return fetch(new Request(url, request));
+              },
+            };
+          what: "JavaScript because that is the Workers runtime. The cleaned URL is what the edge cache and the origin see."
+        - lang: csharp
+          code: |-
+            app.Use(async (ctx, next) =>
+            {
+                var expected = ctx.RequestServices
+                    .GetRequiredService<IOptions<CdnOptions>>().Value.OriginSecret;
+
+                if (!ctx.Request.Headers.TryGetValue("X-Origin-Auth", out var got) ||
+                    !CryptographicOperations.FixedTimeEquals(
+                        Encoding.UTF8.GetBytes(got.ToString()), Encoding.UTF8.GetBytes(expected)))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    return;
+                }
+                await next();
+            });
+          what: "Reject anything that did not come through the CDN, which is configured to add the secret header. Combine with an IP allow-list."
+
+prosCons:
+  good:
+    heading: Pros
+    items:
+      - "Cuts latency for everyone far from the origin: TLS handshakes and cache hits happen a few ms away."
+      - "Offloads the origin: a 95% hit ratio means a twentieth of the traffic, servers and egress."
+      - "Absorbs spikes and volumetric DDoS that no single region could survive."
+      - "Controlled with plain HTTP headers; most of the value needs no code."
+      - "`stale-if-error` keeps public pages up through origin outages."
+      - "Bundles TLS, HTTP/3, compression, image optimisation, WAF and bot rules at one layer."
+      - "Edge compute moves request shaping and auth checks next to the user."
+  bad:
+    heading: Cons
+    items:
+      - "Caching mistakes become public: one personalised page cached without `private` is a data leak to every visitor."
+      - "Invalidation is eventual and rate-limited; correctness of dynamic pages depends on purge discipline."
+      - "Debugging gets harder: each PoP has its own cache state, and headers are rewritten on the way."
+      - "Vendor lock-in through edge code, rule languages and purge APIs; multi-CDN multiplies the config."
+      - "Uncacheable traffic gains little latency and still costs request fees."
+      - "The CDN itself is a global single point of failure when its config push goes wrong."
+
+useCases:
+  - title: Static assets for a single-page app
+    body: "A SaaS front end ships a few MB of JS, CSS and fonts on every deploy. Bundles are content-hashed and served `immutable` for a year from the CDN; only `index.html` is short-lived. Hit ratio sits above 99%, deploys need no purge, and first load in Asia drops from seconds to a fraction of one even though the origin is in Europe."
+  - title: E-commerce catalogue with price changes
+    body: "Product and category pages are public HTML cached a day at the edge with `CDN-Cache-Control`, each tagged with the product ids it shows. A price update commits, then soft-purges `product-42`; every page carrying that product revalidates on its next request. On Black Friday the origin sees a few hundred requests per second while users make tens of thousands."
+  - title: Video streaming and downloads
+    body: "A media platform serves HLS segments and installers measured in petabytes per month. Segments are immutable and cache extremely well; an origin shield keeps the long tail of the catalogue warm; signed cookies restrict paid content without making it uncacheable. Byte hit ratio, not request hit ratio, is the number that decides the bill."
+  - title: Public API under bursty load
+    body: "A sports-results API gets huge bursts when a goal is scored. `s-maxage=2, stale-while-revalidate=10` on the score endpoints plus edge request collapsing turn the burst into a couple of origin requests per second per PoP. The WAF and rate limits at the edge keep scrapers and floods away from the origin, which only accepts CDN traffic."
+
+when:
+  note: "public bytes, many users, far away: CDN. personal bytes, one user: the origin."
+  good:
+    heading: Use it when…
+    items:
+      - "Users are spread geographically and latency matters (web, mobile, games, downloads)."
+      - "A large share of bytes is identical for many users: assets, images, video, public pages."
+      - "Traffic is spiky or the origin is expensive to scale."
+      - "You need DDoS protection and a WAF in front of a public endpoint, even an uncacheable one."
+      - "You want the site readable while the origin is down (`stale-if-error`)."
+  bad:
+    heading: Avoid it when…
+    items:
+      - "All users sit next to one datacentre (an internal tool, a single-country intranet). A **reverse proxy** with its own cache is enough."
+      - "Every response is personalised and short-lived and you do not need edge security. Spend the effort on the origin and **Caching strategies** behind it."
+      - "The problem is routing users to the healthiest region, not caching. Use **Global traffic routing**."
+      - "You need strict read-after-write on public pages and cannot purge reliably. Keep those routes uncached, or redesign with **Stale-while-revalidate** and explicit purges."
+      - "Data residency forbids copies in other jurisdictions. Restrict regions in the CDN config, or keep that content origin-only."
+
+gotchas:
+  note: the scariest CDN bug is not a miss. it is somebody else's hit.
+  items:
+    - mistake: "Caching a personalised response because it lacked `private`."
+      why: "The CDN keys on the URL, not the user. The first logged-in user's page, cart or account details are served to everyone after them, a data breach at the speed of a cache."
+      fix: "Mark anything user-specific `private` or `no-store`, never cache responses with `Set-Cookie`, and add an edge rule that bypasses cache when an auth cookie or `Authorization` header is present."
+    - mistake: "Cookies, tracking parameters or `Vary: User-Agent` in the cache key."
+      why: "Each distinct value is a separate entry; the hit ratio silently drops towards zero while the config looks correct."
+      fix: "Allow-list the query parameters that matter, ignore cookies on public routes, normalise UA to a device class, and watch `vary-miss` in `Cache-Status`."
+    - mistake: "Long TTLs on HTML with no purge path."
+      why: "A wrong price or a broken page stays live for the full TTL in every PoP, and you discover there is no automated way to revoke it."
+      fix: "Tag responses and purge by tag after commits, or keep HTML short-lived with `stale-while-revalidate`. Fingerprint everything else."
+    - mistake: "Purge everything as the standard deploy step."
+      why: "Every PoP misses at once; the origin, sized for a 95% hit ratio, gets twenty times its usual load — a self-inflicted stampede."
+      fix: "Fingerprint assets so deploys need no purge; purge by tag or URL; prefer soft purges; keep an origin shield."
+    - mistake: "Origin reachable directly from the internet."
+      why: "Attackers find the origin IP (old DNS records, certificate logs, email headers) and bypass the WAF, rate limits and cache entirely."
+      fix: "Allow only CDN ranges or a private tunnel, require a secret header or mTLS from the CDN, and rotate the origin IP after locking it down."
+    - mistake: "Trusting `X-Forwarded-For` from anyone."
+      why: "Behind a CDN the TCP peer is always a PoP, so code that rate-limits or geo-blocks by IP either sees one IP for everyone or trusts a spoofed header."
+      fix: "Read the client IP from the CDN's header only when the request came from the CDN's ranges, and configure the trusted proxy list in the framework."
+    - mistake: "Shield far from the origin, or no shield at all."
+      why: "Without a shield a cold object costs one origin fetch per PoP; a shield on another continent adds a long hop to every miss."
+      fix: "Enable tiered caching with the shield in or next to the origin's region."
+    - mistake: "Measuring success with the provider's headline hit ratio."
+      why: "Defaults often count uncacheable or bypassed requests differently, and request ratio hides byte offload (or the reverse)."
+      fix: "Compute request and byte hit ratio from logs per content type, and track origin requests per second as the real load number."
+
+alternatives:
+  columns:
+    - Option
+    - Best for
+    - Complexity
+    - "Cost / license"
+    - "Key difference vs a typical CDN"
+  rows:
+    - self: true
+      cells:
+        - "**CDN (generic)**"
+        - "global caching, offload, edge security"
+        - Low to medium
+        - "per GB + per request, or flat plans"
+        - "—"
+    - cells:
+        - "**Cloudflare**"
+        - "anycast network, security bundle, Workers"
+        - Low
+        - "free tier; paid plans add features"
+        - "Everything on one anycast network; tag purge, tiered cache and Workers integrate tightly; DNS usually moves to Cloudflare"
+    - cells:
+        - "**Akamai**"
+        - "large enterprises, media, security"
+        - High
+        - contract
+        - "Very large, highly distributed footprint and mature security products; configuration is powerful but heavyweight"
+    - cells:
+        - "**Fastly**"
+        - "programmable caching, instant purges"
+        - Medium
+        - "usage-based"
+        - "Surrogate keys and soft purge are first-class; VCL and Compute (Wasm) give fine control of caching logic"
+    - cells:
+        - "**Amazon CloudFront**"
+        - "workloads already on AWS"
+        - Medium
+        - "usage-based; free tier"
+        - "Native with S3, ALB and origin access control; CloudFront Functions and Lambda@Edge for edge code; invalidation is by path"
+    - cells:
+        - "**Azure Front Door**"
+        - "workloads on Azure, global L7 entry"
+        - Medium
+        - "base fee + usage"
+        - "A global L7 load balancer, WAF and CDN in one, with Private Link to origins; also does regional failover"
+    - cells:
+        - "**Google Cloud CDN**"
+        - "workloads behind Google Cloud load balancing"
+        - Medium
+        - "usage-based"
+        - "Enabled on the global external load balancer; cache modes and signed URLs/cookies, tied to Google's network"
+    - cells:
+        - "**Self-hosted caches (Varnish, nginx)**"
+        - "one region, full control"
+        - Medium
+        - "free software; your servers"
+        - "A Reverse proxy cache in your own datacentre: same headers, none of the global reach or DDoS capacity"
+  notes:
+    - "**Pick Cloudflare** for a strong all-in-one edge with generous entry plans and Workers for edge logic."
+    - "**Pick Akamai** when you need its footprint, enterprise contracts and security services at very large scale."
+    - "**Pick Fastly** when caching logic is part of the product: frequent tag purges, custom keys, programmable edge."
+    - "**Pick CloudFront, Azure Front Door or Google Cloud CDN** when the origin already lives on that cloud and integration (IAM, private origins, one bill) matters more than edge features."
+    - "**Pick a self-hosted cache** when users are close to one region and you mainly want origin offload; put a CDN in front later."
+
+resources:
+  - url: https://www.rfc-editor.org/rfc/rfc9213.html
+    title: RFC 9213 — Targeted HTTP Cache Control
+    why: "`CDN-Cache-Control`: syntax, precedence over `Cache-Control`, and forwarding between CDN tiers."
+  - url: https://www.rfc-editor.org/rfc/rfc9211.html
+    title: RFC 9211 — The Cache-Status HTTP Response Header Field
+    why: the standard way to report hit, miss, forward reason, TTL and collapsing, with examples.
+  - url: https://developers.cloudflare.com/cache/concepts/cache-responses/
+    title: Cloudflare — cache responses (cf-cache-status)
+    why: what each cache status value means, a useful reference even for other CDNs.
+  - url: https://www.fastly.com/documentation/guides/concepts/edge-state/cache/purging/
+    title: Fastly — purging
+    why: URL, surrogate-key and soft purges explained by the CDN that popularised them.
+  - url: https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Caching
+    title: MDN — HTTP caching
+    why: the browser and shared-cache rules every CDN builds on.

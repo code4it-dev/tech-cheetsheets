@@ -40,6 +40,13 @@ _site/                     the built site — generated, not in git, safe to del
 6. **Build and check.** `npm run check`. It must render your page, list it with a non-zero term count and its related pages, and report no problems. Commit nothing from `_site/`.
 7. **Look at it.** `npm run serve` (builds, then serves `_site/` on :8000 — search needs HTTP, not `file://`) and open `/cheatsheets/<slug>.html`. Step through every animation to the end, including those inside concept panels, and check that moving elements land on their targets. Click a few key concepts and a related-term chip. Search for one glossary term and confirm the result opens its panel.
 8. **Reply** with the content path, the local URL, and a 2-line summary. Do not commit or push unless asked; pushing to `main` deploys the site.
+9. **Suggest what to study next — in the chat reply only.** End the reply with 3–6 related topics worth a cheatsheet of their own. Never put them in the content file, a page, or any other file. Each suggestion must:
+   - **Not be in the notebook yet.** Check every candidate against `content/*.yaml` slugs and titles and against the `aliases` in `_site/search-index.json`. Drop anything an existing page already covers, even under another name, and anything that is only a concept card on an existing page.
+   - **Be closely related** to the page just written: its prerequisite, the next step, its main alternative, or the problem it leaves open. Use what came up while writing (alternatives, "avoid it when…", gotchas, concepts that deserved more space).
+   - **Be worth studying on its own**: a real technology, pattern or concept with enough depth for a full page, not a single setting or a trivial variant.
+   - **Say why in one line**: how it connects to the page just written.
+
+   When several pages are written in one request, give one combined list and leave out topics that one of those pages now covers.
 
 ## Writing content, not markup
 
